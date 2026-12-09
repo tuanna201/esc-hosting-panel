@@ -92,6 +92,34 @@ WHERE w.tenant_id=@tenant AND w.site_id=@site FOR UPDATE";
             update.Parameters.AddWithValue("@actor",actor.ToString("D"));
             if(await update.ExecuteNonQueryAsync(ct)!=1)throw new InvalidOperationException("Retention state update failed.");
         }
+        if(action=="approve-purge")
+        {
+            // A preflight plan is recorded, never dispatched to a destructive worker.
+            var executionId=Guid.NewGuid();
+            await using(var plan=db.CreateCommand())
+            {
+                plan.Transaction=tx;
+                plan.CommandText=@"INSERT INTO website_retention_executions
+(execution_id,site_id,action_kind,state,initiated_by,approved_by,created_utc,updated_utc)
+VALUES(@execution,@site,'purge','preflight',@initiator,@approver,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+                plan.Parameters.AddWithValue("@execution",executionId.ToString("D"));
+                plan.Parameters.AddWithValue("@site",site.ToString("D"));
+                plan.Parameters.AddWithValue("@initiator",requestedBy!);
+                plan.Parameters.AddWithValue("@approver",actor.ToString("D"));
+                try { await plan.ExecuteNonQueryAsync(ct); }
+                catch(MySqlException ex) when(ex.Number==1062) { return "conflict"; }
+            }
+            foreach(var resource in new[]{"files","database","certificate","backup"})
+            {
+                await using var stage=db.CreateCommand();
+                stage.Transaction=tx;
+                stage.CommandText=@"INSERT INTO website_retention_execution_steps
+(execution_id,step_kind,state) VALUES(@execution,@resource,'pending')";
+                stage.Parameters.AddWithValue("@execution",executionId.ToString("D"));
+                stage.Parameters.AddWithValue("@resource",resource);
+                await stage.ExecuteNonQueryAsync(ct);
+            }
+        }
         await using(var audit=db.CreateCommand())
         {
             audit.Transaction=tx;
