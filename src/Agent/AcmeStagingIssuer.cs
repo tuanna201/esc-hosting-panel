@@ -35,8 +35,8 @@ internal static class AcmeStagingIssuer
         token.ThrowIfCancellationRequested();
         var order = await acme.NewOrder(new[] { hostname });
         token.ThrowIfCancellationRequested();
-        var authorizations = await order.Authorizations();
-        if (authorizations.Count != 1) throw new InvalidOperationException("Unexpected ACME authorization count.");
+        var authorizations = (await order.Authorizations()).ToArray();
+        if (authorizations.Length != 1) throw new InvalidOperationException("Unexpected ACME authorization count.");
         var challenge = await authorizations[0].Http();
         var challengeToken = challenge.Token;
         var keyAuthorization = challenge.KeyAuthz;
