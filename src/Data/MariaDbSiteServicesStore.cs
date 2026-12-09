@@ -245,8 +245,8 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         cmd.Parameters.AddWithValue("@enabled", enabled);
         try { await cmd.ExecuteNonQueryAsync(token); }
         catch (MySqlException ex) when (ex.Number == 1062) { return (AccountStateResult.Conflict, Guid.Empty); }
-        // Catalog only until a dedicated low-privilege Windows task identity is provisioned.
-        // Never schedule customer workloads as LocalSystem.
+        if (!await QueueSiteSyncAsync(conn, tx, accountId, siteId, "syncTasks", token))
+            return (AccountStateResult.Conflict, Guid.Empty);
         await AuditAsync(conn, tx, accountId, "website.task.create", siteId.ToString("D"), id, token);
         await tx.CommitAsync(token);
         return (AccountStateResult.Success, id);
