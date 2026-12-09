@@ -78,6 +78,7 @@ WHERE w.subscription_id=@subscription";
 
     internal static async Task<bool> CanAddWebsiteAsync(MySqlConnection conn,MySqlTransaction tx,HostingQuota quota,CancellationToken token)
     {
+        if(!await WithinMeasuredResourceLimitsAsync(conn,tx,quota,token))return false;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText="SELECT COUNT(*) FROM hosting_websites WHERE subscription_id=@subscription";
         cmd.Parameters.AddWithValue("@subscription",quota.SubscriptionId.ToString("D"));
@@ -86,12 +87,14 @@ WHERE w.subscription_id=@subscription";
 
     internal static async Task<bool> CanAddDomainAsync(MySqlConnection conn,MySqlTransaction tx,Guid siteId,HostingQuota quota,CancellationToken token)
     {
+        if(!await WithinMeasuredResourceLimitsAsync(conn,tx,quota,token))return false;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT COUNT(*) FROM hosting_domains WHERE site_id=@site";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(token))<quota.MaxDomainsPerSite;
     }
 
     internal static async Task<bool> CanAddDatabaseAsync(MySqlConnection conn,MySqlTransaction tx,Guid siteId,HostingQuota quota,int requestedQuotaMb,CancellationToken token)
     {
+        if(!await WithinMeasuredResourceLimitsAsync(conn,tx,quota,token))return false;
         if(requestedQuotaMb>quota.DatabaseQuotaMb)return false;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT COUNT(*) FROM website_databases WHERE site_id=@site AND state<>'deleted'";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(token))<quota.MaxDatabasesPerSite;
@@ -99,6 +102,7 @@ WHERE w.subscription_id=@subscription";
 
     internal static async Task<bool> CanAddBackupAsync(MySqlConnection conn,MySqlTransaction tx,Guid siteId,HostingQuota quota,int retentionDays,CancellationToken token)
     {
+        if(!await WithinMeasuredResourceLimitsAsync(conn,tx,quota,token))return false;
         if(retentionDays>quota.BackupRetentionDays)return false;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT COUNT(*) FROM hosting_backup_sets WHERE site_id=@site AND state NOT IN('deleted')";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(token))<quota.MaxBackupSetsPerSite;
@@ -106,12 +110,14 @@ WHERE w.subscription_id=@subscription";
 
     internal static async Task<bool> CanAddScheduledTaskAsync(MySqlConnection conn,MySqlTransaction tx,Guid siteId,HostingQuota quota,CancellationToken token)
     {
+        if(!await WithinMeasuredResourceLimitsAsync(conn,tx,quota,token))return false;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT COUNT(*) FROM website_scheduled_tasks WHERE site_id=@site";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(token))<quota.MaxScheduledTasksPerSite;
     }
 
     internal static async Task<bool> CanAddTransferAccountAsync(MySqlConnection conn,MySqlTransaction tx,Guid siteId,HostingQuota quota,CancellationToken token)
     {
+        if(!await WithinMeasuredResourceLimitsAsync(conn,tx,quota,token))return false;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT COUNT(*) FROM website_transfer_access WHERE site_id=@site";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(token))<quota.MaxTransferAccountsPerSite;
     }
