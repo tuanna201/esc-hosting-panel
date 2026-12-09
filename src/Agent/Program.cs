@@ -120,13 +120,14 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
             var executeFileManager = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY";
             var executeDatabases = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY";
+            var executeBackup = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY";
             var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
             var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
-            if (remoteUri is not null && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || claimWithoutExecution))
+            if (remoteUri is not null && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || claimWithoutExecution))
                 throw new InvalidOperationException("Remote QA permits telemetry only.");
-            if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
+            if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
             if (executeAcmeStaging && (string.IsNullOrWhiteSpace(acmeEmail) || string.IsNullOrWhiteSpace(acmeKeyFile) || !Path.IsPathFullyQualified(acmeKeyFile)))
                 throw new InvalidOperationException("ACME staging email and protected account key path are required.");
@@ -154,6 +155,11 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var database = await client.RunDatabaseOperationOnceAsync(token);
                         logger.LogInformation("Lab database provisioning result: {Result}", database);
+                    }
+                    if (executeBackup)
+                    {
+                        var backup = await client.RunBackupOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab backup result: {Result}", backup);
                     }
                     if (executeAcmeStaging)
                     {
