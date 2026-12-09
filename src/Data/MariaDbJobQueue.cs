@@ -13,6 +13,7 @@ public sealed class WebsiteConflictException() : Exception("Website name or host
 public sealed class IdempotencyConflictException() : Exception("Idempotency key is already used for a different request.");
 public sealed class SubscriptionUnavailableException() : Exception("Hosting subscription is unavailable.");
 public sealed class SubscriptionQuotaExceededException() : Exception("Hosting subscription quota is exceeded.");
+public sealed class SubscriptionServerConflictException() : Exception("Hosting subscription is already bound to another Windows server.");
 public sealed class MariaDbJobQueue(string connectionString)
 {
     internal Task<QueueSiteResult> EnqueueSiteAsync(QueueSiteRequest request, CancellationToken cancellationToken = default) => EnqueueCoreAsync(request, null, cancellationToken);
@@ -61,6 +62,7 @@ public sealed class MariaDbJobQueue(string connectionString)
                 quota = await MariaDbHostingQuota.LockSubscriptionAsync(connection, transaction, request.TenantId, request.SubscriptionId.Value, cancellationToken);
                 if (quota is null) throw new SubscriptionUnavailableException();
                 if (!await MariaDbHostingQuota.CanAddWebsiteAsync(connection, transaction, quota, cancellationToken)) throw new SubscriptionQuotaExceededException();
+                await BindSubscriptionServerAsync(connection, transaction, quota.SubscriptionId, request.ServerId, cancellationToken);
             }
             await using var job = connection.CreateCommand();
             job.Transaction = transaction;
@@ -211,6 +213,23 @@ public sealed class MariaDbJobQueue(string connectionString)
         var tenants = assigned is null ? new HashSet<string>(StringComparer.Ordinal) : new HashSet<string>(StringComparer.Ordinal) { assigned };
         if (!AccessControl.CanAccess(new AccessPrincipal(accountId.ToString("D"), parsed, tenants), PanelPermission.SiteManage, tenantId)) throw new AuthorizationRevokedException();
     }
+    private static async Task BindSubscriptionServerAsync(MySqlConnection conn,MySqlTransaction tx,Guid subscriptionId,string serverId,CancellationToken token)
+    {
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText="SELECT server_id FROM hosting_subscriptions WHERE subscription_id=@subscription FOR UPDATE";
+        cmd.Parameters.AddWithValue("@subscription",subscriptionId.ToString("D"));
+        var current=await cmd.ExecuteScalarAsync(token);
+        if(current is DBNull||current is null)
+        {
+            await using var bind=conn.CreateCommand();bind.Transaction=tx;
+            bind.CommandText="UPDATE hosting_subscriptions SET server_id=@server,updated_utc=UTC_TIMESTAMP(6) WHERE subscription_id=@subscription AND server_id IS NULL";
+            bind.Parameters.AddWithValue("@server",serverId);bind.Parameters.AddWithValue("@subscription",subscriptionId.ToString("D"));
+            if(await bind.ExecuteNonQueryAsync(token)!=1)throw new SubscriptionUnavailableException();
+            return;
+        }
+        if(!string.Equals((string)current,serverId,StringComparison.Ordinal))throw new SubscriptionServerConflictException();
+    }
+
     private static async Task EnsureServerAssignedAsync(MySqlConnection connection, MySqlTransaction transaction, QueueSiteRequest request, CancellationToken token)
     {
         await using var server = connection.CreateCommand(); server.Transaction = transaction;
