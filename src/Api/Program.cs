@@ -412,6 +412,12 @@ if (experimentalAuth)
         catch(GithubDeployConflictException){return Results.Conflict(new{code="github_deploy_conflict"});}
         catch(ArgumentException){return Results.BadRequest();}
     });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/github-deployment/jobs/{jobId:guid}/retry", async (string tenantId, Guid siteId, Guid jobId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await githubDeployments!.RetryAsync(session.AccountId,session.SessionId,tenantId,siteId,jobId,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/subscriptions", async (string tenantId, HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
