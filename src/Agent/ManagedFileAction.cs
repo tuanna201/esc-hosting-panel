@@ -136,7 +136,7 @@ internal static class ManagedFileAction
         throw new FileNotFoundException();
     }
 
-    private static string ResolveManagedDocumentRoot(Guid siteId, string privateRoot, string documentRoot)
+    internal static string ResolveManagedDocumentRoot(Guid siteId, string privateRoot, string documentRoot)
     {
         if (!Path.IsPathFullyQualified(privateRoot)) throw new InvalidOperationException("Absolute private root required.");
         var name = IisPoolCreateStep.PoolName(siteId);
