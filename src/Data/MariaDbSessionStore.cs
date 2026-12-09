@@ -1,0 +1,43 @@
+using MySqlConnector;
+namespace Esc.Panel.Data;
+
+// Persistent session registry. A signed JWT alone is not sufficient for API access.
+public sealed class MariaDbSessionStore(string connectionString)
+{
+    public async Task<bool> CreateAsync(Guid accountId, Guid sessionId, DateTime expiresUtc, CancellationToken token = default)
+    {
+        if (accountId == Guid.Empty || sessionId == Guid.Empty || expiresUtc.Kind != DateTimeKind.Utc || expiresUtc <= DateTime.UtcNow || expiresUtc > DateTime.UtcNow.AddMinutes(15)) return false;
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO panel_sessions (session_id,account_id,created_utc,expires_utc) SELECT @session,account_id,UTC_TIMESTAMP(6),@expires FROM panel_accounts WHERE account_id=@account AND enabled=1 AND @expires>UTC_TIMESTAMP(6)";
+        cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
+        cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        cmd.Parameters.AddWithValue("@expires", expiresUtc);
+        return await cmd.ExecuteNonQueryAsync(token) == 1;
+    }
+
+    public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, CancellationToken token = default)
+    {
+        if (accountId == Guid.Empty || sessionId == Guid.Empty) return false;
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6)";
+        cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
+        return await cmd.ExecuteScalarAsync(token) is not null;
+    }
+
+    public async Task<bool> RevokeAsync(Guid accountId, Guid sessionId, CancellationToken token = default)
+    {
+        if (accountId == Guid.Empty || sessionId == Guid.Empty) return false;
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@account AND session_id=@session AND revoked_utc IS NULL";
+        cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
+        return await cmd.ExecuteNonQueryAsync(token) == 1;
+    }
+}
