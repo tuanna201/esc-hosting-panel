@@ -58,7 +58,7 @@ internal static class RetentionBackupArtifactVerification
                 var actual=await HashFileAsync(output,ct);
                 if(!string.Equals(actual,item.Sha256,StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Backup artifact digest mismatch.");
-                if(item.Kind=="files")VerifyZipEmbeddedManifest(output);
+                if(item.Kind=="files")await VerifyZipEmbeddedManifestAsync(output,ct);
                 proofs.Add(item.ItemId.ToString("N")+":"+actual);
             }
             var canonical=verificationId.ToString("N")+":"+backupId.ToString("N")+":"+
@@ -72,7 +72,7 @@ internal static class RetentionBackupArtifactVerification
         }
     }
 
-    private static void VerifyZipEmbeddedManifest(string path)
+    private static async Task VerifyZipEmbeddedManifestAsync(string path,CancellationToken ct)
     {
         using var archive=ZipFile.OpenRead(path);
         const string embedded=".esc-backup-files-manifest.json";
@@ -83,6 +83,7 @@ internal static class RetentionBackupArtifactVerification
             if(archive.Entries.Count>100001)throw new InvalidOperationException("ZIP entry count limit exceeded.");
             foreach(var entry in archive.Entries)
             {
+                ct.ThrowIfCancellationRequested();
                 var name=entry.FullName;
                 if(name.Length==0||name.Length>1024||name.Contains('\\')||name.Contains(':')||
                    Path.IsPathRooted(name)||name.Split('/').Any(p=>p==".."||p=="."||p.Any(char.IsControl)))
@@ -93,7 +94,7 @@ internal static class RetentionBackupArtifactVerification
                     if(manifest is not null||entry.Length>16*1024*1024)
                         throw new InvalidOperationException("Duplicate or oversized embedded manifest.");
                     using var stream=entry.Open();
-                    manifest=JsonDocument.Parse(stream);
+                    manifest=await JsonDocument.ParseAsync(stream,cancellationToken:ct);
                     continue;
                 }
                 if(entry.Length<0||entry.Length>20L*1024*1024*1024)
@@ -103,7 +104,7 @@ internal static class RetentionBackupArtifactVerification
                 var buffer=new byte[1024*1024];long size=0;
                 while(true)
                 {
-                    var read=input.Read(buffer,0,buffer.Length);
+                    var read=await input.ReadAsync(buffer.AsMemory(),ct);
                     if(read==0)break;
                     size=checked(size+read);
                     if(size>entry.Length)throw new InvalidOperationException("ZIP entry length mismatch.");
@@ -118,6 +119,7 @@ internal static class RetentionBackupArtifactVerification
             var expected=new Dictionary<string,(long Size,string Sha)>(StringComparer.Ordinal);
             foreach(var file in files.EnumerateArray())
             {
+                ct.ThrowIfCancellationRequested();
                 if(!(file.TryGetProperty("Path",out var p)||file.TryGetProperty("path",out p))||
                    !(file.TryGetProperty("Size",out var s)||file.TryGetProperty("size",out s))||
                    !(file.TryGetProperty("Sha256",out var h)||file.TryGetProperty("sha256",out h)))
