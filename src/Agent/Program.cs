@@ -122,6 +122,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeDatabases = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY";
             var executeBackup = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY";
             var executeRestore = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY";
+            var executeRetentionProof = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION_VERIFY") == "DISPOSABLE_VM_ONLY";
             var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
             var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
             var collectUsage = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_USAGE") == "DISPOSABLE_VM_ONLY";
@@ -131,7 +132,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
             var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
-            if (remoteUri is not null && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetention || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
+            if (remoteUri is not null && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
                 throw new InvalidOperationException("Remote QA permits telemetry only.");
             if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore || collectUsage || executeFsrm || executeGithubDeploy) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
@@ -192,6 +193,11 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var restore = await client.RunRestoreOperationOnceAsync(privateRoot!, token);
                         logger.LogInformation("Lab restore result: {Result}", restore);
+                    }
+                    if (executeRetentionProof)
+                    {
+                        var proof=await client.VerifyRetainedBackupOnceAsync(token);
+                        logger.LogInformation("Lab retained backup verification: {Result}",proof);
                     }
                     if (executeRetention)
                     {
