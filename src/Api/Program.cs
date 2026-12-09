@@ -130,7 +130,7 @@ if (experimentalAuth)
             return Results.Unauthorized();
         }
         var issued = tokens!.IssueSession(account.Id, TimeSpan.FromMinutes(10));
-        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token))
+        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode))
         {
             await LogDecision(account.Id.ToString("D"), "auth.login", "denied", token);
             return Results.Unauthorized();
@@ -160,13 +160,14 @@ if (experimentalAuth)
             if (session is null) return Results.Unauthorized();
             var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
             if (account is null || account.Id != session.AccountId) return Results.Unauthorized();
-            if (!await totp!.ConfirmAsync(account.Id, session.SessionId, request.TotpCode, token))
+            var recoveryCodes = await totp!.ConfirmAsync(account.Id, session.SessionId, request.TotpCode, token);
+            if (recoveryCodes is null)
             {
                 await LogDecision(account.Id.ToString("D"), "auth.mfa.confirm", "denied", token);
                 return Results.BadRequest();
             }
             await LogDecision(account.Id.ToString("D"), "auth.mfa.confirm", "success", token);
-            return Results.NoContent();
+            return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
     app.MapPost("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
@@ -307,7 +308,7 @@ public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 serv
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
-public record LoginRequest(string? Username, string? Password, string? TotpCode = null);
+public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
 public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port);
 public partial class Program;
