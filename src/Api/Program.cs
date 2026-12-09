@@ -20,6 +20,7 @@ builder.Services.AddRateLimiter(options => {
 var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
 MariaDbAccountStore? accounts = null;
+MariaDbLoginLimiter? loginLimiter = null;
 MariaDbPrincipalStore? principals = null;
 MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
@@ -56,6 +57,7 @@ if (experimentalAuth)
     }
     finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
+    loginLimiter = new MariaDbLoginLimiter(db);
     sessions = new MariaDbSessionStore(db);
     principals = new MariaDbPrincipalStore(db);
     audit = new MariaDbAuditStore(db);
@@ -123,6 +125,11 @@ if (experimentalAuth)
     app.MapPost("/api/v1/auth/login", async (LoginRequest request, HttpContext context, CancellationToken token) =>
     {
         context.Response.Headers.CacheControl = "no-store";
+        if (!await loginLimiter!.TryReserveAsync(request.Username, token))
+        {
+            await LogDecision("anonymous", "auth.attempt.limit", "denied", token);
+            return Results.Unauthorized();
+        }
         var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
         if (account is null)
         {
@@ -146,7 +153,12 @@ if (experimentalAuth)
             context.Response.Headers.CacheControl = "no-store";
             var session = await ActiveSession(context, token);
             if (session is null) return Results.Unauthorized();
-            var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
+            if (!await loginLimiter!.TryReserveAsync(request.Username, token))
+        {
+            await LogDecision("anonymous", "auth.attempt.limit", "denied", token);
+            return Results.Unauthorized();
+        }
+        var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
             if (account is null || account.Id != session.AccountId) return Results.Unauthorized();
             var secret = await totp!.BeginAsync(account.Id, session.SessionId, token);
             if (secret is null) return Results.Conflict();
@@ -158,7 +170,12 @@ if (experimentalAuth)
             context.Response.Headers.CacheControl = "no-store";
             var session = await ActiveSession(context, token);
             if (session is null) return Results.Unauthorized();
-            var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
+            if (!await loginLimiter!.TryReserveAsync(request.Username, token))
+        {
+            await LogDecision("anonymous", "auth.attempt.limit", "denied", token);
+            return Results.Unauthorized();
+        }
+        var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
             if (account is null || account.Id != session.AccountId) return Results.Unauthorized();
             var recoveryCodes = await totp!.ConfirmAsync(account.Id, session.SessionId, request.TotpCode, token);
             if (recoveryCodes is null)
