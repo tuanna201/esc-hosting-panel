@@ -168,6 +168,44 @@ public sealed class LocalLabAgentClient : IDisposable
         finally { journal?.Dispose(); }
     }
 
+    internal async Task<LabAgentResult> RunRestoreOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+        if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
+
+        using var response = await http.PostAsync("/agent/v1/restore-operations/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabRestoreOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing restore operation.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.BackupId == Guid.Empty || lease.SiteId == Guid.Empty ||
+            string.IsNullOrWhiteSpace(lease.ManifestSha256) || lease.Items is null || lease.Items.Count is < 1 or > 101 ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(2))
+            throw new InvalidOperationException("Invalid restore operation lease.");
+
+        RestoreExecutionAction.Result result;
+        try
+        {
+            result = await RestoreExecutionAction.ExecuteAsync(
+                lease.OperationId, lease.BackupId, lease.SiteId, privateRoot, lease.DocumentRoot, lease.ManifestSha256,
+                lease.Items.Select(i => new RestoreExecutionAction.RestoreLeaseItem(
+                    i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.DatabaseName,i.LoginName,i.SizeBytes,i.Sha256,i.StorageKey)).ToArray(),
+                cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            result = new(false,"restore-execution-failed");
+        }
+
+        using var report = await http.PostAsJsonAsync($"/agent/v1/restore-operations/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, success = result.Success, errorCode = result.ErrorCode }, cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
     internal async Task<LabAgentResult> RunBackupOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
@@ -316,6 +354,8 @@ public sealed class LocalLabAgentClient : IDisposable
         }
     }
 
+    private sealed record LabRestoreArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName, string? LoginName, ulong SizeBytes, string Sha256, string StorageKey);
+    private sealed record LabRestoreOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string DocumentRoot, string ManifestSha256, IReadOnlyList<LabRestoreArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabBackupArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName);
     private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string Scope, string DocumentRoot, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
