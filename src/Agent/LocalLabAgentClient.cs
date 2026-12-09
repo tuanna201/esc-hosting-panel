@@ -7,6 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 namespace Esc.Panel.Agent;
 public enum LabAgentResult { NoJobs, NeedsAttention, Succeeded }
+internal sealed record UsageCollectionResult(int Reported,int Failed);
 // Local test transport only; IIS execution requires explicit disposable-VM gates.
 public sealed class LocalLabAgentClient : IDisposable
 {
@@ -45,6 +46,29 @@ public sealed class LocalLabAgentClient : IDisposable
     {
         using var response = await http.PostAsJsonAsync("/agent/v1/telemetry", snapshot, cancellationToken);
         response.EnsureSuccessStatusCode();
+    }
+    internal async Task<UsageCollectionResult> PublishWebsiteUsageAsync(string privateRoot,CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if(!Path.IsPathFullyQualified(privateRoot))throw new ArgumentException("Absolute private root required.");
+        using var inventory=await http.GetAsync("/agent/v1/usage/sites",cancellationToken);
+        inventory.EnsureSuccessStatusCode();
+        var sites=await inventory.Content.ReadFromJsonAsync<IReadOnlyList<LabUsageSite>>(cancellationToken)??Array.Empty<LabUsageSite>();
+        if(sites.Count>200)throw new InvalidOperationException("Usage inventory exceeds server limit.");
+        var reports=new List<SiteUsageSnapshot>();var failed=0;
+        foreach(var site in sites)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try{reports.Add(await WindowsSiteUsageCollector.CollectAsync(privateRoot,new SiteUsageTarget(site.SiteId,site.DocumentRoot),cancellationToken));}
+            catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+            catch{failed++;}
+        }
+        if(reports.Count>0)
+        {
+            using var report=await http.PostAsJsonAsync("/agent/v1/usage",reports,cancellationToken);
+            report.EnsureSuccessStatusCode();
+        }
+        return new(reports.Count,failed);
     }
     public async Task<LabAgentResult> CheckOnceAsync(CancellationToken cancellationToken = default)
     {
@@ -432,6 +456,7 @@ public sealed class LocalLabAgentClient : IDisposable
         }
     }
 
+    private sealed record LabUsageSite(Guid SiteId,string DocumentRoot);
     private sealed record LabRetentionCleanupLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, DateTime ExpiresUtc);
     private sealed record LabBackupExportItem(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string Sha256, string StorageKey);
     private sealed record LabBackupExportLease(Guid OperationId, Guid LeaseToken, Guid ExportId, Guid BackupId, Guid SiteId, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupExportItem> Items, DateTime ExpiresUtc);
