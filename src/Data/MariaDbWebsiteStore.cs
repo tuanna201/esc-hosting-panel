@@ -3,7 +3,7 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
-public sealed record WebsiteSummary(Guid SiteId, string SiteName, string ServerId, string Hostname, int Port, string JobState, bool LeaseExpired, DateTime CreatedUtc);
+public sealed record WebsiteSummary(Guid SiteId, string SiteName, string ServerId, string Hostname, int Port, string JobState, bool LeaseExpired, DateTime CreatedUtc, DateTime? DeprovisionedUtc);
 public sealed record WebsiteServer(string ServerId, bool Enabled);
 public sealed record WebsiteRuntimeOption(string Kind, string Version);
 public sealed record WebsiteOperation(Guid OperationId, string Kind, string State, DateTime CreatedUtc, bool LeaseExpired);
@@ -21,12 +21,12 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT w.site_id,w.site_name,w.server_id,d.hostname,j.port,j.state,(j.state='leased' AND (j.lease_until_utc IS NULL OR j.lease_until_utc<=UTC_TIMESTAMP(6))),w.created_utc FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary' WHERE w.tenant_id=@tenant ORDER BY w.created_utc DESC,w.site_id DESC LIMIT 200";
+        cmd.CommandText = "SELECT w.site_id,w.site_name,w.server_id,d.hostname,j.port,j.state,(j.state='leased' AND (j.lease_until_utc IS NULL OR j.lease_until_utc<=UTC_TIMESTAMP(6))),w.created_utc,w.deprovisioned_utc FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary' WHERE w.tenant_id=@tenant ORDER BY w.created_utc DESC,w.site_id DESC LIMIT 200";
         cmd.Parameters.AddWithValue("@tenant", tenantId);
         var result = new List<WebsiteSummary>();
         await using (var reader = await cmd.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
-                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4), reader.GetString(5), reader.GetBoolean(6), DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc)));
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4), reader.GetString(5), reader.GetBoolean(6), DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc), reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc)));
         await tx.CommitAsync(token);
         return result;
     }
@@ -173,7 +173,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
                     ? (AccountStateResult.Success,Guid.Parse(r.GetString(0))) : (AccountStateResult.Conflict,Guid.Empty);
         await using var check = conn.CreateCommand();
         check.Transaction = tx;
-        check.CommandText = "SELECT j.job_id FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_servers s ON s.server_id=w.server_id JOIN tenant_servers t ON t.server_id=w.server_id AND t.tenant_id=w.tenant_id WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded' AND s.platform='windows' AND s.enabled=1 FOR UPDATE";
+        check.CommandText = "SELECT j.job_id FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_servers s ON s.server_id=w.server_id JOIN tenant_servers t ON t.server_id=w.server_id AND t.tenant_id=w.tenant_id WHERE w.site_id=@site AND w.tenant_id=@tenant AND w.deprovisioned_utc IS NULL AND j.state='succeeded' AND s.platform='windows' AND s.enabled=1 FOR UPDATE";
         check.Parameters.AddWithValue("@site",siteId.ToString("D"));
         check.Parameters.AddWithValue("@tenant",tenantId);
         if (await check.ExecuteScalarAsync(token) is null) return (AccountStateResult.Conflict,Guid.Empty);
