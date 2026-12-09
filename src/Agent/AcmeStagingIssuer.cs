@@ -21,19 +21,23 @@ internal static class AcmeStagingIssuer
         if (savedPem is null)
         {
             acme = new AcmeContext(WellKnownServers.LetsEncryptStagingV2);
-            await acme.NewAccount(new[] { "mailto:" + accountEmail }, true, cancellationToken: token);
+            token.ThrowIfCancellationRequested();
+            await acme.NewAccount(new[] { "mailto:" + accountEmail }, true);
             AcmeAccountKeyStore.SaveNew(protectedAccountKeyFile, acme.AccountKey.ToPem());
         }
         else
         {
             acme = new AcmeContext(WellKnownServers.LetsEncryptStagingV2, KeyFactory.FromPem(savedPem));
-            await acme.Account(token);
+            token.ThrowIfCancellationRequested();
+            await acme.Account();
         }
 
-        var order = await acme.NewOrder(new[] { hostname }, cancellationToken: token);
-        var authorizations = await order.Authorizations(token);
+        token.ThrowIfCancellationRequested();
+        var order = await acme.NewOrder(new[] { hostname });
+        token.ThrowIfCancellationRequested();
+        var authorizations = await order.Authorizations();
         if (authorizations.Count != 1) throw new InvalidOperationException("Unexpected ACME authorization count.");
-        var challenge = await authorizations[0].Http(token);
+        var challenge = await authorizations[0].Http();
         var challengeToken = challenge.Token;
         var keyAuthorization = challenge.KeyAuthz;
         if (string.IsNullOrWhiteSpace(challengeToken) || string.IsNullOrWhiteSpace(keyAuthorization))
@@ -44,10 +48,12 @@ internal static class AcmeStagingIssuer
         {
             await IisHttp01ChallengeAction.PlaceAndVerifyAsync(siteId, privateRoot, documentRoot, hostname, challengeToken, keyAuthorization, token);
             challengePlaced = true;
-            await challenge.Validate(token);
+            token.ThrowIfCancellationRequested();
+            await challenge.Validate();
 
             var certificateKey = KeyFactory.NewKey(KeyAlgorithm.ES256);
-            var chain = await order.Generate(new CsrInfo { CommonName = hostname }, certificateKey, cancellationToken: token);
+            token.ThrowIfCancellationRequested();
+            var chain = await order.Generate(new CsrInfo { CommonName = hostname }, certificateKey);
             var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(18));
             var pfx = chain.ToPfx(certificateKey).Build("ESC-" + siteId.ToString("N"), password);
             try
