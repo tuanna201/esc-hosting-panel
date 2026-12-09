@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Https;
 using System.Security.Cryptography.X509Certificates;
 using MySqlConnector;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.Http.Features;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -43,6 +44,7 @@ MariaDbTransferSecretStore? transferSecrets = null;
 DatabaseSecretProtector? databaseProtector = null;
 MariaDbWebsiteDatabaseStore? websiteDatabases = null;
 MariaDbBackupStore? backups = null;
+MariaDbBackupAutomationStore? backupAutomation = null;
 if (experimentalAuth)
 {
     var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
@@ -141,6 +143,7 @@ if (experimentalAuth)
     siteServices = new MariaDbSiteServicesStore(db);
     websiteDatabases = new MariaDbWebsiteDatabaseStore(db, databaseProtector);
     backups = new MariaDbBackupStore(db);
+    backupAutomation = new MariaDbBackupAutomationStore(db);
     serverRuntimes = new MariaDbServerRuntimeStore(db);
     automaticSsl = new MariaDbAutomaticSslStore(db);
     if (config["ESC_PANEL_SSL_RENEWAL_SCHEDULER"] == "1")
@@ -301,6 +304,23 @@ if (experimentalAuth)
             return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backup-schedule", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await backupAutomation!.GetScheduleAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+        return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backup-schedule", async (string tenantId, Guid siteId, BackupScheduleRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return ServerStateResponse(await backupAutomation!.SetScheduleAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Scope, request.Cadence, request.DayOfWeek, request.TimeUtc, request.RetentionDays, request.Enabled, token));
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -339,6 +359,40 @@ if (experimentalAuth)
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports", async (string tenantId, Guid siteId, Guid backupId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await backupAutomation!.RequestExportAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+        return result.Result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Json(new { exportId = result.ExportId, operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports", async (string tenantId, Guid siteId, Guid backupId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await backupAutomation!.ListExportsAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+        return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports/{exportId:guid}/download", async (string tenantId, Guid siteId, Guid backupId, Guid exportId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var authorization = await backupAutomation!.AuthorizeExportDownloadAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, exportId, token);
+        if (authorization.Result == AccountStateResult.Forbidden) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (authorization.Result != AccountStateResult.Success) return Results.NotFound();
+        var root = config["ESC_PANEL_LAB_EXPORT_ROOT"];
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root) || !Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+            return Results.Conflict(new { code = "export_root_unavailable" });
+        var file = Path.Combine(Path.GetFullPath(root), exportId.ToString("N") + ".escbackup.zip");
+        if (!File.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return Results.NotFound();
+        return Results.File(file, "application/zip", "esc-backup-" + backupId.ToString("N") + ".escbackup.zip", enableRangeProcessing: true);
     });
     app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/restore", async (string tenantId, Guid siteId, Guid backupId, BackupRestoreRequest request, HttpContext context, CancellationToken token) =>
     {
@@ -891,6 +945,27 @@ if (experimentalAuth)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    app.MapGet("/api/v1/admin/servers/{serverId}/backup-storage", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backupAutomation!.GetStorageAsync(session.AccountId, session.SessionId, serverId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/backup-storage", async (string serverId, BackupStorageRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return ServerStateResponse(await backupAutomation!.SetStorageAsync(session.AccountId, session.SessionId, serverId, request.Provider, request.Endpoint, request.Region, request.Bucket, request.Prefix, request.Enabled, token));
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/admin/servers/{serverId}/database-engines", async (string serverId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -1152,6 +1227,7 @@ if (agentMtls)
         if (config["ESC_PANEL_LAB_BACKUP"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
+        await backupAutomation!.EnqueueDueSchedulesAuthenticatedAsync(identity, token);
         var lease = await backups!.TryClaimAuthenticatedAsync(identity, token);
         return lease is null ? Results.NoContent() : Results.Ok(lease);
     });
@@ -1181,6 +1257,81 @@ if (agentMtls)
         if (identity is null) return Results.Unauthorized();
         return await backups!.CompleteRestoreAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, request.ErrorCode, token)
             ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/backup-retention/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_RETENTION"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await backupAutomation!.TryClaimRetentionCleanupAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/backup-retention/{operationId:guid}/complete", async (Guid operationId, AgentRetentionCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_RETENTION"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await backupAutomation!.CompleteRetentionCleanupAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, request.ErrorCode, token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/backup-exports/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_EXPORT"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await backupAutomation!.TryClaimExportAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPut("/agent/v1/backup-exports/{exportId:guid}/upload", async (Guid exportId, Guid operationId, Guid leaseToken, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_EXPORT"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        if (!await backupAutomation!.ValidateExportUploadAuthenticatedAsync(identity, operationId, leaseToken, exportId, token)) return Results.Conflict();
+
+        var root = config["ESC_PANEL_LAB_EXPORT_ROOT"];
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root) || !Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+            return Results.Conflict(new { code = "export_root_unavailable" });
+
+        const long maxBytes = 100L * 1024 * 1024 * 1024;
+        var sizeFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (sizeFeature is not null && !sizeFeature.IsReadOnly) sizeFeature.MaxRequestBodySize = maxBytes;
+        if (context.Request.ContentLength is <= 0 or > maxBytes) return Results.BadRequest();
+
+        var finalPath = Path.Combine(Path.GetFullPath(root), exportId.ToString("N") + ".escbackup.zip");
+        var partialPath = finalPath + "." + Guid.NewGuid().ToString("N") + ".partial";
+        long total = 0;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        try
+        {
+            await using (var output = new FileStream(partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                var buffer = new byte[1024 * 1024];
+                while (true)
+                {
+                    var read = await context.Request.Body.ReadAsync(buffer.AsMemory(), token);
+                    if (read == 0) break;
+                    total = checked(total + read);
+                    if (total > maxBytes) return Results.BadRequest();
+                    hash.AppendData(buffer, 0, read);
+                    await output.WriteAsync(buffer.AsMemory(0, read), token);
+                }
+            }
+            if (total == 0) return Results.BadRequest();
+            var sha = Convert.ToHexString(hash.GetHashAndReset());
+            if (File.Exists(finalPath)) File.Delete(finalPath);
+            File.Move(partialPath, finalPath);
+            if (!await backupAutomation.CompleteExportUploadAuthenticatedAsync(identity, operationId, leaseToken, exportId, checked((ulong)total), sha, token))
+            {
+                File.Delete(finalPath);
+                return Results.Conflict();
+            }
+            return Results.NoContent();
+        }
+        finally
+        {
+            try { if (File.Exists(partialPath)) File.Delete(partialPath); } catch { }
+        }
     });
     app.MapPost("/agent/v1/database-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
@@ -1311,6 +1462,7 @@ public record TenantMembershipRequest(bool? Assigned);
 public record AccountStateRequest(bool? Enabled);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
+public record AgentRetentionCompletion(Guid LeaseToken, bool Success, string? ErrorCode);
 public record AgentRestoreCompletion(Guid LeaseToken, bool Success, string? ErrorCode);
 public record AgentBackupItemResult(Guid ItemId, string? Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string? Sha256, string? StorageKey, string? State, string? ErrorCode);
 public record AgentBackupCompletion(Guid LeaseToken, bool Success, ulong TotalSizeBytes, string? ManifestSha256, string? ErrorCode, IReadOnlyList<AgentBackupItemResult>? Items);
@@ -1323,6 +1475,8 @@ public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
+public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);
 public record BackupRestoreRequest(bool Confirm);
 public record BackupCreateRequest(string? Scope, int RetentionDays);
 public record DatabaseCreateRequest(string? Engine, int QuotaMb);
