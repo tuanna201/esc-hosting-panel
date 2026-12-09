@@ -155,7 +155,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
 
     public async Task<(AccountStateResult Result, Guid OperationId)> QueueOperationAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, string? kind, string key, CancellationToken token = default)
     {
-        if (!ValidId(tenantId) || siteId == Guid.Empty || kind is not ("start" or "stop" or "restart") || !ValidId(key) || key.Length < 8)
+        if (!ValidId(tenantId) || siteId == Guid.Empty || kind is not ("start" or "stop" or "restart" or "removeIis") || !ValidId(key) || key.Length < 8)
             throw new ArgumentException("Invalid operation.");
         await using var conn = new MySqlConnection(connectionString);
         await conn.OpenAsync(token);
@@ -193,7 +193,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         audit.CommandText="INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,UTC_TIMESTAMP(6),@actor,@action,@site,'success',@operation)";
         audit.Parameters.AddWithValue("@event",Guid.NewGuid().ToString("D"));
         audit.Parameters.AddWithValue("@actor",accountId.ToString("D"));
-        audit.Parameters.AddWithValue("@action","website."+kind+".requested");
+        audit.Parameters.AddWithValue("@action", kind == "removeIis" ? "website.deprovision.requested" : "website."+kind+".requested");
         audit.Parameters.AddWithValue("@site",siteId.ToString("D"));
         audit.Parameters.AddWithValue("@operation",id.ToString("D"));
         await audit.ExecuteNonQueryAsync(token);
