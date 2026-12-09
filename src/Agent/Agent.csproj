@@ -5,6 +5,7 @@
     <PackageReference Include="Microsoft.Web.Administration" Version="11.1.0" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.8" />
     <PackageReference Include="MySqlConnector" Version="3.0.0" />
+    <PackageReference Include="AWSSDK.S3" Version="4.1.4" />
     <PackageReference Include="Certes" Version="4.1.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
     <ProjectReference Include="../Core/Core.csproj" />
