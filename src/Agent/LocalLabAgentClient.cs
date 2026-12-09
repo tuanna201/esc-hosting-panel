@@ -209,13 +209,14 @@ public sealed class LocalLabAgentClient : IDisposable
             lease.Items is null || lease.Items.Count is < 1 or > 101 || lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(2))
             throw new InvalidOperationException("Invalid backup export lease.");
 
-        var result = await BackupMaintenanceAction.CreateExportAsync(
-            lease.ExportId, lease.BackupId, lease.SiteId, lease.ManifestSha256,
-            new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
-            lease.Items.Select(i => new BackupMaintenanceAction.ExportItem(i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.SizeBytes,i.Sha256,i.StorageKey)).ToArray(),
-            cancellationToken);
+        BackupMaintenanceAction.ExportResult? result = null;
         try
         {
+            result = await BackupMaintenanceAction.CreateExportAsync(
+                lease.ExportId, lease.BackupId, lease.SiteId, lease.ManifestSha256,
+                new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
+                lease.Items.Select(i => new BackupMaintenanceAction.ExportItem(i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.SizeBytes,i.Sha256,i.StorageKey)).ToArray(),
+                cancellationToken);
             await using var input = new FileStream(result.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024*1024, FileOptions.Asynchronous|FileOptions.SequentialScan);
             using var content = new StreamContent(input, 1024*1024);
             content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/zip");
@@ -226,9 +227,20 @@ public sealed class LocalLabAgentClient : IDisposable
             upload.EnsureSuccessStatusCode();
             return LabAgentResult.Succeeded;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            try
+            {
+                using var fail = await http.PostAsJsonAsync($"/agent/v1/backup-exports/{lease.ExportId:D}/fail",
+                    new { operationId = lease.OperationId, leaseToken = lease.LeaseToken, errorCode = "export-build-or-upload-failed" }, CancellationToken.None);
+            }
+            catch { }
+            return LabAgentResult.NeedsAttention;
+        }
         finally
         {
-            BackupMaintenanceAction.DeleteExportFile(result.Path);
+            if (result is not null) BackupMaintenanceAction.DeleteExportFile(result.Path);
         }
     }
 
