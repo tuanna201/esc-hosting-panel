@@ -244,7 +244,7 @@ var app = builder.Build();
 if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
 if (transferProtector is not null) app.Lifetime.ApplicationStopped.Register(transferProtector.Dispose);
 if (databaseProtector is not null) app.Lifetime.ApplicationStopped.Register(databaseProtector.Dispose);
-if (memberWebhookKey is not null) app.Lifetime.ApplicationStopped.Register(() => CryptographicOperations.ZeroMemory(memberWebhookKey));
+if (memberWebhookKey is { } memberKeyToClear) app.Lifetime.ApplicationStopped.Register(() => CryptographicOperations.ZeroMemory(memberKeyToClear));
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
 var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
 app.Use(async (context, next) =>
@@ -1548,7 +1548,8 @@ if (agentMtls)
 if (agentMtls && config["ESC_PANEL_LAB_STDIN_SHUTDOWN"] == "1")
     _ = Task.Run(async () => { await Console.In.ReadLineAsync(); app.Lifetime.StopApplication(); });
 app.Run();
-if (experimentalAuth && memberWebhookKey is not null && memberIntegration is not null)
+var configuredMemberWebhookKey = memberWebhookKey;
+if (experimentalAuth && configuredMemberWebhookKey is not null && memberIntegration is not null)
 {
     app.MapPost("/api/v1/integrations/member/services/sync", async (HttpContext context, CancellationToken token) =>
     {
@@ -1574,7 +1575,7 @@ if (experimentalAuth && memberWebhookKey is not null && memberIntegration is not
         var canonical=new byte[timestampBytes.Length+body.Length];
         Buffer.BlockCopy(timestampBytes,0,canonical,0,timestampBytes.Length);
         Buffer.BlockCopy(body,0,canonical,timestampBytes.Length,body.Length);
-        var expectedSignature=HMACSHA256.HashData(memberWebhookKey,canonical);
+        var expectedSignature=HMACSHA256.HashData(configuredMemberWebhookKey,canonical);
         var signatureOk=supplied.Length==expectedSignature.Length&&CryptographicOperations.FixedTimeEquals(supplied,expectedSignature);
         CryptographicOperations.ZeroMemory(supplied);CryptographicOperations.ZeroMemory(expectedSignature);CryptographicOperations.ZeroMemory(canonical);
         if(!signatureOk){CryptographicOperations.ZeroMemory(body);return Results.Unauthorized();}
