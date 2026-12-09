@@ -172,7 +172,7 @@ public sealed class MariaDbJobQueue(string connectionString)
         if (await tenant.ExecuteScalarAsync(token) is null) throw new AuthorizationRevokedException();
         await using var site = conn.CreateCommand();
         site.Transaction = tx;
-        site.CommandText = "INSERT INTO hosting_websites (site_id,tenant_id,subscription_id,server_id,site_name,create_job_id,created_utc) VALUES (@id,@tenant,@subscription,@server,@name,@job,UTC_TIMESTAMP(6))";
+        site.CommandText = "INSERT INTO hosting_websites (site_id,tenant_id,subscription_id,storage_layout_version,server_id,site_name,create_job_id,created_utc) VALUES (@id,@tenant,@subscription,2,@server,@name,@job,UTC_TIMESTAMP(6))";
         site.Parameters.AddWithValue("@id", jobId.ToString("D"));
         site.Parameters.AddWithValue("@job", jobId.ToString("D"));
         site.Parameters.AddWithValue("@tenant", request.TenantId);
