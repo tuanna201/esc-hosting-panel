@@ -89,7 +89,7 @@ trigger_prefix=VALUES(trigger_prefix),trigger_sha256=VALUES(trigger_sha256),upda
 
     public async Task<GithubDeployQueued?> QueueExternalAsync(Guid siteId,string? triggerToken,string? commit,string? idempotency,CancellationToken token=default)
     {
-        if(siteId==Guid.Empty||string.IsNullOrWhiteSpace(triggerToken)||!triggerToken.StartsWith("escg_",StringComparison.Ordinal)||!ValidCommit(commit)||!ValidKey(idempotency))return null;
+        if(siteId==Guid.Empty||string.IsNullOrWhiteSpace(triggerToken)||triggerToken.Length is <45 or >80||!triggerToken.StartsWith("escg_",StringComparison.Ordinal)||!ValidCommit(commit)||!ValidKey(idempotency))return null;
         var raw=Encoding.ASCII.GetBytes(triggerToken);var hash=SHA256.HashData(raw);CryptographicOperations.ZeroMemory(raw);
         try
         {
@@ -110,6 +110,18 @@ FOR UPDATE";auth.Parameters.AddWithValue("@site",siteId.ToString("D"));auth.Para
             await AuditAsync(conn,tx,"github-trigger","github.deployment.queue",siteId.ToString("D"),result.JobId,token);await tx.CommitAsync(token);return result;
         }
         finally{CryptographicOperations.ZeroMemory(hash);}
+    }
+
+    public async Task<AccountStateResult> RetryAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,Guid jobId,CancellationToken token=default)
+    {
+        if(!ValidId(tenantId,128)||siteId==Guid.Empty||jobId==Guid.Empty)throw new ArgumentException("Invalid deployment retry.");
+        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        if(!await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token))return AccountStateResult.Forbidden;
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText="UPDATE website_github_deploy_jobs SET state='queued',error_code=NULL,lease_token=NULL,lease_until_utc=NULL,finished_utc=NULL WHERE job_id=@job AND site_id=@site AND state='needsAttention'";
+        cmd.Parameters.AddWithValue("@job",jobId.ToString("D"));cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
+        if(await cmd.ExecuteNonQueryAsync(token)!=1)return AccountStateResult.Conflict;
+        await AuditAsync(conn,tx,accountId.ToString("D"),"github.deployment.retry",siteId.ToString("D"),jobId,token);await tx.CommitAsync(token);return AccountStateResult.Success;
     }
 
     public async Task<GithubDeployLease?> TryClaimAuthenticatedAsync(AgentIdentity identity,CancellationToken token=default)
