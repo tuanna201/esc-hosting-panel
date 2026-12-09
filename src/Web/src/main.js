@@ -490,9 +490,10 @@ createApp({
   async function downloadBackupExport(backup,entry){
    if(backupBusy.value)return;backupBusy.value=true;backupError.value='';
    try{
-    const r=await fetch('/api/v1/tenants/'+encodeURIComponent(tenant.value)+'/websites/'+encodeURIComponent(backupSite.value)+'/backups/'+encodeURIComponent(backup.backupId)+'/exports/'+encodeURIComponent(entry.exportId)+'/download',{headers:authHeaders(),cache:'no-store'});
-    if(!r.ok)throw Error('HTTP '+r.status);
-    const blob=await r.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='esc-backup-'+backup.backupId+'.escbackup.zip';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    const base='/api/v1/tenants/'+encodeURIComponent(tenant.value)+'/websites/'+encodeURIComponent(backupSite.value)+'/backups/'+encodeURIComponent(backup.backupId)+'/exports/'+encodeURIComponent(entry.exportId);
+    const r=await fetch(base+'/download-ticket',{method:'POST',headers:authHeaders(),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
+    const d=await r.json();if(!d.ticket)throw Error('Missing download ticket');
+    const a=document.createElement('a');a.href=base+'/download?ticket='+encodeURIComponent(d.ticket);a.download='esc-backup-'+backup.backupId+'.escbackup.zip';document.body.appendChild(a);a.click();a.remove();
    }catch(e){backupError.value=e.message;}finally{backupBusy.value=false;}
   }
   async function backupStorageAdmin(serverId,save=false){
