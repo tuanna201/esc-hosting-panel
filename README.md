@@ -52,6 +52,12 @@ Kênh mTLS chỉ bật với cấu hình lab rõ ràng, database cố định `1
 
 Các bước IIS nội bộ và lệnh `--iis-vm-smoke` được chặn mặc định; cách chuẩn bị VM và hiểu kết quả ở tài liệu VM. Khi kết quả commit không chắc chắn, ACL thay đổi, thư mục không rỗng hoặc bù trừ lỗi, phải kiểm tra thủ công. Không tự xóa đệ quy dữ liệu website.
 
+## Website Retention / Restore / Purge (lab)
+
+Khi Agent xác minh gỡ website khỏi IIS, dữ liệu được giữ lại mặc định **30 ngày**. Hệ thống có API và giao diện để xem thời hạn, yêu cầu khôi phục, yêu cầu purge, duyệt purge bằng quản trị viên thứ hai (chỉ sau khi hết thời gian lưu giữ) và hủy yêu cầu. Mọi thay đổi trạng thái đều ghi audit.
+
+**Quan trọng:** Restore/Re-activate hiện mới ghi yêu cầu để kiểm tra thủ công; **chưa tự tạo lại IIS/site**. Purge hiện chỉ là quy trình phê duyệt hai người; **chưa có worker xóa file, database, certificate hoặc backup**. Không xóa tự động khi hết hạn retention. Chi tiết và các trường hợp QA: [docs/website-retention-purge.md](docs/website-retention-purge.md).
+
 ## Kiểm thử
 
 Cài thư viện giao diện bằng `npm ci`, rồi chạy `powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-All.ps1`. Bộ này chạy kiểm thử lõi, API localhost, agent, ACL mới trong workspace, cú pháp PowerShell và build frontend; mặc định bỏ qua DB. Kiểm thử ACL tạo các thư mục mới trong `.tools/acl-tests`, không chứng minh hai tenant thực không truy cập lẫn nhau.
