@@ -1,0 +1,134 @@
+using MySqlConnector;
+
+namespace Esc.Panel.Data;
+
+public sealed record WebsiteOperationLease(
+    Guid OperationId,
+    Guid LeaseToken,
+    Guid SiteId,
+    string Kind,
+    string PrimaryHostname,
+    IReadOnlyList<string> Hostnames,
+    int Port,
+    string DocumentRoot,
+    string RuntimeKind,
+    string? RuntimeVersion,
+    int CpuLimitPercent,
+    int PrivateMemoryMb,
+    DateTime ExpiresUtc);
+
+public sealed class MariaDbWebsiteOperationLeases(string connectionString)
+{
+    public async Task<WebsiteOperationLease?> TryClaimAuthenticatedAsync(AgentIdentity identity, CancellationToken token = default)
+    {
+        if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256)) return null;
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return null;
+
+        Guid operationId, siteId;
+        string kind, primary, documentRoot, runtimeKind;
+        string? runtimeVersion;
+        int port, cpu, memory;
+        await using (var select = conn.CreateCommand())
+        {
+            select.Transaction = tx;
+            select.CommandText = @"SELECT o.operation_id,o.site_id,o.operation_kind,d.hostname,j.port,
+ s.document_root,s.runtime_kind,s.runtime_version,s.cpu_limit_percent,s.private_memory_mb
+FROM website_operations o
+JOIN hosting_websites w ON w.site_id=o.site_id
+JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id
+JOIN website_hosting_settings s ON s.site_id=w.site_id
+JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
+JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AND hs.enabled=1
+JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
+WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded'
+ORDER BY o.created_utc,o.operation_id
+LIMIT 1 FOR UPDATE SKIP LOCKED";
+            select.Parameters.AddWithValue("@server", identity.ServerId);
+            await using var reader = await select.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return null;
+            operationId = Guid.Parse(reader.GetString(0));
+            siteId = Guid.Parse(reader.GetString(1));
+            kind = reader.GetString(2);
+            primary = reader.GetString(3);
+            port = reader.GetInt32(4);
+            documentRoot = reader.GetString(5);
+            runtimeKind = reader.GetString(6);
+            runtimeVersion = reader.IsDBNull(7) ? null : reader.GetString(7);
+            cpu = reader.GetInt32(8);
+            memory = checked((int)reader.GetUInt32(9));
+        }
+
+        var hosts = new List<string>();
+        await using (var domains = conn.CreateCommand())
+        {
+            domains.Transaction = tx;
+            domains.CommandText = "SELECT hostname FROM hosting_domains WHERE site_id=@site ORDER BY domain_kind='primary' DESC,hostname LIMIT 201";
+            domains.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await using var reader = await domains.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token)) hosts.Add(reader.GetString(0));
+        }
+        if (hosts.Count == 0 || !hosts.Contains(primary, StringComparer.OrdinalIgnoreCase)) return null;
+
+        var lease = Guid.NewGuid();
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = "UPDATE website_operations SET state='leased',lease_token=@lease,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 2 MINUTE) WHERE operation_id=@id AND state='queued'";
+        update.Parameters.AddWithValue("@lease", lease.ToString("D"));
+        update.Parameters.AddWithValue("@id", operationId.ToString("D"));
+        if (await update.ExecuteNonQueryAsync(token) != 1) return null;
+
+        await using var expiry = conn.CreateCommand();
+        expiry.Transaction = tx;
+        expiry.CommandText = "SELECT lease_until_utc FROM website_operations WHERE operation_id=@id";
+        expiry.Parameters.AddWithValue("@id", operationId.ToString("D"));
+        var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing operation lease expiry.")), DateTimeKind.Utc);
+
+        await AuditAsync(conn, tx, identity.ServerId, "website.operation.claim", operationId, "success", token);
+        await tx.CommitAsync(token);
+        return new(operationId, lease, siteId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires);
+    }
+
+    public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid operationId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
+    {
+        if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256) || operationId == Guid.Empty || leaseToken == Guid.Empty) return false;
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return false;
+
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = @"UPDATE website_operations o
+JOIN hosting_websites w ON w.site_id=o.site_id
+SET o.state=@state,o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=CASE WHEN @verified=1 THEN UTC_TIMESTAMP(6) ELSE NULL END
+WHERE o.operation_id=@id AND w.server_id=@server AND o.state='leased'
+  AND o.lease_token=@lease AND o.lease_until_utc>UTC_TIMESTAMP(6)";
+        update.Parameters.AddWithValue("@state", verifiedSuccess ? "succeeded" : "needsAttention");
+        update.Parameters.AddWithValue("@verified", verifiedSuccess ? 1 : 0);
+        update.Parameters.AddWithValue("@id", operationId.ToString("D"));
+        update.Parameters.AddWithValue("@server", identity.ServerId);
+        update.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
+        if (await update.ExecuteNonQueryAsync(token) != 1) return false;
+
+        await AuditAsync(conn, tx, identity.ServerId, "website.operation.complete", operationId, verifiedSuccess ? "success" : "failure", token);
+        await tx.CommitAsync(token);
+        return true;
+    }
+
+    private static async Task AuditAsync(MySqlConnection conn, MySqlTransaction tx, string actor, string action, Guid operationId, string outcome, CancellationToken token)
+    {
+        await using var audit = conn.CreateCommand();
+        audit.Transaction = tx;
+        audit.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,UTC_TIMESTAMP(6),@actor,@action,@target,@outcome,@correlation)";
+        audit.Parameters.AddWithValue("@event", Guid.NewGuid().ToString("D"));
+        audit.Parameters.AddWithValue("@actor", actor);
+        audit.Parameters.AddWithValue("@action", action);
+        audit.Parameters.AddWithValue("@target", operationId.ToString("D"));
+        audit.Parameters.AddWithValue("@outcome", outcome);
+        audit.Parameters.AddWithValue("@correlation", operationId.ToString("D"));
+        await audit.ExecuteNonQueryAsync(token);
+    }
+}
