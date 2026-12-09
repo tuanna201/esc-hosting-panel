@@ -144,6 +144,52 @@ public sealed class LocalLabAgentClient : IDisposable
         finally { journal?.Dispose(); }
     }
 
+    internal async Task<LabAgentResult> RunAcmeStagingOnceAsync(string privateRoot, string accountEmail, string protectedAccountKeyFile, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+        if (!Path.IsPathFullyQualified(privateRoot) || !Path.IsPathFullyQualified(protectedAccountKeyFile))
+            throw new ArgumentException("Absolute lab paths required.");
+
+        using var response = await http.PostAsync("/agent/v1/ssl-orders/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabAcmeOrderLease>(cancellationToken) ?? throw new InvalidOperationException("Missing ACME order.");
+        if (lease.OrderId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.SiteId == Guid.Empty ||
+            lease.Provider != "acme-http01" || lease.Port != 80 ||
+            SiteValidator.Validate(new SiteRequest("ssl", lease.Hostname, 80)).Count != 0 ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(1))
+        {
+            using var bad = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/fail",
+                new { leaseToken = lease.LeaseToken, errorCode = "invalid-acme-lease" }, cancellationToken);
+            bad.EnsureSuccessStatusCode();
+            return LabAgentResult.NeedsAttention;
+        }
+
+        try
+        {
+            var issued = await AcmeStagingIssuer.IssueAsync(lease.SiteId, lease.Hostname, privateRoot, lease.DocumentRoot, accountEmail, protectedAccountKeyFile, cancellationToken);
+            using var report = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/complete",
+                new { leaseToken = lease.LeaseToken, certificateSha256 = issued.Sha256, notAfterUtc = issued.NotAfterUtc }, cancellationToken);
+            report.EnsureSuccessStatusCode();
+            return LabAgentResult.Succeeded;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            try
+            {
+                using var fail = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/fail",
+                    new { leaseToken = lease.LeaseToken, errorCode = "acme-staging-failed" }, CancellationToken.None);
+            }
+            catch { }
+            return LabAgentResult.NeedsAttention;
+        }
+    }
+
+    private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
     private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc);
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
     private static bool PrivateIpv4(IPAddress ip)
