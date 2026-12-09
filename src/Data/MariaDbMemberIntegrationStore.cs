@@ -61,10 +61,10 @@ ON DUPLICATE KEY UPDATE plan_id=VALUES(plan_id),enabled=VALUES(enabled),updated_
                 if(stored.Length!=32||!CryptographicOperations.FixedTimeEquals(stored,requestHash.Span))throw new MemberEventConflictException();
                 if(!r.IsDBNull(1)&&r.GetString(2)=="success")
                 {
-                    var subscriptionId=Guid.Parse(r.GetString(1));
+                    var existingSubscriptionId=Guid.Parse(r.GetString(1));
                     await r.DisposeAsync();
-                    await using var state=conn.CreateCommand();state.Transaction=tx;state.CommandText="SELECT status FROM hosting_subscriptions WHERE subscription_id=@id";state.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));var status=await state.ExecuteScalarAsync(token) as string??"unknown";
-                    await tx.CommitAsync(token);return new(subscriptionId,status,true);
+                    await using var state=conn.CreateCommand();state.Transaction=tx;state.CommandText="SELECT status FROM hosting_subscriptions WHERE subscription_id=@id";state.Parameters.AddWithValue("@id",existingSubscriptionId.ToString("D"));var status=await state.ExecuteScalarAsync(token) as string??"unknown";
+                    await tx.CommitAsync(token);return new(existingSubscriptionId,status,true);
                 }
                 throw new MemberEventConflictException();
             }
