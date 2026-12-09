@@ -1,3 +1,5 @@
+using Esc.Panel.Data;
+
 namespace Esc.Panel.Api;
 
 internal sealed class SslRenewalScheduler(MariaDbAutomaticSslStore store, ILogger<SslRenewalScheduler> logger) : BackgroundService
