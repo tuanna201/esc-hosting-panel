@@ -106,10 +106,20 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
         {
             using var cert = AgentCertificateSource.LoadClient();
             using var root = X509CertificateLoader.LoadCertificateFromFile(ca);
-            using var client = new LocalLabAgentClient(cert, root);
+            var remoteEndpoint = Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_QA_ENDPOINT");
+            Uri? remoteUri = null;
+            if (!string.IsNullOrWhiteSpace(remoteEndpoint))
+            {
+                if (Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_QA") != "ISOLATED_QA_ONLY" ||
+                    !Uri.TryCreate(remoteEndpoint, UriKind.Absolute, out remoteUri))
+                    throw new InvalidOperationException("Remote QA endpoint requires explicit isolated QA acknowledgement.");
+            }
+            using var client = new LocalLabAgentClient(cert, root, remoteUri);
             var executeIis = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
             var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
+            if (remoteUri is not null && (executeIis || claimWithoutExecution))
+                throw new InvalidOperationException("Remote QA permits telemetry only.");
             if (executeIis && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
             while (!token.IsCancellationRequested)
