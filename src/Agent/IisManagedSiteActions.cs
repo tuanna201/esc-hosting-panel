@@ -88,12 +88,26 @@ internal static class IisManagedSiteActions
         var actual = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var binding in site.Bindings)
         {
-            if (!string.Equals(binding.Protocol, "http", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Unexpected non-HTTP binding.");
-            var expectedPrefix = "*:" + port + ":";
-            if (!binding.BindingInformation.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Unexpected binding endpoint.");
-            actual.Add(binding.BindingInformation[expectedPrefix.Length..]);
+            if (string.Equals(binding.Protocol, "http", StringComparison.OrdinalIgnoreCase))
+            {
+                var expectedPrefix = "*:" + port + ":";
+                if (!binding.BindingInformation.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Unexpected HTTP binding endpoint.");
+                actual.Add(binding.BindingInformation[expectedPrefix.Length..]);
+                continue;
+            }
+            if (string.Equals(binding.Protocol, "https", StringComparison.OrdinalIgnoreCase))
+            {
+                const string httpsPrefix = "*:443:";
+                if (!binding.BindingInformation.StartsWith(httpsPrefix, StringComparison.OrdinalIgnoreCase) ||
+                    !hosts.Contains(binding.BindingInformation[httpsPrefix.Length..]) ||
+                    binding.SslFlags != SslFlags.Sni || binding.CertificateHash is not { Length: > 0 } ||
+                    !string.Equals(binding.CertificateStoreName, "My", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Unexpected HTTPS SNI binding.");
+                continue;
+            }
+            throw new InvalidOperationException("Unexpected IIS binding protocol.");
         }
-        if (!actual.SetEquals(hosts)) throw new InvalidOperationException("IIS binding set differs from catalog.");
+        if (!actual.SetEquals(hosts)) throw new InvalidOperationException("HTTP binding set differs from catalog.");
 
         var anonymous = manager.GetApplicationHostConfiguration().GetSection("system.webServer/security/authentication/anonymousAuthentication", name);
         if (!string.Equals(anonymous["userName"] as string, "", StringComparison.Ordinal)) throw new InvalidOperationException("Anonymous identity differs.");
