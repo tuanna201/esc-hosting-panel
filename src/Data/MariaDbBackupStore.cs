@@ -2,7 +2,7 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
-public sealed record BackupSummary(Guid BackupId,string Scope,string State,DateTime CreatedUtc,DateTime RetentionUntilUtc,ulong? TotalSizeBytes,string? ManifestSha256);
+public sealed record BackupSummary(Guid BackupId,string Scope,string State,DateTime CreatedUtc,DateTime RetentionUntilUtc,ulong? TotalSizeBytes,string? ManifestSha256,string? LastOperationKind,string? LastOperationState,string? LastErrorCode);
 public sealed record BackupItemSummary(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string State,ulong? SizeBytes,string? Sha256,string? ErrorCode);
 public sealed record BackupArtifactLease(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string? DatabaseName);
 public sealed record BackupOperationLease(Guid OperationId,Guid LeaseToken,Guid BackupId,Guid SiteId,string Scope,string DocumentRoot,IReadOnlyList<BackupArtifactLease> Items,DateTime ExpiresUtc);
@@ -16,8 +16,14 @@ public sealed class MariaDbBackupStore(string connectionString)
     {
         await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth.Result!=AccountStateResult.Success)return auth.Result==AccountStateResult.Forbidden?null:throw new KeyNotFoundException();
-        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT backup_id,scope_kind,state,created_utc,retention_until_utc,total_size_bytes,manifest_sha256 FROM hosting_backup_sets WHERE site_id=@site ORDER BY created_utc DESC,backup_id DESC LIMIT 100";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
-        var result=new List<BackupSummary>();await using(var r=await cmd.ExecuteReaderAsync(token))while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),DateTime.SpecifyKind(r.GetDateTime(3),DateTimeKind.Utc),DateTime.SpecifyKind(r.GetDateTime(4),DateTimeKind.Utc),r.IsDBNull(5)?null:r.GetUInt64(5),r.IsDBNull(6)?null:r.GetString(6)));
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT b.backup_id,b.scope_kind,b.state,b.created_utc,b.retention_until_utc,b.total_size_bytes,b.manifest_sha256,
+ o.operation_kind,o.state,o.error_code
+FROM hosting_backup_sets b
+LEFT JOIN hosting_backup_operations o ON o.operation_id=(
+ SELECT x.operation_id FROM hosting_backup_operations x WHERE x.backup_id=b.backup_id ORDER BY x.created_utc DESC,x.operation_id DESC LIMIT 1
+)
+WHERE b.site_id=@site ORDER BY b.created_utc DESC,b.backup_id DESC LIMIT 100";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
+        var result=new List<BackupSummary>();await using(var r=await cmd.ExecuteReaderAsync(token))while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),DateTime.SpecifyKind(r.GetDateTime(3),DateTimeKind.Utc),DateTime.SpecifyKind(r.GetDateTime(4),DateTimeKind.Utc),r.IsDBNull(5)?null:r.GetUInt64(5),r.IsDBNull(6)?null:r.GetString(6),r.IsDBNull(7)?null:r.GetString(7),r.IsDBNull(8)?null:r.GetString(8),r.IsDBNull(9)?null:r.GetString(9)));
         await tx.CommitAsync(token);return result;
     }
 
