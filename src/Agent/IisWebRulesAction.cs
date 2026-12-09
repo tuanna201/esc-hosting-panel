@@ -70,7 +70,7 @@ internal static class IisWebRulesAction
         var collection = section.GetCollection();
         foreach (var rule in rules)
         {
-            if (rule.StatusCode is < 400 or > 599 || !ValidRelativePath(rule.TargetValue))
+            if (rule.StatusCode is not int statusCode || statusCode is < 400 or > 599 || !ValidRelativePath(rule.TargetValue))
                 throw new ArgumentException("Invalid custom error rule.");
             var file = ResolveFile(contentRoot, rule.TargetValue);
             if (!File.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
@@ -79,10 +79,10 @@ internal static class IisWebRulesAction
             {
                 var status = Convert.ToInt32(collection[i]["statusCode"]);
                 var sub = Convert.ToInt32(collection[i]["subStatusCode"]);
-                if (status == rule.StatusCode && sub == -1) collection.RemoveAt(i);
+                if (status == statusCode && sub == -1) collection.RemoveAt(i);
             }
             var item = collection.CreateElement("error");
-            item["statusCode"] = rule.StatusCode.Value;
+            item["statusCode"] = statusCode;
             item["subStatusCode"] = -1;
             item["path"] = file;
             item["responseMode"] = "File";
