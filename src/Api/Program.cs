@@ -30,6 +30,7 @@ MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
 MariaDbWebsiteStore? websites = null;
+MariaDbSiteServicesStore? siteServices = null;
 MariaDbServerRuntimeStore? serverRuntimes = null;
 MariaDbAutomaticSslStore? automaticSsl = null;
 MariaDbJobRecoveryStore? recovery = null;
@@ -75,6 +76,7 @@ if (experimentalAuth)
     telemetry = new MariaDbTelemetryStore(db);
     jobs = new MariaDbJobQueue(db);
     websites = new MariaDbWebsiteStore(db);
+    siteServices = new MariaDbSiteServicesStore(db);
     serverRuntimes = new MariaDbServerRuntimeStore(db);
     automaticSsl = new MariaDbAutomaticSslStore(db);
     if (config["ESC_PANEL_SSL_RENEWAL_SCHEDULER"] == "1")
@@ -229,6 +231,136 @@ if (experimentalAuth)
             return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ListFileOperationsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files", async (string tenantId, Guid siteId, FileOperationRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.QueueFileOperationAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Kind, request.RelativePath, request.DestinationPath, request.ContentBase64, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files/{operationId:guid}/result", async (string tenantId, Guid siteId, Guid operationId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ReadFileOperationResultAsync(session.AccountId, session.SessionId, tenantId, siteId, operationId, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { contentBase64 = result.ResultBase64 }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/transfer-access", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ListTransferAccessAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/transfer-access", async (string tenantId, Guid siteId, TransferAccessRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.SetTransferAccessAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Protocol, request.LoginName, request.SshPublicKey, request.Enabled, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { accessId = result.AccessId }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = request.Protocol == "ftp" && request.Enabled ? "ftp_credential_channel_pending" : "conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/http-rules", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ListHttpRulesAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/http-rules", async (string tenantId, Guid siteId, HttpRuleRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.AddHttpRuleAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Kind, request.SourcePath, request.TargetValue, request.StatusCode, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { ruleId = result.RuleId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ListScheduledTasksAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks", async (string tenantId, Guid siteId, ScheduledTaskRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.AddScheduledTaskAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Name, request.ActionKind, request.ActionValue, request.ScheduleKind, request.ScheduleValue, request.Enabled, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { taskId = result.TaskId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -873,6 +1005,10 @@ public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record FileOperationRequest(string? Kind, string? RelativePath, string? DestinationPath, string? ContentBase64);
+public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, bool Enabled);
+public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);
+public record ScheduledTaskRequest(string? Name, string? ActionKind, string? ActionValue, string? ScheduleKind, string? ScheduleValue, bool Enabled);
 public record AutomaticSslRequest(bool Enabled);
 public record WebsiteHostingSettingsRequest(string? DocumentRoot, string? RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb);
 public record WebsiteOperationRequest(string? Kind);
