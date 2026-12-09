@@ -6,7 +6,7 @@ public static class AgentCertificateValidator
     private const string ClientAuthenticationOid = "1.3.6.1.5.5.7.3.2";
     // The pin is a server-controlled SHA-256 hash of the entire enrolled leaf certificate.
     // Enrollment, revocation policy and TLS handshake remain the host application's responsibility.
-    public static bool Validate(X509Certificate2? client, X509Certificate2? trustedRoot, string? expectedSha256, DateTimeOffset now)
+    public static bool Validate(X509Certificate2? client, X509Certificate2? trustedRoot, string? expectedSha256, DateTimeOffset now, bool requireOnlineRevocation = false)
     {
         if (client is null || trustedRoot is null || string.IsNullOrWhiteSpace(expectedSha256)) return false;
         var roots = trustedRoot.Extensions.OfType<X509BasicConstraintsExtension>().ToArray();
@@ -24,7 +24,9 @@ public static class AgentCertificateValidator
         chain.ChainPolicy.CustomTrustStore.Add(trustedRoot);
         chain.ChainPolicy.VerificationTime = now.UtcDateTime;
         // Disconnected alpha only: check revocation externally before enabling remote communication.
-        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.RevocationMode = requireOnlineRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
+        chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+        chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(5);
         chain.ChainPolicy.DisableCertificateDownloads = true;
         chain.ChainPolicy.ApplicationPolicy.Add(new Oid(ClientAuthenticationOid));
         return chain.Build(client);
