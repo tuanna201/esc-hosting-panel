@@ -65,7 +65,7 @@ Requirements:
 - The Agent writes a managed `Match User` block, validates the full sshd
   configuration with `sshd -t`, then restarts sshd.
 - The public key file is administrator/SYSTEM controlled.
-- FTP remains disabled until a one-time password delivery design is completed.
+- FTPS is separate from SFTP and requires its own one-time credential flow described below.
 
 QA must test account-name collision, disable/re-enable, invalid public keys,
 chroot escape attempts, sshd validation rollback, config restart failure and
@@ -105,10 +105,37 @@ QA must verify Task Scheduler registration under the dedicated account,
 batch-logon policy behavior, DPAPI recovery after Agent restart, file ACLs,
 PHP runtime mismatch, disabled task state and stale task cleanup.
 
-## Known blocker: FTP
+## FTPS / IIS FTP
 
-The panel can store an FTP access profile but intentionally refuses to enable
-it. FTP requires a one-time credential channel that can deliver a generated
-password once to an authenticated user without persisting plaintext in MariaDB
-or logs. Do not work around this by storing FTP passwords in configuration,
-audit records, task payloads or Git.
+FTPS uses a dedicated high port per website (20000–29999) and requires an
+existing HTTPS certificate on the primary hostname. Plain FTP is not enabled.
+
+API:
+```text
+ESC_PANEL_TRANSFER_KEY=<base64 32-byte dedicated key>
+ESC_PANEL_LAB_FTP=DISPOSABLE_VM_ONLY
+```
+
+Agent:
+```text
+ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS=DISPOSABLE_VM_ONLY
+ESC_AGENT_LAB_FTP=DISPOSABLE_VM_ONLY
+ESC_IIS_LAB_CONFIRM=DISPOSABLE_VM_ONLY
+```
+
+The Agent creates or updates a dedicated local Windows account, configures an
+IIS FTP binding on the requested port, enables Basic Authentication, disables
+anonymous authentication, requires SSL on both control and data channels, and
+adds an authorization rule only for the managed user. IIS FTP user isolation
+mode remains `None` because each managed website is its own FTP site/root and
+has only one panel-managed FTP account.
+
+The generated password travels only over the existing mTLS Agent channel. The
+API encrypts it with the dedicated transfer key and makes it available to an
+authorized user for one reveal within 15 minutes. It is never stored as
+plaintext in MariaDB or audit logs. Revealing the credential consumes it.
+
+QA must verify duplicate-port rejection on the same Windows server, TLS-required
+control/data channels, rejection when HTTPS certificate is absent, one-time
+credential expiry/consumption, password rotation on re-sync, account disable,
+and that FTP cannot traverse above the managed site root.
