@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using MySqlConnector;
 
 namespace Esc.Panel.Data;
@@ -201,6 +202,40 @@ WHERE e.export_id=@export AND o.operation_id=@op AND o.state='leased' AND o.leas
         cmd.Parameters.AddWithValue("@size",size);cmd.Parameters.AddWithValue("@sha",sha256);cmd.Parameters.AddWithValue("@export",exportId.ToString("D"));cmd.Parameters.AddWithValue("@op",operationId.ToString("D"));cmd.Parameters.AddWithValue("@lease",leaseToken.ToString("D"));cmd.Parameters.AddWithValue("@server",identity.ServerId);if(await cmd.ExecuteNonQueryAsync(token)!=1)return false;await tx.CommitAsync(token);return true;
     }
 
+    public async Task<(AccountStateResult Result,string? Ticket)> IssueExportDownloadTicketAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,Guid backupId,Guid exportId,CancellationToken token=default)
+    {
+        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth!=AccountStateResult.Success)return(auth,null);
+        await using(var verify=conn.CreateCommand()){verify.Transaction=tx;verify.CommandText="SELECT export_id FROM hosting_backup_exports WHERE export_id=@export AND backup_id=@backup AND site_id=@site AND state='ready' AND expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";verify.Parameters.AddWithValue("@export",exportId.ToString("D"));verify.Parameters.AddWithValue("@backup",backupId.ToString("D"));verify.Parameters.AddWithValue("@site",siteId.ToString("D"));if(await verify.ExecuteScalarAsync(token) is null)return(AccountStateResult.NotFound,null);}
+        var raw=RandomNumberGenerator.GetBytes(32);var hash=SHA256.HashData(raw);
+        try
+        {
+            var ticket=Convert.ToBase64String(raw).TrimEnd('=').Replace('+','-').Replace('/','_');
+            await using var update=conn.CreateCommand();update.Transaction=tx;update.CommandText="UPDATE hosting_backup_exports SET download_token_hash=@hash,download_token_expires_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 5 MINUTE) WHERE export_id=@export";update.Parameters.AddWithValue("@hash",hash);update.Parameters.AddWithValue("@export",exportId.ToString("D"));await update.ExecuteNonQueryAsync(token);await tx.CommitAsync(token);return(AccountStateResult.Success,ticket);
+        }
+        finally{CryptographicOperations.ZeroMemory(raw);CryptographicOperations.ZeroMemory(hash);}
+    }
+
+    public async Task<(AccountStateResult Result,string? Sha256,ulong? Size)> ConsumeExportDownloadTicketAsync(Guid siteId,Guid backupId,Guid exportId,string? ticket,CancellationToken token=default)
+    {
+        if(siteId==Guid.Empty||backupId==Guid.Empty||exportId==Guid.Empty||string.IsNullOrWhiteSpace(ticket))return(AccountStateResult.Forbidden,null,null);
+        byte[] raw;
+        try{raw=DecodeBase64Url(ticket);}
+        catch(FormatException){return(AccountStateResult.Forbidden,null,null);}
+        if(raw.Length!=32){CryptographicOperations.ZeroMemory(raw);return(AccountStateResult.Forbidden,null,null);}
+        var hash=SHA256.HashData(raw);CryptographicOperations.ZeroMemory(raw);
+        try
+        {
+            await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+            string sha;ulong size;
+            await using(var select=conn.CreateCommand()){select.Transaction=tx;select.CommandText=@"SELECT sha256,size_bytes FROM hosting_backup_exports
+WHERE export_id=@export AND backup_id=@backup AND site_id=@site AND state='ready' AND expires_utc>UTC_TIMESTAMP(6)
+AND download_token_hash=@hash AND download_token_expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";select.Parameters.AddWithValue("@export",exportId.ToString("D"));select.Parameters.AddWithValue("@backup",backupId.ToString("D"));select.Parameters.AddWithValue("@site",siteId.ToString("D"));select.Parameters.AddWithValue("@hash",hash);await using var r=await select.ExecuteReaderAsync(token);if(!await r.ReadAsync(token))return(AccountStateResult.NotFound,null,null);sha=r.GetString(0);size=r.GetUInt64(1);}
+            await using(var consume=conn.CreateCommand()){consume.Transaction=tx;consume.CommandText="UPDATE hosting_backup_exports SET download_token_hash=NULL,download_token_expires_utc=NULL,last_download_utc=UTC_TIMESTAMP(6) WHERE export_id=@export AND download_token_hash=@hash";consume.Parameters.AddWithValue("@export",exportId.ToString("D"));consume.Parameters.AddWithValue("@hash",hash);if(await consume.ExecuteNonQueryAsync(token)!=1)return(AccountStateResult.Conflict,null,null);}
+            await tx.CommitAsync(token);return(AccountStateResult.Success,sha,size);
+        }
+        finally{CryptographicOperations.ZeroMemory(hash);}
+    }
+
     public async Task<(AccountStateResult Result,string? Sha256,ulong? Size)> AuthorizeExportDownloadAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,Guid backupId,Guid exportId,CancellationToken token=default)
     {
         await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth!=AccountStateResult.Success)return(auth,null,null);
@@ -230,6 +265,7 @@ WHERE e.export_id=@export AND o.operation_id=@op AND o.state='leased' AND o.leas
     }
     private static async Task<bool> AuthorizeAdminAsync(MySqlConnection conn,MySqlTransaction tx,Guid accountId,Guid sessionId,CancellationToken token){await using var a=conn.CreateCommand();a.Transaction=tx;a.CommandText="SELECT account_id FROM panel_accounts WHERE account_id=@a AND enabled=1 AND role_name='Admin' FOR UPDATE";a.Parameters.AddWithValue("@a",accountId.ToString("D"));if(await a.ExecuteScalarAsync(token) is null)return false;await using var s=conn.CreateCommand();s.Transaction=tx;s.CommandText="SELECT session_id FROM panel_sessions WHERE account_id=@a AND session_id=@s AND revoked_utc IS NULL AND expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";s.Parameters.AddWithValue("@a",accountId.ToString("D"));s.Parameters.AddWithValue("@s",sessionId.ToString("D"));return await s.ExecuteScalarAsync(token) is not null;}
     private static async Task AuditAsync(MySqlConnection conn,MySqlTransaction tx,Guid actor,string action,string target,Guid correlation,CancellationToken token){await using var a=conn.CreateCommand();a.Transaction=tx;a.CommandText="INSERT INTO audit_events(event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES(@e,UTC_TIMESTAMP(6),@a,@action,@target,'success',@c)";a.Parameters.AddWithValue("@e",Guid.NewGuid().ToString("D"));a.Parameters.AddWithValue("@a",actor.ToString("D"));a.Parameters.AddWithValue("@action",action);a.Parameters.AddWithValue("@target",target);a.Parameters.AddWithValue("@c",correlation.ToString("D"));await a.ExecuteNonQueryAsync(token);}
+    private static byte[] DecodeBase64Url(string value){var normalized=value.Replace('-','+').Replace('_','/');normalized+=normalized.Length%4 switch{2=>"==",3=>"=",0=>"",_=>throw new FormatException()};return Convert.FromBase64String(normalized);}
     private static bool ValidId(string? value)=>value is {Length:>0 and <=128}&&value.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.');
     private static bool ValidPrefix(string value)=>value is {Length:>=1 and <=128}&&!value.Contains("..",StringComparison.Ordinal)&&!value.Contains('\')&&value.All(c=>char.IsAsciiLetterOrDigit(c)||c is '/' or '-' or '_' or '.');
     private static bool ValidSha(string value)=>value is {Length:64}&&value.All(char.IsAsciiHexDigit)&&value==value.ToUpperInvariant();
