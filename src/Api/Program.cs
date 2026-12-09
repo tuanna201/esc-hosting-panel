@@ -38,6 +38,8 @@ SessionTokenService? tokens = null;
 MariaDbSessionStore? sessions = null;
 MariaDbTotpStore? totp = null;
 TotpSecretProtector? totpProtector = null;
+TransferSecretProtector? transferProtector = null;
+MariaDbTransferSecretStore? transferSecrets = null;
 if (experimentalAuth)
 {
     var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
@@ -63,6 +65,23 @@ if (experimentalAuth)
             finally { CryptographicOperations.ZeroMemory(mfaKey); }
         }
         totp = new MariaDbTotpStore(db, totpProtector);
+
+        var transferKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_TRANSFER_KEY");
+        if (!string.IsNullOrWhiteSpace(transferKeyConfig))
+        {
+            byte[] transferKey;
+            try { transferKey = Convert.FromBase64String(transferKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid transfer key encoding."); }
+            try
+            {
+                if (transferKey.Length != 32) throw new InvalidOperationException("Transfer key must decode to 32 bytes.");
+                if (CryptographicOperations.FixedTimeEquals(key, transferKey))
+                    throw new InvalidOperationException("Transfer key must be distinct from JWT key.");
+                transferProtector = new TransferSecretProtector(transferKey, 1);
+                transferSecrets = new MariaDbTransferSecretStore(db, transferProtector);
+            }
+            finally { CryptographicOperations.ZeroMemory(transferKey); }
+        }
     }
     finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
@@ -132,6 +151,7 @@ if (agentMtls)
 }
 var app = builder.Build();
 if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
+if (transferProtector is not null) app.Lifetime.ApplicationStopped.Register(transferProtector.Dispose);
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
 var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
 app.Use(async (context, next) =>
@@ -296,13 +316,33 @@ if (experimentalAuth)
         if (session is null) return Results.Unauthorized();
         try
         {
-            var result = await siteServices!.SetTransferAccessAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Protocol, request.LoginName, request.SshPublicKey, request.Enabled, token);
+            if (request.Protocol == "ftp" && request.Enabled && transferSecrets is null)
+                return Results.Conflict(new { code = "ftp_secret_key_missing" });
+            var result = await siteServices!.SetTransferAccessAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Protocol, request.LoginName, request.SshPublicKey, request.ListenPort, request.Enabled, token);
             return result.Result switch
             {
                 AccountStateResult.Success => (IResult)Results.Ok(new { accessId = result.AccessId }),
                 AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
                 AccountStateResult.NotFound => Results.NotFound(),
                 _ => Results.Conflict(new { code = request.Protocol == "ftp" && request.Enabled ? "ftp_credential_channel_pending" : "conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/transfer-access/{accessId:guid}/credential/reveal", async (string tenantId, Guid siteId, Guid accessId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (transferSecrets is null) return Results.Conflict(new { code = "ftp_secret_key_missing" });
+        try
+        {
+            var result = await transferSecrets.RevealOnceAsync(session.AccountId, session.SessionId, tenantId, siteId, accessId, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { password = result.Password }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
@@ -922,6 +962,14 @@ if (agentMtls)
         return await automaticSsl!.FailAuthenticatedAsync(identity, orderId, request.LeaseToken, request.ErrorCode ?? "acme-failed", token)
             ? Results.Ok(new { state = "failed" }) : Results.Conflict();
     });
+    app.MapPost("/agent/v1/transfer-access/{accessId:guid}/credential", async (Guid accessId, AgentTransferCredential request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_FTP"] != "DISPOSABLE_VM_ONLY" || transferSecrets is null) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await transferSecrets.StoreGeneratedCredentialAuthenticatedAsync(identity, request.OperationId, request.LeaseToken, accessId, request.Password ?? "", token)
+            ? Results.NoContent() : Results.Conflict();
+    });
     app.MapPost("/agent/v1/file-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
@@ -1026,6 +1074,7 @@ public record TenantMembershipRequest(bool? Assigned);
 public record AccountStateRequest(bool? Enabled);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
+public record AgentTransferCredential(Guid OperationId, Guid LeaseToken, string? Password);
 public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultBase64, string? ErrorCode);
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
@@ -1033,7 +1082,7 @@ public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
 public record FileOperationRequest(string? Kind, string? RelativePath, string? DestinationPath, string? ContentBase64);
-public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, bool Enabled);
+public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
 public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);
 public record ScheduledTaskRequest(string? Name, string? ActionKind, string? ActionValue, string? ScheduleKind, string? ScheduleValue, bool Enabled);
 public record AutomaticSslRequest(bool Enabled);
