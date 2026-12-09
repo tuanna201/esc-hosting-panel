@@ -168,6 +168,38 @@ public sealed class LocalLabAgentClient : IDisposable
         finally { journal?.Dispose(); }
     }
 
+    internal async Task<LabAgentResult> RunDatabaseOperationOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+
+        using var response = await http.PostAsync("/agent/v1/database-operations/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabDatabaseOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing database operation.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.DatabaseId == Guid.Empty ||
+            lease.Engine is not ("sqlserver" or "mysql" or "mariadb") ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(30))
+            throw new InvalidOperationException("Invalid database operation lease.");
+
+        var result = await DatabaseProvisioningAction.ExecuteAsync(
+            lease.DatabaseId, lease.Engine, lease.DatabaseName, lease.LoginName, lease.QuotaMb, cancellationToken);
+
+        if (result.Success && result.Password is not null)
+        {
+            using var secret = await http.PostAsJsonAsync($"/agent/v1/database-operations/{lease.OperationId:D}/credential",
+                new { leaseToken = lease.LeaseToken, databaseId = lease.DatabaseId, password = result.Password }, cancellationToken);
+            secret.EnsureSuccessStatusCode();
+        }
+
+        using var report = await http.PostAsJsonAsync($"/agent/v1/database-operations/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, verifiedSuccess = result.Success, errorCode = result.ErrorCode }, cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
     internal async Task<LabAgentResult> RunFileOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
@@ -247,6 +279,7 @@ public sealed class LocalLabAgentClient : IDisposable
         }
     }
 
+    private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
     private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
     private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
     private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
