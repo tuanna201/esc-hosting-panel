@@ -279,6 +279,47 @@ if (experimentalAuth)
             _ => Results.Conflict()
         };
     });
+    // Public certificate enrollment is available only in the existing disposable mTLS lab.
+    if (agentMtls)
+    {
+        app.MapPut("/api/v1/admin/servers/{serverId}/certificate", async (string serverId, ServerCertificateRequest request, HttpContext context, CancellationToken token) =>
+        {
+            var session = await ActiveSession(context, token);
+            if (session is null) return Results.Unauthorized();
+            var principal = await principals!.LoadAsync(session.AccountId, token);
+            if (principal?.Role != PanelRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            if (string.IsNullOrWhiteSpace(request.CertificateBase64) || request.CertificateBase64.Length > 32768) return Results.BadRequest();
+            try
+            {
+                var bytes = Convert.FromBase64String(request.CertificateBase64);
+                using var cert = X509CertificateLoader.LoadCertificate(bytes);
+                var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
+                var root = app.Services.GetRequiredService<LabCertificates>().Root;
+                if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow)) return Results.BadRequest();
+                var result = await windowsServers!.SetCertificateAsync(session.AccountId, session.SessionId, serverId, pin, token);
+                return ServerStateResponse(result);
+            }
+            catch (FormatException) { return Results.BadRequest(); }
+            catch (CryptographicException) { return Results.BadRequest(); }
+            catch (ArgumentException) { return Results.BadRequest(); }
+        });
+    }
+    app.MapDelete("/api/v1/admin/servers/{serverId}/certificate", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try { return ServerStateResponse(await windowsServers!.SetCertificateAsync(session.AccountId, session.SessionId, serverId, null, token)); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/enabled", async (string serverId, AccountStateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.Enabled is null) return Results.BadRequest();
+        if (request.Enabled.Value && !agentMtls) return Results.Conflict();
+        try { return ServerStateResponse(await windowsServers!.SetEnabledAsync(session.AccountId, session.SessionId, serverId, request.Enabled.Value, token)); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/admin/servers", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -491,13 +532,22 @@ async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken toke
     return identity;
 }
 async Task LogDecision(string actor, string action, string outcome, CancellationToken token) => await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, actor, action, null, outcome, Guid.NewGuid()), token);
+static IResult ServerStateResponse(AccountStateResult result) => result switch
+{
+    AccountStateResult.Success => Results.NoContent(),
+    AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+    AccountStateResult.NotFound => Results.NotFound(),
+    _ => Results.Conflict()
+};
 static bool TryAccountRole(string? value, out PanelRole role) =>
     Enum.TryParse(value, false, out role) && Enum.IsDefined(role) && string.Equals(value, role.ToString(), StringComparison.Ordinal);
 static bool KeyMatches(string expected, string actual) => CryptographicOperations.FixedTimeEquals(SHA256.HashData(Encoding.UTF8.GetBytes(expected)), SHA256.HashData(Encoding.UTF8.GetBytes(actual)));
 public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 server) : IDisposable
 {
+    public X509Certificate2 Root => root;
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
+public record ServerCertificateRequest(string? CertificateBase64);
 public record WindowsServerCreateRequest(string? ServerId);
 public record TenantCreateRequest(string? TenantId, string? DisplayName);
 public record TenantMembershipRequest(bool? Assigned);
