@@ -88,6 +88,65 @@ public sealed class MariaDbWindowsServerStore(string connectionString)
         return AccountStateResult.Success;
     }
 
+    // The caller must validate the public certificate against the configured lab CA.
+    // A new or rotated pin always leaves the server disabled until explicit activation.
+    public Task<AccountStateResult> SetCertificateAsync(Guid actor, Guid session, string serverId, string? pin, CancellationToken token = default)
+    {
+        if (pin is not null && (pin.Length != 64 || pin.Any(c => !char.IsAsciiHexDigit(c)) || pin != pin.ToUpperInvariant())) throw new ArgumentException("Invalid certificate fingerprint.");
+        return ChangeIdentityAsync(actor, session, serverId, true, pin, false, token);
+    }
+
+    public Task<AccountStateResult> SetEnabledAsync(Guid actor, Guid session, string serverId, bool enabled, CancellationToken token = default)
+        => ChangeIdentityAsync(actor, session, serverId, false, null, enabled, token);
+
+    private async Task<AccountStateResult> ChangeIdentityAsync(Guid actor, Guid session, string serverId, bool changeCertificate, string? pin, bool enabled, CancellationToken token)
+    {
+        if (!ValidId(serverId)) throw new ArgumentException("Invalid server ID.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actor, session, token)) return AccountStateResult.Forbidden;
+        await using var server = conn.CreateCommand();
+        server.Transaction = tx;
+        server.CommandText = "SELECT enabled,agent_cert_sha256 FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";
+        server.Parameters.AddWithValue("@server", serverId);
+        bool previousEnabled;
+        string? previousPin;
+        await using (var reader = await server.ExecuteReaderAsync(token))
+        {
+            if (!await reader.ReadAsync(token)) return AccountStateResult.NotFound;
+            previousEnabled = reader.GetBoolean(0);
+            previousPin = reader.IsDBNull(1) ? null : reader.GetString(1);
+        }
+        if (!changeCertificate && enabled && previousPin is null) return AccountStateResult.Conflict;
+        if (changeCertificate && string.Equals(previousPin, pin, StringComparison.Ordinal)) return AccountStateResult.Success;
+        if (!changeCertificate && previousEnabled == enabled) return AccountStateResult.Success;
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = changeCertificate
+            ? "UPDATE hosting_servers SET agent_cert_sha256=@pin,enabled=0 WHERE server_id=@server"
+            : "UPDATE hosting_servers SET enabled=@enabled WHERE server_id=@server";
+        update.Parameters.AddWithValue("@server", serverId);
+        if (changeCertificate) update.Parameters.AddWithValue("@pin", (object?)pin ?? DBNull.Value);
+        else update.Parameters.AddWithValue("@enabled", enabled);
+        try { await update.ExecuteNonQueryAsync(token); }
+        catch (MySqlException ex) when (ex.Number == 1062) { return AccountStateResult.Conflict; }
+        if (changeCertificate || !enabled)
+        {
+            // A leased job might already have modified IIS. Never automatically
+            // retry it after identity changes; require reconciliation.
+            await using var jobs = conn.CreateCommand();
+            jobs.Transaction = tx;
+            jobs.CommandText = "UPDATE provisioning_jobs SET state='needsAttention',lease_token=NULL,lease_until_utc=NULL WHERE server_id=@server AND state='leased'";
+            jobs.Parameters.AddWithValue("@server", serverId);
+            await jobs.ExecuteNonQueryAsync(token);
+        }
+        var action = changeCertificate ? (pin is null ? "server.certificate.revoke" : "server.certificate.assign") : (enabled ? "server.enable" : "server.disable");
+        await AuditAsync(conn, tx, actor, serverId, action, Guid.NewGuid(), token);
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
+    }
+
     private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 
     private static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid actor, Guid session, CancellationToken token)
