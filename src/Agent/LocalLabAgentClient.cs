@@ -11,12 +11,20 @@ public enum LabAgentResult { NoJobs, NeedsAttention, Succeeded }
 public sealed class LocalLabAgentClient : IDisposable
 {
     private readonly HttpClient http;
-    public LocalLabAgentClient(X509Certificate2 clientCertificate, X509Certificate2 trustedRoot)
+    private readonly bool telemetryOnly;
+    public LocalLabAgentClient(X509Certificate2 clientCertificate, X509Certificate2 trustedRoot, Uri? remoteQaEndpoint = null)
     {
         ArgumentNullException.ThrowIfNull(clientCertificate); ArgumentNullException.ThrowIfNull(trustedRoot);
         var rootConstraints = trustedRoot.Extensions.OfType<X509BasicConstraintsExtension>().ToArray();
         if (!clientCertificate.HasPrivateKey || rootConstraints.Length != 1 || !rootConstraints[0].CertificateAuthority) throw new ArgumentException("Invalid laboratory certificates.");
-        var handler = new HttpClientHandler();
+        telemetryOnly = remoteQaEndpoint is not null;
+        if (remoteQaEndpoint is not null &&
+            (remoteQaEndpoint.Scheme != "https" || remoteQaEndpoint.Port != 18576 ||
+             !string.IsNullOrEmpty(remoteQaEndpoint.UserInfo) || remoteQaEndpoint.AbsolutePath != "/" ||
+             !string.IsNullOrEmpty(remoteQaEndpoint.Query) || !string.IsNullOrEmpty(remoteQaEndpoint.Fragment) ||
+             !IPAddress.TryParse(remoteQaEndpoint.Host, out var ip) || !PrivateIpv4(ip)))
+            throw new ArgumentException("Remote QA requires an explicit private HTTPS IPv4 endpoint.");
+        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false };
         handler.ClientCertificates.Add(clientCertificate);
         handler.ServerCertificateCustomValidationCallback = (_, certificate, _, errors) =>
         {
@@ -25,11 +33,13 @@ public sealed class LocalLabAgentClient : IDisposable
             chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             chain.ChainPolicy.CustomTrustStore.Add(trustedRoot);
             chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.RevocationMode = telemetryOnly ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
+            chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+            chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(5);
             chain.ChainPolicy.DisableCertificateDownloads = true;
             return chain.Build(certificate);
         };
-        http = new HttpClient(handler) { BaseAddress = new Uri("https://127.0.0.1:18576"), Timeout = TimeSpan.FromSeconds(10) };
+        http = new HttpClient(handler) { BaseAddress = remoteQaEndpoint ?? new Uri("https://127.0.0.1:18576"), Timeout = TimeSpan.FromSeconds(10) };
     }
     public async Task PublishMetricsAsync(AgentTelemetry snapshot, CancellationToken cancellationToken = default)
     {
@@ -38,6 +48,7 @@ public sealed class LocalLabAgentClient : IDisposable
     }
     public async Task<LabAgentResult> CheckOnceAsync(CancellationToken cancellationToken = default)
     {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
         using var response = await http.PostAsync("/agent/v1/jobs/claim", null, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
         response.EnsureSuccessStatusCode();
@@ -50,6 +61,7 @@ public sealed class LocalLabAgentClient : IDisposable
     }
     internal async Task<LabAgentResult> ProvisionOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
     {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
         using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
         if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("Disposable VM administrator required.");
@@ -87,5 +99,11 @@ public sealed class LocalLabAgentClient : IDisposable
         finally { journal?.Dispose(); }
     }
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
+    private static bool PrivateIpv4(IPAddress ip)
+    {
+        if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+        var b = ip.GetAddressBytes();
+        return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+    }
     public void Dispose() => http.Dispose();
 }
