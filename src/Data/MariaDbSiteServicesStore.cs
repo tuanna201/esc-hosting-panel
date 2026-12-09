@@ -1,0 +1,355 @@
+using System.Text;
+using MySqlConnector;
+
+namespace Esc.Panel.Data;
+
+public sealed record FileOperationSummary(Guid OperationId, string Kind, string RelativePath, string? DestinationPath, string State, DateTime CreatedUtc, string? ErrorCode);
+public sealed record TransferAccessSummary(Guid AccessId, string Protocol, string LoginName, bool Enabled, bool HasSshKey, DateTime UpdatedUtc);
+public sealed record HttpRuleSummary(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode, bool Enabled);
+public sealed record ScheduledTaskSummary(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
+
+public sealed class MariaDbSiteServicesStore(string connectionString)
+{
+    public async Task<(AccountStateResult Result, Guid OperationId)> QueueFileOperationAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId,
+        string? kind, string? relativePath, string? destinationPath, string? contentBase64, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty || kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") ||
+            !ValidRelativePath(relativePath) || (kind == "rename" && !ValidRelativePath(destinationPath)) ||
+            (kind != "rename" && destinationPath is not null))
+            throw new ArgumentException("Invalid file operation.");
+        byte[]? payload = null;
+        if (kind == "write")
+        {
+            if (string.IsNullOrWhiteSpace(contentBase64) || contentBase64.Length > 1_500_000) throw new ArgumentException("Invalid file payload.");
+            try { payload = Convert.FromBase64String(contentBase64); }
+            catch (FormatException) { throw new ArgumentException("Invalid file payload."); }
+            if (payload.Length > 1_048_576) throw new ArgumentException("File payload exceeds 1 MiB.");
+        }
+        else if (contentBase64 is not null) throw new ArgumentException("Unexpected file payload.");
+
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var server = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (server.Result != AccountStateResult.Success) return (server.Result, Guid.Empty);
+
+        var id = Guid.NewGuid();
+        await using var insert = conn.CreateCommand();
+        insert.Transaction = tx;
+        insert.CommandText = @"INSERT INTO website_file_operations
+(operation_id,site_id,actor_id,operation_kind,relative_path,destination_path,content_payload,state,created_utc)
+VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAMP(6))";
+        insert.Parameters.AddWithValue("@id", id.ToString("D"));
+        insert.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        insert.Parameters.AddWithValue("@actor", accountId.ToString("D"));
+        insert.Parameters.AddWithValue("@kind", kind);
+        insert.Parameters.AddWithValue("@path", relativePath);
+        insert.Parameters.AddWithValue("@destination", (object?)destinationPath ?? DBNull.Value);
+        insert.Parameters.AddWithValue("@content", (object?)payload ?? DBNull.Value);
+        await insert.ExecuteNonQueryAsync(token);
+        await AuditAsync(conn, tx, accountId, "file." + kind + ".requested", siteId.ToString("D"), id, token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success, id);
+    }
+
+    public async Task<IReadOnlyList<FileOperationSummary>?> ListFileOperationsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT operation_id,operation_kind,relative_path,destination_path,state,created_utc,error_code FROM website_file_operations WHERE site_id=@site ORDER BY created_utc DESC,operation_id DESC LIMIT 100";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        var result = new List<FileOperationSummary>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetString(4),
+                    DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc), reader.IsDBNull(6) ? null : reader.GetString(6)));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    public async Task<(AccountStateResult Result, string? ResultBase64)> ReadFileOperationResultAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, Guid operationId, CancellationToken token = default)
+    {
+        if (operationId == Guid.Empty) throw new ArgumentException("Invalid file operation.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return (auth.Result, null);
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT state,result_payload FROM website_file_operations WHERE operation_id=@id AND site_id=@site";
+        cmd.Parameters.AddWithValue("@id", operationId.ToString("D"));
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        await using var reader = await cmd.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token)) return (AccountStateResult.NotFound, null);
+        if (reader.GetString(0) != "succeeded") return (AccountStateResult.Conflict, null);
+        if (reader.IsDBNull(1)) return (AccountStateResult.Success, null);
+        var bytes = (byte[])reader.GetValue(1);
+        return (AccountStateResult.Success, Convert.ToBase64String(bytes));
+    }
+
+    public async Task<(AccountStateResult Result, Guid AccessId)> SetTransferAccessAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId,
+        string? protocol, string? loginName, string? sshPublicKey, bool enabled, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty || protocol is not ("sftp" or "ftp") || !ValidLogin(loginName))
+            throw new ArgumentException("Invalid transfer access.");
+        if (protocol == "sftp" && enabled && !ValidSshPublicKey(sshPublicKey)) throw new ArgumentException("SFTP requires a valid SSH public key.");
+        if (protocol == "ftp" && enabled) return (AccountStateResult.Conflict, Guid.Empty); // credential delivery not implemented yet
+        if (protocol == "ftp" && sshPublicKey is not null) throw new ArgumentException("FTP does not use SSH public keys.");
+
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return (auth.Result, Guid.Empty);
+
+        Guid id;
+        await using (var existing = conn.CreateCommand())
+        {
+            existing.Transaction = tx;
+            existing.CommandText = "SELECT access_id FROM website_transfer_access WHERE site_id=@site AND protocol=@protocol FOR UPDATE";
+            existing.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            existing.Parameters.AddWithValue("@protocol", protocol);
+            var value = await existing.ExecuteScalarAsync(token) as string;
+            id = value is null ? Guid.NewGuid() : Guid.Parse(value);
+        }
+        await using var upsert = conn.CreateCommand();
+        upsert.Transaction = tx;
+        upsert.CommandText = @"INSERT INTO website_transfer_access
+(access_id,site_id,protocol,login_name,ssh_public_key,enabled,created_utc,updated_utc)
+VALUES (@id,@site,@protocol,@login,@key,@enabled,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_public_key),enabled=VALUES(enabled),updated_utc=UTC_TIMESTAMP(6)";
+        upsert.Parameters.AddWithValue("@id", id.ToString("D"));
+        upsert.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        upsert.Parameters.AddWithValue("@protocol", protocol);
+        upsert.Parameters.AddWithValue("@login", loginName);
+        upsert.Parameters.AddWithValue("@key", (object?)sshPublicKey ?? DBNull.Value);
+        upsert.Parameters.AddWithValue("@enabled", enabled);
+        try { await upsert.ExecuteNonQueryAsync(token); }
+        catch (MySqlException ex) when (ex.Number == 1062) { return (AccountStateResult.Conflict, Guid.Empty); }
+        await AuditAsync(conn, tx, accountId, "transfer." + protocol + ".update", siteId.ToString("D"), id, token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success, id);
+    }
+
+    public async Task<IReadOnlyList<TransferAccessSummary>?> ListTransferAccessAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT access_id,protocol,login_name,enabled,ssh_public_key IS NOT NULL,updated_utc FROM website_transfer_access WHERE site_id=@site ORDER BY protocol";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        var result = new List<TransferAccessSummary>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3), reader.GetBoolean(4), DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc)));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    public async Task<(AccountStateResult Result, Guid RuleId)> AddHttpRuleAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId,
+        string? kind, string? sourcePath, string? targetValue, int? statusCode, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty || kind is not ("redirect" or "errorPage") || !ValidWebPath(sourcePath))
+            throw new ArgumentException("Invalid HTTP rule.");
+        if (kind == "redirect")
+        {
+            if (statusCode is not (301 or 302 or 307 or 308) || !ValidRedirectTarget(targetValue)) throw new ArgumentException("Invalid redirect.");
+        }
+        else
+        {
+            if (statusCode is < 400 or > 599 || !ValidRelativePath(targetValue)) throw new ArgumentException("Invalid error page.");
+        }
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return (auth.Result, Guid.Empty);
+        var id = Guid.NewGuid();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "INSERT INTO website_http_rules (rule_id,site_id,rule_kind,source_path,target_value,status_code,enabled,created_utc,updated_utc) VALUES (@id,@site,@kind,@source,@target,@status,1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+        cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        cmd.Parameters.AddWithValue("@kind", kind);
+        cmd.Parameters.AddWithValue("@source", sourcePath);
+        cmd.Parameters.AddWithValue("@target", targetValue);
+        cmd.Parameters.AddWithValue("@status", statusCode);
+        await cmd.ExecuteNonQueryAsync(token);
+        if (!await QueueSiteSyncAsync(conn, tx, accountId, siteId, "applyWebRules", token)) return (AccountStateResult.Conflict, Guid.Empty);
+        await AuditAsync(conn, tx, accountId, "website." + kind + ".create", siteId.ToString("D"), id, token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success, id);
+    }
+
+    public async Task<IReadOnlyList<HttpRuleSummary>?> ListHttpRulesAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT rule_id,rule_kind,source_path,target_value,status_code,enabled FROM website_http_rules WHERE site_id=@site ORDER BY created_utc,rule_id";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        var result = new List<HttpRuleSummary>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetInt32(4), reader.GetBoolean(5)));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    public async Task<(AccountStateResult Result, Guid TaskId)> AddScheduledTaskAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId,
+        string? name, string? actionKind, string? actionValue, string? scheduleKind, string? scheduleValue, bool enabled, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty || string.IsNullOrWhiteSpace(name) || name.Length > 96 ||
+            actionKind is not ("httpGet" or "phpScript") || !ValidAction(actionKind, actionValue) ||
+            scheduleKind is not ("hourly" or "daily" or "interval") || !ValidSchedule(scheduleKind, scheduleValue))
+            throw new ArgumentException("Invalid scheduled task.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return (auth.Result, Guid.Empty);
+        var id = Guid.NewGuid();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "INSERT INTO website_scheduled_tasks (task_id,site_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled,created_utc,updated_utc) VALUES (@id,@site,@name,@kind,@value,@scheduleKind,@scheduleValue,@enabled,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+        cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        cmd.Parameters.AddWithValue("@name", name.Trim());
+        cmd.Parameters.AddWithValue("@kind", actionKind);
+        cmd.Parameters.AddWithValue("@value", actionValue);
+        cmd.Parameters.AddWithValue("@scheduleKind", scheduleKind);
+        cmd.Parameters.AddWithValue("@scheduleValue", scheduleValue);
+        cmd.Parameters.AddWithValue("@enabled", enabled);
+        try { await cmd.ExecuteNonQueryAsync(token); }
+        catch (MySqlException ex) when (ex.Number == 1062) { return (AccountStateResult.Conflict, Guid.Empty); }
+        if (!await QueueSiteSyncAsync(conn, tx, accountId, siteId, "syncTasks", token)) return (AccountStateResult.Conflict, Guid.Empty);
+        await AuditAsync(conn, tx, accountId, "website.task.create", siteId.ToString("D"), id, token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success, id);
+    }
+
+    public async Task<IReadOnlyList<ScheduledTaskSummary>?> ListScheduledTasksAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT task_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled FROM website_scheduled_tasks WHERE site_id=@site ORDER BY task_name";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        var result = new List<ScheduledTaskSummary>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetString(5), reader.GetBoolean(6)));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    private static async Task<(AccountStateResult Result, string? ServerId)> AuthorizeSiteAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty || accountId == Guid.Empty || sessionId == Guid.Empty) return (AccountStateResult.Forbidden, null);
+        await using var account = conn.CreateCommand();
+        account.Transaction = tx;
+        account.CommandText = "SELECT role_name FROM panel_accounts WHERE account_id=@account AND enabled=1 FOR UPDATE";
+        account.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        var role = await account.ExecuteScalarAsync(token) as string;
+        if (role is not ("Admin" or "Reseller" or "Customer")) return (AccountStateResult.Forbidden, null);
+        await using var session = conn.CreateCommand();
+        session.Transaction = tx;
+        session.CommandText = "SELECT session_id FROM panel_sessions WHERE account_id=@account AND session_id=@session AND revoked_utc IS NULL AND expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";
+        session.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        session.Parameters.AddWithValue("@session", sessionId.ToString("D"));
+        if (await session.ExecuteScalarAsync(token) is null) return (AccountStateResult.Forbidden, null);
+        if (role != "Admin")
+        {
+            await using var membership = conn.CreateCommand();
+            membership.Transaction = tx;
+            membership.CommandText = "SELECT tenant_id FROM account_tenants WHERE account_id=@account AND tenant_id=@tenant FOR UPDATE";
+            membership.Parameters.AddWithValue("@account", accountId.ToString("D"));
+            membership.Parameters.AddWithValue("@tenant", tenantId);
+            if (await membership.ExecuteScalarAsync(token) is null) return (AccountStateResult.Forbidden, null);
+        }
+        await using var site = conn.CreateCommand();
+        site.Transaction = tx;
+        site.CommandText = @"SELECT w.server_id FROM hosting_websites w
+JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded'
+JOIN hosting_servers s ON s.server_id=w.server_id AND s.platform='windows' AND s.enabled=1
+JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
+WHERE w.site_id=@site AND w.tenant_id=@tenant FOR UPDATE";
+        site.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        site.Parameters.AddWithValue("@tenant", tenantId);
+        var server = await site.ExecuteScalarAsync(token) as string;
+        return server is null ? (AccountStateResult.NotFound, null) : (AccountStateResult.Success, server);
+    }
+
+    private static async Task<bool> QueueSiteSyncAsync(MySqlConnection conn, MySqlTransaction tx, Guid actorId, Guid siteId, string kind, CancellationToken token)
+    {
+        var id = Guid.NewGuid();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "INSERT INTO website_operations (operation_id,site_id,actor_id,operation_kind,state,idempotency_key,created_utc) VALUES (@id,@site,@actor,@kind,'queued',@key,UTC_TIMESTAMP(6))";
+        cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        cmd.Parameters.AddWithValue("@actor", actorId.ToString("D"));
+        cmd.Parameters.AddWithValue("@kind", kind);
+        cmd.Parameters.AddWithValue("@key", kind + "-" + id.ToString("N"));
+        try { return await cmd.ExecuteNonQueryAsync(token) == 1; }
+        catch (MySqlException ex) when (ex.Number == 1062) { return false; }
+    }
+
+    private static async Task AuditAsync(MySqlConnection conn, MySqlTransaction tx, Guid actorId, string action, string target, Guid correlation, CancellationToken token)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,UTC_TIMESTAMP(6),@actor,@action,@target,'success',@correlation)";
+        cmd.Parameters.AddWithValue("@event", Guid.NewGuid().ToString("D"));
+        cmd.Parameters.AddWithValue("@actor", actorId.ToString("D"));
+        cmd.Parameters.AddWithValue("@action", action);
+        cmd.Parameters.AddWithValue("@target", target);
+        cmd.Parameters.AddWithValue("@correlation", correlation.ToString("D"));
+        await cmd.ExecuteNonQueryAsync(token);
+    }
+
+    private static bool ValidRelativePath(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 512 || Path.IsPathRooted(value) || value.Contains('\')) return false;
+        if (value == ".") return true;
+        var parts = value.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length is >= 1 and <= 32 && parts.All(p => p is not ("." or "..") && p.Length <= 128 && p.All(c => !char.IsControl(c) && c is not '/' and not '\' and not ':'));
+    }
+
+    private static bool ValidWebPath(string? value) => value is { Length: >= 1 and <= 256 } && value[0] == '/' && !value.Contains('\') && !value.Contains("..", StringComparison.Ordinal);
+    private static bool ValidRedirectTarget(string? value) => value is { Length: >= 1 and <= 2048 } && (value[0] == '/' || Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https");
+    private static bool ValidLogin(string? value) => value is { Length: >= 3 and <= 64 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+    private static bool ValidSshPublicKey(string? value) => value is { Length: >= 32 and <= 2048 } &&
+        (value.StartsWith("ssh-ed25519 ", StringComparison.Ordinal) || value.StartsWith("ecdsa-sha2-nistp256 ", StringComparison.Ordinal) || value.StartsWith("ssh-rsa ", StringComparison.Ordinal)) &&
+        !value.Any(c => c is '\r' or '\n' or '\0');
+    private static bool ValidAction(string kind, string? value) => kind == "httpGet"
+        ? value is { Length: >= 1 and <= 512 } && value[0] == '/' && !value.Contains("..", StringComparison.Ordinal)
+        : ValidRelativePath(value) && value!.EndsWith(".php", StringComparison.OrdinalIgnoreCase);
+    private static bool ValidSchedule(string kind, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 64) return false;
+        if (kind == "hourly") return int.TryParse(value, out var minute) && minute is >= 0 and <= 59;
+        if (kind == "daily") return TimeOnly.TryParseExact(value, "HH:mm", out _);
+        return int.TryParse(value, out var interval) && interval is >= 5 and <= 1440;
+    }
+    private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+}
