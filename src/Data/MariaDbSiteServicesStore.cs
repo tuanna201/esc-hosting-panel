@@ -109,7 +109,9 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
         if (auth.Result != AccountStateResult.Success) return (auth.Result, Guid.Empty);
 
+        var transferQuota = await MariaDbHostingQuota.LockSiteQuotaAsync(conn, tx, tenantId, siteId, token);
         Guid id;
+        var creatingTransfer = false;
         await using (var existing = conn.CreateCommand())
         {
             existing.Transaction = tx;
@@ -123,8 +125,11 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
                     return (AccountStateResult.Conflict, Guid.Empty);
                 id = Guid.Parse(reader.GetString(0));
             }
-            else id = Guid.NewGuid();
+            else { id = Guid.NewGuid(); creatingTransfer = true; }
         }
+        if (creatingTransfer && transferQuota is not null &&
+            !await MariaDbHostingQuota.CanAddTransferAccountAsync(conn, tx, siteId, transferQuota, token))
+            return (AccountStateResult.Conflict, Guid.Empty);
         if (protocol == "ftp")
         {
             await using var portCheck = conn.CreateCommand();
@@ -246,6 +251,9 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
         if (auth.Result != AccountStateResult.Success) return (auth.Result, Guid.Empty);
+        var taskQuota = await MariaDbHostingQuota.LockSiteQuotaAsync(conn, tx, tenantId, siteId, token);
+        if (taskQuota is not null && !await MariaDbHostingQuota.CanAddScheduledTaskAsync(conn, tx, siteId, taskQuota, token))
+            return (AccountStateResult.Conflict, Guid.Empty);
         var id = Guid.NewGuid();
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
