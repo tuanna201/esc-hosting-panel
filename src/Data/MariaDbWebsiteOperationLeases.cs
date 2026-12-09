@@ -53,7 +53,7 @@ JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AN
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
-WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','removeIis','applySettings','applyWebRules','syncTransfer','syncTasks')
+WHERE w.server_id=@server AND w.deprovisioned_utc IS NULL AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','removeIis','applySettings','applyWebRules','syncTransfer','syncTasks')
 AND (w.subscription_id IS NULL OR o.operation_kind IN ('stop','removeIis') OR
  (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=w.server_id))
 ORDER BY o.created_utc,o.operation_id
@@ -155,7 +155,8 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         update.Transaction = tx;
         update.CommandText = @"UPDATE website_operations o
 JOIN hosting_websites w ON w.site_id=o.site_id
-SET o.state=@state,o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=CASE WHEN @verified=1 THEN UTC_TIMESTAMP(6) ELSE NULL END
+SET o.state=@state,o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=CASE WHEN @verified=1 THEN UTC_TIMESTAMP(6) ELSE NULL END,
+    w.deprovisioned_utc=CASE WHEN @verified=1 AND o.operation_kind='removeIis' THEN UTC_TIMESTAMP(6) ELSE w.deprovisioned_utc END
 WHERE o.operation_id=@id AND w.server_id=@server AND o.state='leased'
   AND o.lease_token=@lease AND o.lease_until_utc>UTC_TIMESTAMP(6)";
         update.Parameters.AddWithValue("@state", verifiedSuccess ? "succeeded" : "needsAttention");
