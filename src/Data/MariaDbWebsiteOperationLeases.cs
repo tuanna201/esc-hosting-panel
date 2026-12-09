@@ -9,6 +9,7 @@ public sealed record WebsiteOperationLease(
     Guid OperationId,
     Guid LeaseToken,
     Guid SiteId,
+    Guid? SubscriptionId,
     string Kind,
     string PrimaryHostname,
     IReadOnlyList<string> Hostnames,
@@ -33,14 +34,14 @@ public sealed class MariaDbWebsiteOperationLeases(string connectionString)
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return null;
 
-        Guid operationId, siteId;
+        Guid operationId, siteId; Guid? subscriptionId;
         string kind, primary, documentRoot, runtimeKind;
         string? runtimeVersion;
         int port, cpu, memory;
         await using (var select = conn.CreateCommand())
         {
             select.Transaction = tx;
-            select.CommandText = @"SELECT o.operation_id,o.site_id,o.operation_kind,d.hostname,j.port,
+            select.CommandText = @"SELECT o.operation_id,o.site_id,w.subscription_id,o.operation_kind,d.hostname,j.port,
  s.document_root,s.runtime_kind,s.runtime_version,s.cpu_limit_percent,s.private_memory_mb
 FROM website_operations o
 JOIN hosting_websites w ON w.site_id=o.site_id
@@ -53,7 +54,7 @@ LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
 WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','applySettings','applyWebRules','syncTransfer','syncTasks')
 AND (w.subscription_id IS NULL OR o.operation_kind='stop' OR
- (sub.status='active' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1))
+ (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=w.server_id))
 ORDER BY o.created_utc,o.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server", identity.ServerId);
@@ -61,14 +62,15 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
             if (!await reader.ReadAsync(token)) return null;
             operationId = Guid.Parse(reader.GetString(0));
             siteId = Guid.Parse(reader.GetString(1));
-            kind = reader.GetString(2);
-            primary = reader.GetString(3);
-            port = reader.GetInt32(4);
-            documentRoot = reader.GetString(5);
-            runtimeKind = reader.GetString(6);
-            runtimeVersion = reader.IsDBNull(7) ? null : reader.GetString(7);
-            cpu = reader.GetInt32(8);
-            memory = checked((int)reader.GetUInt32(9));
+            subscriptionId = reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2));
+            kind = reader.GetString(3);
+            primary = reader.GetString(4);
+            port = reader.GetInt32(5);
+            documentRoot = reader.GetString(6);
+            runtimeKind = reader.GetString(7);
+            runtimeVersion = reader.IsDBNull(8) ? null : reader.GetString(8);
+            cpu = reader.GetInt32(9);
+            memory = checked((int)reader.GetUInt32(10));
         }
 
         var hosts = new List<string>();
@@ -136,7 +138,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
 
         await AuditAsync(conn, tx, identity.ServerId, "website.operation.claim", operationId, "success", token);
         await tx.CommitAsync(token);
-        return new(operationId, lease, siteId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules, transfer, scheduledTasks);
+        return new(operationId, lease, siteId, subscriptionId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules, transfer, scheduledTasks);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid operationId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
