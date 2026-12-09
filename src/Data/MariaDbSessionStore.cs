@@ -1,6 +1,8 @@
 using MySqlConnector;
 namespace Esc.Panel.Data;
 
+public sealed record SessionSummary(Guid SessionId, DateTime CreatedUtc, DateTime ExpiresUtc);
+
 // Persistent session registry. A signed JWT alone is not sufficient for API access.
 public sealed class MariaDbSessionStore(string connectionString)
 {
@@ -27,6 +29,21 @@ public sealed class MariaDbSessionStore(string connectionString)
         cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
         cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
         return await cmd.ExecuteScalarAsync(token) is not null;
+    }
+
+    public async Task<IReadOnlyList<SessionSummary>> ListActiveAsync(Guid accountId, CancellationToken token = default)
+    {
+        if (accountId == Guid.Empty) return Array.Empty<SessionSummary>();
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT s.session_id,s.created_utc,s.expires_utc FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) ORDER BY s.created_utc DESC,s.session_id LIMIT 100";
+        cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        var result = new List<SessionSummary>();
+        await using var rows = await cmd.ExecuteReaderAsync(token);
+        while (await rows.ReadAsync(token))
+            result.Add(new SessionSummary(Guid.Parse(rows.GetString(0)), DateTime.SpecifyKind(rows.GetDateTime(1), DateTimeKind.Utc), DateTime.SpecifyKind(rows.GetDateTime(2), DateTimeKind.Utc)));
+        return result;
     }
 
     public async Task<bool> RevokeAsync(Guid accountId, Guid sessionId, CancellationToken token = default)
