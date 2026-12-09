@@ -4,6 +4,7 @@ namespace Esc.Panel.Data;
 
 public sealed record WebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
 public sealed record WebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, bool Enabled);
+public sealed record WebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
 public sealed record WebsiteOperationLease(
     Guid OperationId,
     Guid LeaseToken,
@@ -19,7 +20,8 @@ public sealed record WebsiteOperationLease(
     int PrivateMemoryMb,
     DateTime ExpiresUtc,
     IReadOnlyList<WebsiteHttpRuleLease> HttpRules,
-    IReadOnlyList<WebsiteTransferLease> TransferAccess);
+    IReadOnlyList<WebsiteTransferLease> TransferAccess,
+    IReadOnlyList<WebsiteScheduledTaskLease> ScheduledTasks);
 
 public sealed class MariaDbWebsiteOperationLeases(string connectionString)
 {
@@ -47,7 +49,7 @@ JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
 JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AND hs.enabled=1
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
-WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','applySettings','applyWebRules','syncTransfer')
+WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','applySettings','applyWebRules','syncTransfer','syncTasks')
 ORDER BY o.created_utc,o.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server", identity.ServerId);
@@ -101,6 +103,19 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
                     transferReader.IsDBNull(3) ? null : transferReader.GetString(3), transferReader.GetBoolean(4)));
         }
 
+        var scheduledTasks = new List<WebsiteScheduledTaskLease>();
+        if (kind == "syncTasks")
+        {
+            await using var taskCmd = conn.CreateCommand();
+            taskCmd.Transaction = tx;
+            taskCmd.CommandText = "SELECT task_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled FROM website_scheduled_tasks WHERE site_id=@site ORDER BY task_name,task_id";
+            taskCmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await using var taskReader = await taskCmd.ExecuteReaderAsync(token);
+            while (await taskReader.ReadAsync(token))
+                scheduledTasks.Add(new(Guid.Parse(taskReader.GetString(0)), taskReader.GetString(1), taskReader.GetString(2), taskReader.GetString(3),
+                    taskReader.GetString(4), taskReader.GetString(5), taskReader.GetBoolean(6)));
+        }
+
         var lease = Guid.NewGuid();
         await using var update = conn.CreateCommand();
         update.Transaction = tx;
@@ -117,7 +132,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
 
         await AuditAsync(conn, tx, identity.ServerId, "website.operation.claim", operationId, "success", token);
         await tx.CommitAsync(token);
-        return new(operationId, lease, siteId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules, transfer);
+        return new(operationId, lease, siteId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules, transfer, scheduledTasks);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid operationId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
