@@ -32,6 +32,13 @@ public sealed class MariaDbSiteServicesStore(string connectionString)
         await using var tx = await conn.BeginTransactionAsync(token);
         var server = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
         if (server.Result != AccountStateResult.Success) return (server.Result, Guid.Empty);
+        if(kind=="write"&&payload is not null)
+        {
+            var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
+            if(quota is not null&&(!await MariaDbHostingQuota.WithinMeasuredResourceLimitsAsync(conn,tx,quota,token)||
+                !await MariaDbHostingQuota.CanWriteBytesAsync(conn,tx,quota,checked((ulong)payload.Length),token)))
+                return(AccountStateResult.Conflict,Guid.Empty);
+        }
 
         var id = Guid.NewGuid();
         await using var insert = conn.CreateCommand();
