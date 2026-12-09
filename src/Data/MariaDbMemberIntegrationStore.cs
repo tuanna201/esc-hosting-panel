@@ -153,8 +153,8 @@ VALUES(@id,@tenant,@plan,@name,@state,'member.esc.vn',@service,UTC_TIMESTAMP(6),
         var correlation=Guid.NewGuid();var operationKind=stopping?"stop":"start";
         foreach(var siteId in sites)
         {
-            var operationId=Guid.NewGuid();await using var op=conn.CreateCommand();op.Transaction=tx;op.CommandText=@"INSERT INTO website_operations(operation_id,site_id,actor_id,operation_kind,state,idempotency_key,created_utc)
-VALUES(@id,@site,'member.esc.vn',@kind,'queued',@key,UTC_TIMESTAMP(6))";op.Parameters.AddWithValue("@id",operationId.ToString("D"));op.Parameters.AddWithValue("@site",siteId.ToString("D"));op.Parameters.AddWithValue("@kind",operationKind);op.Parameters.AddWithValue("@key","member-"+correlation.ToString("N")+"-"+siteId.ToString("N"));await op.ExecuteNonQueryAsync(token);
+            var operationId=Guid.NewGuid();await using var op=conn.CreateCommand();op.Transaction=tx;op.CommandText=@"INSERT INTO website_operations(operation_id,site_id,actor_id,operation_kind,operation_reason,state,idempotency_key,created_utc)
+VALUES(@id,@site,'member.esc.vn',@kind,'subscription','queued',@key,UTC_TIMESTAMP(6))";op.Parameters.AddWithValue("@id",operationId.ToString("D"));op.Parameters.AddWithValue("@site",siteId.ToString("D"));op.Parameters.AddWithValue("@kind",operationKind);op.Parameters.AddWithValue("@key","member-"+correlation.ToString("N")+"-"+siteId.ToString("N"));await op.ExecuteNonQueryAsync(token);
             await AuditAsync(conn,tx,"member.esc.vn","member.subscription.website."+operationKind,siteId.ToString("D"),correlation,token);
         }
         return true;
