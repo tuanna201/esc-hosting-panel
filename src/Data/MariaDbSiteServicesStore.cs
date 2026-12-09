@@ -4,7 +4,7 @@ using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record FileOperationSummary(Guid OperationId, string Kind, string RelativePath, string? DestinationPath, string State, DateTime CreatedUtc, string? ErrorCode);
-public sealed record TransferAccessSummary(Guid AccessId, string Protocol, string LoginName, bool Enabled, bool HasSshKey, DateTime UpdatedUtc);
+public sealed record TransferAccessSummary(Guid AccessId, string Protocol, string LoginName, int? ListenPort, bool Enabled, bool HasSshKey, DateTime UpdatedUtc);
 public sealed record HttpRuleSummary(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode, bool Enabled);
 public sealed record ScheduledTaskSummary(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
 
@@ -95,13 +95,13 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
     }
 
     public async Task<(AccountStateResult Result, Guid AccessId)> SetTransferAccessAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId,
-        string? protocol, string? loginName, string? sshPublicKey, bool enabled, CancellationToken token = default)
+        string? protocol, string? loginName, string? sshPublicKey, int? listenPort, bool enabled, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty || protocol is not ("sftp" or "ftp") || !ValidLogin(loginName))
             throw new ArgumentException("Invalid transfer access.");
         if (protocol == "sftp" && enabled && !ValidSshPublicKey(sshPublicKey)) throw new ArgumentException("SFTP requires a valid SSH public key.");
-        if (protocol == "ftp" && enabled) return (AccountStateResult.Conflict, Guid.Empty); // credential delivery not implemented yet
-        if (protocol == "ftp" && sshPublicKey is not null) throw new ArgumentException("FTP does not use SSH public keys.");
+        if (protocol == "sftp" && listenPort is not null) throw new ArgumentException("SFTP port is server-managed.");
+        if (protocol == "ftp" && (sshPublicKey is not null || listenPort is < 20000 or > 29999)) throw new ArgumentException("FTP requires a dedicated port 20000-29999.");
 
         await using var conn = new MySqlConnection(connectionString);
         await conn.OpenAsync(token);
@@ -125,21 +125,36 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
             }
             else id = Guid.NewGuid();
         }
+        if (protocol == "ftp")
+        {
+            await using var portCheck = conn.CreateCommand();
+            portCheck.Transaction = tx;
+            portCheck.CommandText = @"SELECT a.access_id
+FROM website_transfer_access a
+JOIN hosting_websites w ON w.site_id=a.site_id
+WHERE a.protocol='ftp' AND a.listen_port=@port AND w.server_id=@server AND a.access_id<>@access
+LIMIT 1 FOR UPDATE";
+            portCheck.Parameters.AddWithValue("@port", listenPort!.Value);
+            portCheck.Parameters.AddWithValue("@server", auth.ServerId);
+            portCheck.Parameters.AddWithValue("@access", id.ToString("D"));
+            if (await portCheck.ExecuteScalarAsync(token) is not null) return (AccountStateResult.Conflict, Guid.Empty);
+        }
         await using var upsert = conn.CreateCommand();
         upsert.Transaction = tx;
         upsert.CommandText = @"INSERT INTO website_transfer_access
-(access_id,site_id,protocol,login_name,ssh_public_key,enabled,created_utc,updated_utc)
-VALUES (@id,@site,@protocol,@login,@key,@enabled,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
-ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_public_key),enabled=VALUES(enabled),updated_utc=UTC_TIMESTAMP(6)";
+(access_id,site_id,protocol,login_name,ssh_public_key,listen_port,enabled,created_utc,updated_utc)
+VALUES (@id,@site,@protocol,@login,@key,@port,@enabled,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_public_key),listen_port=VALUES(listen_port),enabled=VALUES(enabled),updated_utc=UTC_TIMESTAMP(6)";
         upsert.Parameters.AddWithValue("@id", id.ToString("D"));
         upsert.Parameters.AddWithValue("@site", siteId.ToString("D"));
         upsert.Parameters.AddWithValue("@protocol", protocol);
         upsert.Parameters.AddWithValue("@login", loginName);
         upsert.Parameters.AddWithValue("@key", (object?)sshPublicKey ?? DBNull.Value);
+        upsert.Parameters.AddWithValue("@port", (object?)listenPort ?? DBNull.Value);
         upsert.Parameters.AddWithValue("@enabled", enabled);
         try { await upsert.ExecuteNonQueryAsync(token); }
         catch (MySqlException ex) when (ex.Number == 1062) { return (AccountStateResult.Conflict, Guid.Empty); }
-        if (protocol == "sftp" && !await QueueSiteSyncAsync(conn, tx, accountId, siteId, "syncTransfer", token))
+        if (!await QueueSiteSyncAsync(conn, tx, accountId, siteId, "syncTransfer", token))
             return (AccountStateResult.Conflict, Guid.Empty);
         await AuditAsync(conn, tx, accountId, "transfer." + protocol + ".update", siteId.ToString("D"), id, token);
         await tx.CommitAsync(token);
@@ -155,12 +170,12 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT access_id,protocol,login_name,enabled,ssh_public_key IS NOT NULL,updated_utc FROM website_transfer_access WHERE site_id=@site ORDER BY protocol";
+        cmd.CommandText = "SELECT access_id,protocol,login_name,listen_port,enabled,ssh_public_key IS NOT NULL,updated_utc FROM website_transfer_access WHERE site_id=@site ORDER BY protocol";
         cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
         var result = new List<TransferAccessSummary>();
         await using (var reader = await cmd.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
-                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3), reader.GetBoolean(4), DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc)));
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetInt32(3), reader.GetBoolean(4), reader.GetBoolean(5), DateTime.SpecifyKind(reader.GetDateTime(6), DateTimeKind.Utc)));
         await tx.CommitAsync(token);
         return result;
     }
