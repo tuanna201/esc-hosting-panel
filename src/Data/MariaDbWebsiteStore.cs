@@ -231,10 +231,13 @@ public sealed class MariaDbWebsiteStore(string connectionString)
 
         await using var ready = conn.CreateCommand();
         ready.Transaction = tx;
-        ready.CommandText = "SELECT j.job_id FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_servers s ON s.server_id=w.server_id JOIN tenant_servers t ON t.server_id=w.server_id AND t.tenant_id=w.tenant_id WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded' AND s.platform='windows' AND s.enabled=1 FOR UPDATE";
+        ready.CommandText = "SELECT w.server_id FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_servers s ON s.server_id=w.server_id JOIN tenant_servers t ON t.server_id=w.server_id AND t.tenant_id=w.tenant_id WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded' AND s.platform='windows' AND s.enabled=1 FOR UPDATE";
         ready.Parameters.AddWithValue("@site", siteId.ToString("D"));
         ready.Parameters.AddWithValue("@tenant", tenantId);
-        if (await ready.ExecuteScalarAsync(token) is null) return (AccountStateResult.Conflict, Guid.Empty);
+        var runtimeServer = await ready.ExecuteScalarAsync(token) as string;
+        if (runtimeServer is null) return (AccountStateResult.Conflict, Guid.Empty);
+        if (!await MariaDbServerRuntimeStore.AvailableAsync(conn, tx, runtimeServer, settings.RuntimeKind, settings.RuntimeVersion, token))
+            return (AccountStateResult.Conflict, Guid.Empty);
 
         await using var update = conn.CreateCommand();
         update.Transaction = tx;
