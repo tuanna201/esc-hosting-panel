@@ -240,14 +240,18 @@ Match User {login}
 
     private static void ValidateSshdConfig(string sshdExe, string configPath)
     {
-        using var process = Process.Start(new ProcessStartInfo
+        var info = new ProcessStartInfo
         {
             FileName = sshdExe,
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardError = true,
             RedirectStandardOutput = true
-        }.WithArguments("-t", "-f", configPath)) ?? throw new InvalidOperationException("Unable to validate sshd configuration.");
+        };
+        info.ArgumentList.Add("-t");
+        info.ArgumentList.Add("-f");
+        info.ArgumentList.Add(configPath);
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("Unable to validate sshd configuration.");
         if (!process.WaitForExit(10000))
         {
             try { process.Kill(true); } catch { }
@@ -265,8 +269,10 @@ Match User {login}
     private static void RunSc(string action, string service)
     {
         var sc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "sc.exe");
-        using var process = Process.Start(new ProcessStartInfo { FileName = sc, UseShellExecute = false, CreateNoWindow = true }
-            .WithArguments(action, service)) ?? throw new InvalidOperationException("Unable to control sshd service.");
+        var info = new ProcessStartInfo { FileName = sc, UseShellExecute = false, CreateNoWindow = true };
+        info.ArgumentList.Add(action);
+        info.ArgumentList.Add(service);
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("Unable to control sshd service.");
         if (!process.WaitForExit(15000) || process.ExitCode != 0) throw new InvalidOperationException("sshd service control failed.");
     }
 
@@ -326,9 +332,4 @@ Match User {login}
         !value.Any(c => c is '' or '
 ' or ' ');
 
-    private static ProcessStartInfo WithArguments(this ProcessStartInfo info, params string[] args)
-    {
-        foreach (var arg in args) info.ArgumentList.Add(arg);
-        return info;
-    }
 }
