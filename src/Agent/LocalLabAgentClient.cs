@@ -110,7 +110,7 @@ public sealed class LocalLabAgentClient : IDisposable
         response.EnsureSuccessStatusCode();
         var lease = await response.Content.ReadFromJsonAsync<LabWebsiteOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing website operation.");
         var valid = lease.OperationId != Guid.Empty && lease.LeaseToken != Guid.Empty && lease.SiteId != Guid.Empty &&
-            lease.Kind is "start" or "stop" or "restart" && lease.Hostnames is { Count: > 0 and <= 201 } &&
+            lease.Kind is "start" or "stop" or "restart" or "applySettings" && lease.Hostnames is { Count: > 0 and <= 201 } &&
             !string.IsNullOrWhiteSpace(lease.PrimaryHostname) && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(20);
         var success = false;
         LocalJobJournal? journal = null;
@@ -120,7 +120,10 @@ public sealed class LocalLabAgentClient : IDisposable
             {
                 journal = LocalJobJournal.Create(privateRoot, lease.OperationId);
                 await journal.RecordAsync("website-operation", "starting-" + lease.Kind, cancellationToken);
-                IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, privateRoot, lease.DocumentRoot);
+                if (lease.Kind == "applySettings")
+                    IisHostingSettingsAction.Apply(lease.SiteId, privateRoot, lease.Hostnames, lease.Port, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion, lease.CpuLimitPercent, lease.PrivateMemoryMb);
+                else
+                    IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, privateRoot, lease.DocumentRoot);
                 await journal.RecordAsync("website-operation", "verified", cancellationToken);
                 success = true;
             }
