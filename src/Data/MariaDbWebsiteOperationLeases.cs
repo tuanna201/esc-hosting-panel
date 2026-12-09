@@ -65,7 +65,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         await using (var domains = conn.CreateCommand())
         {
             domains.Transaction = tx;
-            domains.CommandText = "SELECT hostname FROM hosting_domains WHERE site_id=@site ORDER BY domain_kind='primary' DESC,hostname LIMIT 201";
+            domains.CommandText = "SELECT hostname FROM hosting_domains WHERE site_id=@site AND domain_kind='primary' LIMIT 1";
             domains.Parameters.AddWithValue("@site", siteId.ToString("D"));
             await using var reader = await domains.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token)) hosts.Add(reader.GetString(0));
