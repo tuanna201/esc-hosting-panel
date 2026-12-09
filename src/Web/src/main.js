@@ -10,6 +10,11 @@ createApp({
   const lang=ref('vi'), status=ref('…'), devKey=ref(''), metrics=ref(null), services=ref([]), metricsError=ref('');
   const username=ref(''), password=ref(''), token=ref(''), principal=ref(null), authError=ref(''), signingIn=ref(false), activeSessions=ref([]), totpCode=ref(''), mfaPassword=ref(''), mfaCode=ref(''), mfaSecret=ref(''), mfaBusy=ref(false), mfaNotice=ref(''), recoveryCode=ref(''), recoveryMode=ref(false), recoveryCodes=ref([]);
   const websiteCatalog=ref(null), websiteServers=ref([]), websiteBusy=ref(false), websiteError=ref('');
+  const serviceSite=ref(''), fileOps=ref([]), fileBusy=ref(false), fileError=ref(''), fileKind=ref('list'), filePath=ref('.'), fileDestination=ref(''), fileText=ref(''), fileResultText=ref('');
+  const transferAccess=ref([]), transferBusy=ref(false), transferError=ref(''), transferProtocol=ref('sftp'), transferLogin=ref(''), transferKey=ref(''), transferEnabled=ref(false);
+  const httpRules=ref([]), ruleBusy=ref(false), ruleError=ref(''), ruleKind=ref('redirect'), ruleSource=ref('/'), ruleTarget=ref(''), ruleStatus=ref(301);
+  const scheduledTasks=ref([]), taskBusy=ref(false), taskError=ref(''), taskName=ref(''), taskActionKind=ref('httpGet'), taskActionValue=ref('/'), taskScheduleKind=ref('daily'), taskScheduleValue=ref('00:00'), taskEnabled=ref(false);
+  function resetSiteServices(){serviceSite.value='';fileOps.value=[];fileBusy.value=false;fileError.value='';fileResultText.value='';transferAccess.value=[];transferBusy.value=false;transferError.value='';httpRules.value=[];ruleBusy.value=false;ruleError.value='';scheduledTasks.value=[];taskBusy.value=false;taskError.value='';}
   let websiteGeneration=0, domainGeneration=0, operationGeneration=0;
   const operationSite=ref(''), operations=ref(null), operationBusy=ref(false), operationError=ref('');
   const settingsSite=ref(''), settingsBusy=ref(false), settingsError=ref(''), documentRoot=ref('.'), runtimeKind=ref('static'), runtimeVersion=ref(''), runtimeOptions=ref([]), cpuLimitPercent=ref(0), privateMemoryMb=ref(0);
@@ -28,7 +33,7 @@ createApp({
   const recoveryBusy=ref(false), recoveryResult=ref(null), recoveryError=ref('');
   const navGroups=[
    {vi:'Tổng quan',en:'Overview',items:[{id:'home',vi:'Trang chủ',en:'Home',icon:'⌂'}]},
-   {vi:'Dịch vụ hosting',en:'Hosting services',items:[{id:'websites',vi:'Website & Tên miền',en:'Websites & Domains',icon:'◎'},{id:'subscriptions',vi:'Gói đăng ký',en:'Subscriptions',icon:'▤',planned:true},{id:'plans',vi:'Gói hosting',en:'Service Plans',icon:'▧',planned:true,admin:true},{id:'files',vi:'Quản lý tệp',en:'Files',icon:'▱',planned:true},{id:'databases',vi:'Cơ sở dữ liệu',en:'Databases',icon:'▥',planned:true}]},
+   {vi:'Dịch vụ hosting',en:'Hosting services',items:[{id:'websites',vi:'Website & Tên miền',en:'Websites & Domains',icon:'◎'},{id:'subscriptions',vi:'Gói đăng ký',en:'Subscriptions',icon:'▤',planned:true},{id:'plans',vi:'Gói hosting',en:'Service Plans',icon:'▧',planned:true,admin:true},{id:'files',vi:'Quản lý tệp',en:'Files',icon:'▱'},{id:'transfer',vi:'FTP / SFTP',en:'FTP / SFTP',icon:'⇄'},{id:'redirects',vi:'Redirect & Error Pages',en:'Redirects & Error Pages',icon:'↪'},{id:'scheduled',vi:'Scheduled Tasks',en:'Scheduled Tasks',icon:'◷'},{id:'databases',vi:'Cơ sở dữ liệu',en:'Databases',icon:'▥',planned:true}]},
    {vi:'Quản trị khách hàng',en:'Customer management',items:[{id:'accounts',vi:'Khách hàng & Đại lý',en:'Customers & Resellers',icon:'♙',admin:true},{id:'tenants',vi:'Quản lý Tenant',en:'Tenants',icon:'▦',admin:true}]},
    {vi:'Quản trị máy chủ',en:'Server management',items:[{id:'servers',vi:'Máy chủ Windows',en:'Windows Servers',icon:'▣',admin:true},{id:'monitoring',vi:'Giám sát',en:'Monitoring',icon:'◴',admin:true},{id:'backup',vi:'Sao lưu & Phục hồi',en:'Backup & Restore',icon:'↻',planned:true},{id:'recovery',vi:'Khôi phục tác vụ',en:'Job Recovery',icon:'↻',admin:true},{id:'audit',vi:'Nhật ký hoạt động',en:'Audit Log',icon:'▤',admin:true},{id:'tools',vi:'Công cụ & Cài đặt',en:'Tools & Settings',icon:'⚙',admin:true}]},
    {vi:'Cá nhân',en:'Personal',items:[{id:'account',vi:'Tài khoản của tôi',en:'My Account',icon:'♙'}]}
@@ -82,7 +87,7 @@ createApp({
   const adminTenants=ref([]), tenantMembers=ref([]), tenantBusy=ref(false), tenantError=ref(''), newTenantId=ref(''), newTenantName=ref(''), selectedTenant=ref(''), selectedMember=ref('');
   let idempotencyKey = null, jobsGeneration = 0, metricsGeneration = 0, authGeneration = 0, resultGeneration = 0;
   watch([tenant, server, platform, name, hostname, port], () => { idempotencyKey = null; resultGeneration++; }, { flush:'sync' });
-  watch(tenant, () => { resetDomains(); resetOperations(); resetSettings(); jobsGeneration++; jobs.value=null; result.value=''; websiteGeneration++; websiteCatalog.value=null; websiteServers.value=[]; websiteBusy.value=false; websiteError.value=''; server.value=''; }, { flush:'sync' });
+  watch(tenant, () => { resetSiteServices(); resetDomains(); resetOperations(); resetSettings(); jobsGeneration++; jobs.value=null; result.value=''; websiteGeneration++; websiteCatalog.value=null; websiteServers.value=[]; websiteBusy.value=false; websiteError.value=''; server.value=''; }, { flush:'sync' });
   watch([tenant, server], () => { metricsGeneration++; serverMetrics.value=null; }, { flush:'sync' });
   const authHeaders = () => ({ Authorization:`Bearer ${token.value}` });
   const gib = n => (n/1073741824).toFixed(2)+' GiB';
@@ -112,7 +117,7 @@ createApp({
    } catch(e) { if(generation===authGeneration) { token.value=''; principal.value=null; authError.value=e.message; } }
    finally { if(generation===authGeneration) { password.value=''; totpCode.value=''; recoveryCode.value=''; signingIn.value=false; } }
   }
-  function clearSession() { sslSite.value='';sslView.value=null;sslBusy.value=false;sslError.value='';runtimeServer.value='';serverRuntimes.value=[];runtimeBusy.value=false;runtimeError.value='';newRuntimeKind.value='php';newRuntimeVersion.value=''; resetDomains(); resetOperations(); resetSettings(); websiteGeneration++; websiteCatalog.value=null; websiteServers.value=[]; websiteBusy.value=false; websiteError.value=''; auditEvents.value=null; auditAction.value=''; auditOutcome.value=''; auditBusy.value=false; auditError.value=''; recoveryBusy.value=false; recoveryResult.value=null; recoveryError.value=''; certificateServer.value=''; certificateBase64.value=''; navigate('account'); adminServers.value=[]; assignedServers.value=[]; serverBusy.value=false; serverError.value=''; newServerId.value=''; serverTenant.value=''; selectedServer.value=''; adminTenants.value=[]; tenantMembers.value=[]; tenantBusy.value=false; tenantError.value=''; newTenantId.value=''; newTenantName.value=''; selectedTenant.value=''; selectedMember.value=''; adminAccounts.value=[]; adminBusy.value=false; adminError.value=''; newUsername.value=''; newPassword.value=''; newRole.value='Customer'; selectedRoles.value={}; recoveryCodes.value=[]; recoveryCode.value=''; recoveryMode.value=false; mfaSecret.value=''; mfaPassword.value=''; mfaCode.value=''; totpCode.value=''; mfaBusy.value=false; activeSessions.value=[]; authGeneration++; resultGeneration++; signingIn.value=false; jobsGeneration++; metricsGeneration++; token.value=''; principal.value=null; jobs.value=null; result.value=''; serverMetrics.value=null; idempotencyKey=null; }
+  function clearSession() { resetSiteServices(); sslSite.value='';sslView.value=null;sslBusy.value=false;sslError.value='';runtimeServer.value='';serverRuntimes.value=[];runtimeBusy.value=false;runtimeError.value='';newRuntimeKind.value='php';newRuntimeVersion.value=''; resetDomains(); resetOperations(); resetSettings(); websiteGeneration++; websiteCatalog.value=null; websiteServers.value=[]; websiteBusy.value=false; websiteError.value=''; auditEvents.value=null; auditAction.value=''; auditOutcome.value=''; auditBusy.value=false; auditError.value=''; recoveryBusy.value=false; recoveryResult.value=null; recoveryError.value=''; certificateServer.value=''; certificateBase64.value=''; navigate('account'); adminServers.value=[]; assignedServers.value=[]; serverBusy.value=false; serverError.value=''; newServerId.value=''; serverTenant.value=''; selectedServer.value=''; adminTenants.value=[]; tenantMembers.value=[]; tenantBusy.value=false; tenantError.value=''; newTenantId.value=''; newTenantName.value=''; selectedTenant.value=''; selectedMember.value=''; adminAccounts.value=[]; adminBusy.value=false; adminError.value=''; newUsername.value=''; newPassword.value=''; newRole.value='Customer'; selectedRoles.value={}; recoveryCodes.value=[]; recoveryCode.value=''; recoveryMode.value=false; mfaSecret.value=''; mfaPassword.value=''; mfaCode.value=''; totpCode.value=''; mfaBusy.value=false; activeSessions.value=[]; authGeneration++; resultGeneration++; signingIn.value=false; jobsGeneration++; metricsGeneration++; token.value=''; principal.value=null; jobs.value=null; result.value=''; serverMetrics.value=null; idempotencyKey=null; }
   async function signOut() {
    const previous=token.value;
    clearSession();
@@ -374,6 +379,49 @@ createApp({
    } catch(e) {if(current()) {domainError.value=e.message;domains.value=null;}}
    finally {if(current())domainBusy.value=false;}
   }
+  function encodeUtf8Base64(value){const bytes=new TextEncoder().encode(value);let binary='';for(const b of bytes)binary+=String.fromCharCode(b);return btoa(binary);}
+  function decodeUtf8Base64(value){const binary=atob(value);const bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));return new TextDecoder().decode(bytes);}
+  function serviceBase(){return '/api/v1/tenants/'+encodeURIComponent(tenant.value)+'/websites/'+encodeURIComponent(serviceSite.value);}
+  async function ensureServiceWebsites(){if(!tenant.value)return false;if(websiteCatalog.value===null)await loadWebsites();return Array.isArray(websiteCatalog.value);}
+  async function loadFileOps(){
+   if(!serviceSite.value||fileBusy.value)return;fileBusy.value=true;fileError.value='';
+   try{const r=await fetch(serviceBase()+'/files',{headers:authHeaders(),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);fileOps.value=await r.json();}catch(e){fileError.value=e.message;}finally{fileBusy.value=false;}
+  }
+  async function queueFileOp(){
+   if(!serviceSite.value||fileBusy.value)return;fileBusy.value=true;fileError.value='';fileResultText.value='';
+   try{
+    const body={kind:fileKind.value,relativePath:filePath.value,destinationPath:fileKind.value==='rename'?fileDestination.value:null,contentBase64:fileKind.value==='write'?encodeUtf8Base64(fileText.value):null};
+    const r=await fetch(serviceBase()+'/files',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
+   }catch(e){fileError.value=e.message;}finally{fileBusy.value=false;await loadFileOps();}
+  }
+  async function loadFileResult(op){
+   fileBusy.value=true;fileError.value='';fileResultText.value='';
+   try{const r=await fetch(serviceBase()+'/files/'+encodeURIComponent(op.operationId)+'/result',{headers:authHeaders(),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const data=await r.json();if(data.contentBase64){const decoded=decodeUtf8Base64(data.contentBase64);try{fileResultText.value=JSON.stringify(JSON.parse(decoded),null,2);}catch{fileResultText.value=decoded;}}}catch(e){fileError.value=e.message;}finally{fileBusy.value=false;}
+  }
+  async function transferRequest(save=false){
+   if(!serviceSite.value||transferBusy.value)return;transferBusy.value=true;transferError.value='';
+   try{
+    const endpoint=serviceBase()+'/transfer-access';
+    if(save){const r=await fetch(endpoint,{method:'PUT',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({protocol:transferProtocol.value,loginName:transferLogin.value,sshPublicKey:transferProtocol.value==='sftp'?transferKey.value.trim():null,enabled:transferEnabled.value}),cache:'no-store'});if(!r.ok){const d=await r.json().catch(()=>null);throw Error(d?.code||'HTTP '+r.status);}}
+    const r=await fetch(endpoint,{headers:authHeaders(),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);transferAccess.value=await r.json();
+   }catch(e){transferError.value=e.message;}finally{transferBusy.value=false;}
+  }
+  async function ruleRequest(save=false){
+   if(!serviceSite.value||ruleBusy.value)return;ruleBusy.value=true;ruleError.value='';
+   try{
+    const endpoint=serviceBase()+'/http-rules';
+    if(save){const r=await fetch(endpoint,{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({kind:ruleKind.value,sourcePath:ruleSource.value,targetValue:ruleTarget.value,statusCode:Number(ruleStatus.value)}),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);}
+    const r=await fetch(endpoint,{headers:authHeaders(),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);httpRules.value=await r.json();
+   }catch(e){ruleError.value=e.message;}finally{ruleBusy.value=false;}
+  }
+  async function taskRequest(save=false){
+   if(!serviceSite.value||taskBusy.value)return;taskBusy.value=true;taskError.value='';
+   try{
+    const endpoint=serviceBase()+'/scheduled-tasks';
+    if(save){const r=await fetch(endpoint,{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({name:taskName.value,actionKind:taskActionKind.value,actionValue:taskActionValue.value,scheduleKind:taskScheduleKind.value,scheduleValue:taskScheduleValue.value,enabled:taskEnabled.value}),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);taskName.value='';}
+    const r=await fetch(endpoint,{headers:authHeaders(),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);scheduledTasks.value=await r.json();
+   }catch(e){taskError.value=e.message;}finally{taskBusy.value=false;}
+  }
   async function loadWebsites() {
    if(!token.value || !tenant.value || websiteBusy.value) return;
    const generation=++websiteGeneration, requestedTenant=tenant.value, requestedToken=token.value;
@@ -419,7 +467,7 @@ createApp({
     if(generation===resultGeneration && tenant.value===requestedTenant && token.value===requestedToken) {result.value=JSON.stringify(data,null,2); await loadWebsites();}
    } catch(e){if(generation===resultGeneration && tenant.value===requestedTenant && token.value===requestedToken) result.value=e.message;}
   }
-  return {sslSite,sslView,sslBusy,sslError,sslSettings,runtimeServer,serverRuntimes,runtimeBusy,runtimeError,newRuntimeKind,newRuntimeVersion,runtimeAdmin,settingsSite,runtimeOptions,settingsBusy,settingsError,documentRoot,runtimeKind,runtimeVersion,cpuLimitPercent,privateMemoryMb,hostingSettings,resetSettings,operationSite,operations,operationBusy,operationError,websiteOperation,resetOperations,domainSite,domains,domainHost,domainKind,domainBusy,domainError,domainRequest,resetDomains,websiteCatalog,websiteServers,websiteBusy,websiteError,loadWebsites,auditEvents,auditAction,auditOutcome,auditBusy,auditError,loadAudit,recoveryBusy,recoveryResult,recoveryError,recoverExpiredJobs,agentStatusLabels,certificateServer,certificateBase64,page,menuOpen,navGroups,navigate,adminServers,assignedServers,serverBusy,serverError,newServerId,serverTenant,selectedServer,serverRequest,adminTenants,tenantMembers,tenantBusy,tenantError,newTenantId,newTenantName,selectedTenant,selectedMember,tenantRequest,changeMembership,adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
+  return {serviceSite,fileOps,fileBusy,fileError,fileKind,filePath,fileDestination,fileText,fileResultText,loadFileOps,queueFileOp,loadFileResult,transferAccess,transferBusy,transferError,transferProtocol,transferLogin,transferKey,transferEnabled,transferRequest,httpRules,ruleBusy,ruleError,ruleKind,ruleSource,ruleTarget,ruleStatus,ruleRequest,scheduledTasks,taskBusy,taskError,taskName,taskActionKind,taskActionValue,taskScheduleKind,taskScheduleValue,taskEnabled,taskRequest,ensureServiceWebsites,sslSite,sslView,sslBusy,sslError,sslSettings,runtimeServer,serverRuntimes,runtimeBusy,runtimeError,newRuntimeKind,newRuntimeVersion,runtimeAdmin,settingsSite,runtimeOptions,settingsBusy,settingsError,documentRoot,runtimeKind,runtimeVersion,cpuLimitPercent,privateMemoryMb,hostingSettings,resetSettings,operationSite,operations,operationBusy,operationError,websiteOperation,resetOperations,domainSite,domains,domainHost,domainKind,domainBusy,domainError,domainRequest,resetDomains,websiteCatalog,websiteServers,websiteBusy,websiteError,loadWebsites,auditEvents,auditAction,auditOutcome,auditBusy,auditError,loadAudit,recoveryBusy,recoveryResult,recoveryError,recoverExpiredJobs,agentStatusLabels,certificateServer,certificateBase64,page,menuOpen,navGroups,navigate,adminServers,assignedServers,serverBusy,serverError,newServerId,serverTenant,selectedServer,serverRequest,adminTenants,tenantMembers,tenantBusy,tenantError,newTenantId,newTenantName,selectedTenant,selectedMember,tenantRequest,changeMembership,adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
  },
  template:`<main class="panel-shell"><aside class="panel-sidebar" :class="{open:menuOpen}"><div class="brand"><span class="brand-mark" aria-hidden="true">ESC</span><div><strong>Hosting Panel</strong><small>Windows Edition</small></div></div>
  <nav aria-label="Main navigation"><div v-for="group in navGroups" :key="group.en" class="nav-group"><template v-if="(principal && group.items.some(i=>!i.admin||principal.role==='Admin')) || group.en==='Personal'"><div class="nav-label">{{group[lang]}}</div><template v-for="item in group.items" :key="item.id"><button v-if="(!item.admin || principal?.role==='Admin') && (principal || item.id==='account')" type="button" :class="{active:page===item.id}" :aria-current="page===item.id?'page':undefined" @click="navigate(item.id)"><span class="nav-icon" aria-hidden="true">{{item.icon}}</span>{{item[lang]}}<small v-if="item.planned" class="planned-tag">{{lang==='vi'?'Sắp có':'Planned'}}</small></button></template></template></div></nav><div class="sidebar-foot">ESC · Local alpha</div></aside>
