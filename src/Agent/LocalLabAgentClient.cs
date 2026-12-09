@@ -129,7 +129,7 @@ public sealed class LocalLabAgentClient : IDisposable
                     WindowsSftpAccessAction.Apply(lease.SiteId, privateRoot, lease.DocumentRoot,
                         lease.TransferAccess.Select(a => new WindowsSftpAccessAction.Profile(a.AccessId, a.Protocol, a.LoginName, a.SshPublicKey, a.Enabled)).ToArray());
                 else if (lease.Kind == "syncTasks")
-                    WindowsScheduledTaskAction.Apply(lease.SiteId, lease.PrimaryHostname, privateRoot, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion,
+                    WindowsScheduledTaskAction.Apply(lease.SiteId, lease.PrimaryHostname, lease.Port, privateRoot, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion,
                         lease.ScheduledTasks.Select(t => new WindowsScheduledTaskAction.TaskDefinition(t.TaskId, t.Name, t.ActionKind, t.ActionValue, t.ScheduleKind, t.ScheduleValue, t.Enabled)).ToArray());
                 else
                     IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, privateRoot, lease.DocumentRoot);
