@@ -119,16 +119,17 @@ internal static class BackupStorageAction
                 ContinuationToken = continuation,
                 MaxKeys = 1000
             }, token);
-            if (list.S3Objects.Count > 0)
+            var objects = list.S3Objects ?? new List<Amazon.S3.Model.S3Object>();
+            if (objects.Count > 0)
             {
                 await client.DeleteObjectsAsync(new DeleteObjectsRequest
                 {
                     BucketName = config.Bucket!,
-                    Objects = list.S3Objects.Select(x => new KeyVersion { Key = x.Key }).ToList(),
+                    Objects = objects.Select(x => new KeyVersion { Key = x.Key }).ToList(),
                     Quiet = true
                 }, token);
             }
-            continuation = list.IsTruncated ? list.NextContinuationToken : null;
+            continuation = list.IsTruncated == true ? list.NextContinuationToken : null;
         } while (!string.IsNullOrEmpty(continuation));
     }
 
