@@ -361,7 +361,7 @@ WHERE w.site_id=@site AND w.tenant_id=@tenant FOR UPDATE";
 
     private static bool ValidWebPath(string? value) => value is { Length: >= 1 and <= 256 } && value[0] == '/' && !value.Contains('\') && !value.Contains("..", StringComparison.Ordinal);
     private static bool ValidRedirectTarget(string? value) => value is { Length: >= 1 and <= 2048 } && (value[0] == '/' || Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https");
-    private static bool ValidLogin(string? value) => value is { Length: >= 3 and <= 64 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+    private static bool ValidLogin(string? value) => value is { Length: >= 3 and <= 32 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
     private static bool ValidSshPublicKey(string? value) => value is { Length: >= 32 and <= 2048 } &&
         (value.StartsWith("ssh-ed25519 ", StringComparison.Ordinal) || value.StartsWith("ecdsa-sha2-nistp256 ", StringComparison.Ordinal) || value.StartsWith("ssh-rsa ", StringComparison.Ordinal)) &&
         !value.Any(c => c is '\r' or '\n' or '\0');
