@@ -762,6 +762,32 @@ if (agentMtls)
         var lease = await leases!.TryClaimAuthenticatedAsync(identity, token);
         return lease is null ? Results.NoContent() : Results.Ok(lease);
     });
+    app.MapPost("/agent/v1/ssl-orders/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await automaticSsl!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/complete", async (Guid orderId, AgentSslComplete request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        if (request.LeaseToken == Guid.Empty || string.IsNullOrWhiteSpace(request.CertificateSha256) || request.NotAfterUtc.Kind != DateTimeKind.Utc)
+            return Results.BadRequest();
+        return await automaticSsl!.CompleteIssuedAuthenticatedAsync(identity, orderId, request.LeaseToken, request.CertificateSha256, request.NotAfterUtc, token)
+            ? Results.Ok(new { state = "issued" }) : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/fail", async (Guid orderId, AgentSslFailure request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await automaticSsl!.FailAuthenticatedAsync(identity, orderId, request.LeaseToken, request.ErrorCode ?? "acme-failed", token)
+            ? Results.Ok(new { state = "failed" }) : Results.Conflict();
+    });
     app.MapPost("/agent/v1/website-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
@@ -842,6 +868,8 @@ public record TenantMembershipRequest(bool? Assigned);
 public record AccountStateRequest(bool? Enabled);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
+public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
+public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
