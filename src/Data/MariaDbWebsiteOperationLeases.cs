@@ -3,6 +3,7 @@ using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record WebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
+public sealed record WebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, bool Enabled);
 public sealed record WebsiteOperationLease(
     Guid OperationId,
     Guid LeaseToken,
@@ -17,7 +18,8 @@ public sealed record WebsiteOperationLease(
     int CpuLimitPercent,
     int PrivateMemoryMb,
     DateTime ExpiresUtc,
-    IReadOnlyList<WebsiteHttpRuleLease> HttpRules);
+    IReadOnlyList<WebsiteHttpRuleLease> HttpRules,
+    IReadOnlyList<WebsiteTransferLease> TransferAccess);
 
 public sealed class MariaDbWebsiteOperationLeases(string connectionString)
 {
@@ -45,7 +47,7 @@ JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
 JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AND hs.enabled=1
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
-WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','applySettings','applyWebRules')
+WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','applySettings','applyWebRules','syncTransfer')
 ORDER BY o.created_utc,o.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server", identity.ServerId);
@@ -86,6 +88,19 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
                 rules.Add(new(Guid.Parse(ruleReader.GetString(0)), ruleReader.GetString(1), ruleReader.GetString(2), ruleReader.GetString(3), ruleReader.IsDBNull(4) ? null : ruleReader.GetInt32(4)));
         }
 
+        var transfer = new List<WebsiteTransferLease>();
+        if (kind == "syncTransfer")
+        {
+            await using var transferCmd = conn.CreateCommand();
+            transferCmd.Transaction = tx;
+            transferCmd.CommandText = "SELECT access_id,protocol,login_name,ssh_public_key,enabled FROM website_transfer_access WHERE site_id=@site ORDER BY protocol";
+            transferCmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await using var transferReader = await transferCmd.ExecuteReaderAsync(token);
+            while (await transferReader.ReadAsync(token))
+                transfer.Add(new(Guid.Parse(transferReader.GetString(0)), transferReader.GetString(1), transferReader.GetString(2),
+                    transferReader.IsDBNull(3) ? null : transferReader.GetString(3), transferReader.GetBoolean(4)));
+        }
+
         var lease = Guid.NewGuid();
         await using var update = conn.CreateCommand();
         update.Transaction = tx;
@@ -102,7 +117,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
 
         await AuditAsync(conn, tx, identity.ServerId, "website.operation.claim", operationId, "success", token);
         await tx.CommitAsync(token);
-        return new(operationId, lease, siteId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules);
+        return new(operationId, lease, siteId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules, transfer);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid operationId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
