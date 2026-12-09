@@ -42,6 +42,9 @@ WHERE b.site_id=@site AND b.state<>'deleted' ORDER BY b.created_utc DESC,b.backu
         if(scope is not ("files" or "databases" or "full")||retentionDays is <1 or >90)throw new ArgumentException("Invalid backup request.");
         await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth.Result!=AccountStateResult.Success)return(auth.Result,Guid.Empty,Guid.Empty);
+        var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
+        if(quota is not null&&!await MariaDbHostingQuota.CanAddBackupAsync(conn,tx,siteId,quota,retentionDays,token))
+            return(AccountStateResult.Conflict,Guid.Empty,Guid.Empty);
         var storage=await ReadStorageAsync(conn,tx,auth.ServerId!,token);
         await using(var active=conn.CreateCommand()){active.Transaction=tx;active.CommandText="SELECT COUNT(*) FROM hosting_backup_operations WHERE site_id=@site AND operation_kind='create' AND state IN('queued','leased')";active.Parameters.AddWithValue("@site",siteId.ToString("D"));if(Convert.ToInt64(await active.ExecuteScalarAsync(token))!=0)return(AccountStateResult.Conflict,Guid.Empty,Guid.Empty);}
         var backupId=Guid.NewGuid();var operationId=Guid.NewGuid();
