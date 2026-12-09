@@ -76,6 +76,18 @@ WHERE w.subscription_id=@subscription";
         return disk<=diskLimit&&bandwidth<=bandwidthLimit;
     }
 
+    internal static async Task<bool> CanWriteBytesAsync(MySqlConnection conn,MySqlTransaction tx,HostingQuota quota,ulong additionalBytes,CancellationToken token)
+    {
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText=@"SELECT COALESCE(SUM(u.disk_bytes),0)
+FROM hosting_websites w LEFT JOIN website_resource_usage u ON u.site_id=w.site_id
+WHERE w.subscription_id=@subscription";
+        cmd.Parameters.AddWithValue("@subscription",quota.SubscriptionId.ToString("D"));
+        var current=Convert.ToUInt64(await cmd.ExecuteScalarAsync(token));
+        var limit=checked((ulong)quota.DiskQuotaMb*1024UL*1024UL);
+        return current<=limit&&additionalBytes<=limit-current;
+    }
+
     internal static async Task<bool> CanAddWebsiteAsync(MySqlConnection conn,MySqlTransaction tx,HostingQuota quota,CancellationToken token)
     {
         if(!await WithinMeasuredResourceLimitsAsync(conn,tx,quota,token))return false;
