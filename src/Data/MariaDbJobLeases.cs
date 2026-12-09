@@ -5,12 +5,19 @@ public sealed record JobLease(Guid JobId, Guid LeaseToken, string TenantId, stri
 // This internal queue layer has no agent transport; caller must authenticate and bind server identity via mTLS.
 public sealed class MariaDbJobLeases(string connectionString)
 {
-    public async Task<JobLease?> TryClaimAsync(string serverId, string platform, CancellationToken token = default)
+    public Task<JobLease?> TryClaimAsync(string serverId, string platform, CancellationToken token = default)
+        => TryClaimCoreAsync(serverId, platform, null, token);
+    public Task<JobLease?> TryClaimAuthenticatedAsync(AgentIdentity identity, CancellationToken token = default)
+        => identity.Platform == "windows" && !string.IsNullOrEmpty(identity.CertificateSha256)
+            ? TryClaimCoreAsync(identity.ServerId, identity.Platform, identity.CertificateSha256, token)
+            : Task.FromResult<JobLease?>(null);
+    private async Task<JobLease?> TryClaimCoreAsync(string serverId, string platform, string? pin, CancellationToken token)
     {
         if (!ValidId(serverId) || platform is not ("windows" or "linux")) throw new ArgumentException("Invalid server identity.");
         await using var conn = new MySqlConnection(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
+        if (pin is not null && !await MariaDbAgentStore.LockIdentityAsync(conn, tx, serverId, pin, token)) return null;
         await using var select = conn.CreateCommand();
         select.Transaction = tx;
         select.CommandText = "SELECT j.job_id,j.tenant_id,j.site_name,j.hostname,j.port FROM provisioning_jobs j JOIN hosting_servers s ON s.server_id=j.server_id AND s.platform=j.platform AND s.enabled=1 JOIN tenant_servers ts ON ts.tenant_id=j.tenant_id AND ts.server_id=j.server_id WHERE j.server_id=@server AND j.platform=@platform AND j.schema_version=1 AND j.state='queued' ORDER BY j.created_utc,j.job_id LIMIT 1 FOR UPDATE SKIP LOCKED";
@@ -33,12 +40,19 @@ public sealed class MariaDbJobLeases(string connectionString)
         await tx.CommitAsync(token);
         return new(jobId, lease, tenant, serverId, platform, new SiteRequest(name, hostname, port), expires);
     }
-    public async Task<bool> CompleteAsync(string serverId, Guid jobId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
+    public Task<bool> CompleteAsync(string serverId, Guid jobId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
+        => CompleteCoreAsync(serverId, jobId, leaseToken, verifiedSuccess, null, token);
+    public Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid jobId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
+        => identity.Platform == "windows" && !string.IsNullOrEmpty(identity.CertificateSha256)
+            ? CompleteCoreAsync(identity.ServerId, jobId, leaseToken, verifiedSuccess, identity.CertificateSha256, token)
+            : Task.FromResult(false);
+    private async Task<bool> CompleteCoreAsync(string serverId, Guid jobId, Guid leaseToken, bool verifiedSuccess, string? pin, CancellationToken token)
     {
         if (!ValidId(serverId) || jobId == Guid.Empty || leaseToken == Guid.Empty) return false;
         await using var conn = new MySqlConnection(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
+        if (pin is not null && !await MariaDbAgentStore.LockIdentityAsync(conn, tx, serverId, pin, token)) return false;
         await using var update = conn.CreateCommand();
         update.Transaction = tx;
         update.CommandText = "UPDATE provisioning_jobs j SET j.state=@state,j.lease_token=NULL,j.lease_until_utc=NULL WHERE j.job_id=@id AND j.server_id=@server AND j.state='leased' AND j.lease_token=@lease AND j.lease_until_utc > UTC_TIMESTAMP(6) AND (@verified=0 OR EXISTS (SELECT 1 FROM hosting_servers s JOIN tenant_servers ts ON ts.server_id=s.server_id AND ts.tenant_id=j.tenant_id WHERE s.server_id=j.server_id AND s.platform=j.platform AND s.enabled=1))";
