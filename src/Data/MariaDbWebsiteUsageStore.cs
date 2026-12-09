@@ -2,7 +2,7 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
-public sealed record AgentUsageSite(Guid SiteId,Guid? SubscriptionId,string DocumentRoot);
+public sealed record AgentUsageSite(Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string DocumentRoot);
 public sealed record AgentSiteUsage(Guid SiteId,ulong DiskBytes,ulong BandwidthMonthBytes,string BandwidthMonth,DateTime MeasuredUtc);
 
 public sealed class MariaDbWebsiteUsageStore(string connectionString)
@@ -12,13 +12,13 @@ public sealed class MariaDbWebsiteUsageStore(string connectionString)
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
         await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
-        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT w.site_id,w.subscription_id,s.document_root
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT w.site_id,w.subscription_id,w.storage_layout_version,s.document_root
 FROM hosting_websites w
 JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded'
 WHERE w.server_id=@server
 ORDER BY w.site_id LIMIT 200";cmd.Parameters.AddWithValue("@server",identity.ServerId);
-        var result=new List<AgentUsageSite>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.IsDBNull(1)?null:Guid.Parse(r.GetString(1)),r.GetString(2)));
+        var result=new List<AgentUsageSite>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.IsDBNull(1)?null:Guid.Parse(r.GetString(1)),r.GetByte(2),r.GetString(3)));
         await tx.CommitAsync(token);return result;
     }
 
