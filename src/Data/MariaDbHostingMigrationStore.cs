@@ -134,7 +134,15 @@ ORDER BY updated_utc,migration_id LIMIT 1 FOR UPDATE SKIP LOCKED";
             if(state=="provisioning")changed=await AdvanceProvisioningAsync(conn,tx,migrationId,requestedBy,targetSite,targetServer,token);
             else if(state=="databases")changed=await AdvanceDatabasesAsync(conn,tx,migrationId,requestedBy,targetSite,targetServer,token);
             else changed=await AdvanceRestoreAsync(conn,tx,migrationId,requestedBy,token);
-            if(changed){advanced++;await tx.CommitAsync(token);}else{await tx.RollbackAsync(token);break;}
+            if(changed)advanced++;
+            else
+            {
+                await using var touch=conn.CreateCommand();touch.Transaction=tx;
+                touch.CommandText="UPDATE hosting_migrations SET updated_utc=UTC_TIMESTAMP(6) WHERE migration_id=@id";
+                touch.Parameters.AddWithValue("@id",migrationId.ToString("D"));
+                await touch.ExecuteNonQueryAsync(token);
+            }
+            await tx.CommitAsync(token);
         }
         return advanced;
     }
@@ -148,9 +156,16 @@ ORDER BY updated_utc,migration_id LIMIT 1 FOR UPDATE SKIP LOCKED";
         if(jobState!="succeeded")return await FailAsync(conn,tx,migrationId,"target-provisioning-failed",token);
 
         int maxDb,dbQuota;
-        await using(var quota=conn.CreateCommand()){quota.Transaction=tx;quota.CommandText=@"SELECT p.max_databases_per_site,p.database_quota_mb
+        var quotaAvailable=false;
+        await using(var quota=conn.CreateCommand())
+        {
+            quota.Transaction=tx;quota.CommandText=@"SELECT p.max_databases_per_site,p.database_quota_mb
 FROM hosting_migrations m JOIN hosting_subscriptions s ON s.subscription_id=m.target_subscription_id JOIN hosting_service_plans p ON p.plan_id=s.plan_id
-WHERE m.migration_id=@id AND s.status='active' AND s.quota_state='normal' FOR UPDATE";quota.Parameters.AddWithValue("@id",migrationId.ToString("D"));await using var r=await quota.ExecuteReaderAsync(token);if(!await r.ReadAsync(token))return await FailAsync(conn,tx,migrationId,"target-subscription-unavailable",token);maxDb=r.GetUInt16(0);dbQuota=checked((int)r.GetUInt32(1));}
+WHERE m.migration_id=@id AND s.status='active' AND s.quota_state='normal' FOR UPDATE";quota.Parameters.AddWithValue("@id",migrationId.ToString("D"));
+            await using var r=await quota.ExecuteReaderAsync(token);
+            if(await r.ReadAsync(token)){maxDb=r.GetUInt16(0);dbQuota=checked((int)r.GetUInt32(1));quotaAvailable=true;}
+        }
+        if(!quotaAvailable)return await FailAsync(conn,tx,migrationId,"target-subscription-unavailable",token);
 
         var maps=new List<(Guid Source,string Engine,int Quota)>();
         await using(var map=conn.CreateCommand()){map.Transaction=tx;map.CommandText="SELECT source_database_id,engine,quota_mb FROM hosting_migration_databases WHERE migration_id=@id ORDER BY source_database_id FOR UPDATE";map.Parameters.AddWithValue("@id",migrationId.ToString("D"));await using var r=await map.ExecuteReaderAsync(token);while(await r.ReadAsync(token))maps.Add((Guid.Parse(r.GetString(0)),r.GetString(1),checked((int)r.GetUInt32(2))));}
@@ -182,14 +197,19 @@ WHERE m.migration_id=@id ORDER BY d.database_id FOR UPDATE";cmd.Parameters.AddWi
     private static async Task<bool> QueueRestoreAsync(MySqlConnection conn,MySqlTransaction tx,Guid migrationId,Guid actor,Guid targetSiteId,CancellationToken token)
     {
         Guid sourceBackup;DateTime retention;string provider,prefix;string? endpoint,region,bucket;ulong total;string manifest;
+        var sourceAvailable=false;
         await using(var src=conn.CreateCommand())
         {
             src.Transaction=tx;src.CommandText=@"SELECT b.backup_id,b.retention_until_utc,b.storage_provider,b.storage_endpoint,b.storage_region,b.storage_bucket,b.storage_prefix,b.total_size_bytes,b.manifest_sha256
 FROM hosting_migrations m JOIN hosting_backup_sets b ON b.backup_id=m.source_backup_id
 WHERE m.migration_id=@id AND b.state='ready' AND b.retention_until_utc>UTC_TIMESTAMP(6) FOR UPDATE";src.Parameters.AddWithValue("@id",migrationId.ToString("D"));
-            await using var r=await src.ExecuteReaderAsync(token);if(!await r.ReadAsync(token))return await FailAsync(conn,tx,migrationId,"source-backup-unavailable",token);
-            sourceBackup=Guid.Parse(r.GetString(0));retention=DateTime.SpecifyKind(r.GetDateTime(1),DateTimeKind.Utc);provider=r.GetString(2);endpoint=r.IsDBNull(3)?null:r.GetString(3);region=r.IsDBNull(4)?null:r.GetString(4);bucket=r.IsDBNull(5)?null:r.GetString(5);prefix=r.GetString(6);total=r.GetUInt64(7);manifest=r.GetString(8);
+            await using var r=await src.ExecuteReaderAsync(token);
+            if(await r.ReadAsync(token))
+            {
+                sourceBackup=Guid.Parse(r.GetString(0));retention=DateTime.SpecifyKind(r.GetDateTime(1),DateTimeKind.Utc);provider=r.GetString(2);endpoint=r.IsDBNull(3)?null:r.GetString(3);region=r.IsDBNull(4)?null:r.GetString(4);bucket=r.IsDBNull(5)?null:r.GetString(5);prefix=r.GetString(6);total=r.GetUInt64(7);manifest=r.GetString(8);sourceAvailable=true;
+            }
         }
+        if(!sourceAvailable)return await FailAsync(conn,tx,migrationId,"source-backup-unavailable",token);
         var clone=Guid.NewGuid();var restore=Guid.NewGuid();
         await using(var set=conn.CreateCommand()){set.Transaction=tx;set.CommandText=@"INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,storage_provider,storage_endpoint,storage_region,storage_bucket,storage_prefix,state,created_utc,completed_utc,retention_until_utc,total_size_bytes,manifest_sha256)
 SELECT @clone,@site,@actor,scope_kind,storage_provider,storage_endpoint,storage_region,storage_bucket,storage_prefix,'ready',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),retention_until_utc,total_size_bytes,manifest_sha256
