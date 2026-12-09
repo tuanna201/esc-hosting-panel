@@ -77,25 +77,45 @@ internal static class BackupExecutionAction
 
     internal sealed record BackupLeaseItem(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string? DatabaseName);
 
+    private sealed record FileManifestEntry(string Path,long Size,string Sha256);
+
     private static async Task<Artifact> BackupFilesAsync(BackupLeaseItem item,Guid siteId,string privateRoot,string documentRoot,string backupRoot,string setStorage,CancellationToken token)
     {
+        const string manifestEntryName=".esc-backup-files-manifest.json";
         var source=ResolveDocumentRoot(siteId,privateRoot,documentRoot);
         var path=Path.Combine(setStorage,"files.zip");
+        var fileManifest=new List<FileManifestEntry>();
         await using(var output=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None,1024*1024,FileOptions.Asynchronous|FileOptions.SequentialScan))
         using(var archive=new ZipArchive(output,ZipArchiveMode.Create,leaveOpen:false,entryNameEncoding:Encoding.UTF8))
         {
-            foreach(var file in EnumerateFilesSafe(source,token))
+            foreach(var file in EnumerateFilesSafe(source,token).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase))
             {
                 token.ThrowIfCancellationRequested();
                 var relative=Path.GetRelativePath(source,file).Replace('\\','/');
+                if(string.Equals(relative,manifestEntryName,StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Reserved backup manifest filename exists in website.");
                 var info=new FileInfo(file);
                 if(info.Length>2L*1024*1024*1024)throw new InvalidOperationException("Individual file exceeds backup limit.");
                 var entry=archive.CreateEntry(relative,CompressionLevel.Fastest);
                 entry.LastWriteTime=new DateTimeOffset(info.LastWriteTimeUtc);
                 await using var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read,1024*1024,FileOptions.Asynchronous|FileOptions.SequentialScan);
                 await using var target=entry.Open();
-                await input.CopyToAsync(target,1024*1024,token);
+                using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var buffer=new byte[1024*1024];
+                long copied=0;
+                while(true)
+                {
+                    var read=await input.ReadAsync(buffer.AsMemory(0,buffer.Length),token);
+                    if(read==0)break;
+                    await target.WriteAsync(buffer.AsMemory(0,read),token);
+                    hash.AppendData(buffer,0,read);
+                    copied+=read;
+                }
+                fileManifest.Add(new(relative,copied,Convert.ToHexString(hash.GetHashAndReset())));
             }
+            var manifestEntry=archive.CreateEntry(manifestEntryName,CompressionLevel.Optimal);
+            await using var manifestStream=manifestEntry.Open();
+            await JsonSerializer.SerializeAsync(manifestStream,new {version=1,files=fileManifest},cancellationToken:token);
         }
         return await ArtifactFromFileAsync(item,path,backupRoot,token);
     }
