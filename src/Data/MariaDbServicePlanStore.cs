@@ -13,7 +13,7 @@ public sealed record SubscriptionSummary(
 
 public sealed record SubscriptionUsageSummary(
     Guid SubscriptionId,string PlanCode,string PlanName,int WebsiteCount,int MaxWebsites,int DatabaseCount,int BackupCount,
-    ulong DiskBytes,int DiskQuotaMb,ulong BandwidthMonthBytes,int BandwidthQuotaMbMonth);
+    ulong DiskBytes,int DiskQuotaMb,ulong BandwidthMonthBytes,int BandwidthQuotaMbMonth,bool DiskExceeded,bool BandwidthExceeded,DateTime? MeasuredUtc);
 
 public sealed class MariaDbServicePlanStore(string connectionString)
 {
@@ -191,10 +191,13 @@ VALUES(@id,@site,@actor,@kind,'queued',@key,UTC_TIMESTAMP(6))";
 (SELECT COUNT(*) FROM website_databases d JOIN hosting_websites w ON w.site_id=d.site_id WHERE w.subscription_id=s.subscription_id AND d.state<>'deleted'),
 (SELECT COUNT(*) FROM hosting_backup_sets b JOIN hosting_websites w ON w.site_id=b.site_id WHERE w.subscription_id=s.subscription_id AND b.state<>'deleted'),
 COALESCE((SELECT SUM(u.disk_bytes) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=s.subscription_id),0),
-COALESCE((SELECT SUM(CASE WHEN u.bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') THEN u.bandwidth_month_bytes ELSE 0 END) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=s.subscription_id),0)
+COALESCE((SELECT SUM(CASE WHEN u.bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') THEN u.bandwidth_month_bytes ELSE 0 END) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=s.subscription_id),0),
+(SELECT MAX(u.measured_utc) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=s.subscription_id)
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id WHERE s.subscription_id=@subscription AND s.tenant_id=@tenant";
         cmd.Parameters.AddWithValue("@subscription",subscriptionId.ToString("D"));cmd.Parameters.AddWithValue("@tenant",tenantId);await using var r=await cmd.ExecuteReaderAsync(token);if(!await r.ReadAsync(token))return null;
-        var result=new SubscriptionUsageSummary(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),Convert.ToInt32(r.GetValue(6)),r.GetUInt16(3),Convert.ToInt32(r.GetValue(7)),Convert.ToInt32(r.GetValue(8)),Convert.ToUInt64(r.GetValue(9)),checked((int)r.GetUInt32(4)),Convert.ToUInt64(r.GetValue(10)),checked((int)r.GetUInt32(5)));await tx.CommitAsync(token);return result;
+        var disk=Convert.ToUInt64(r.GetValue(9));var diskQuota=checked((int)r.GetUInt32(4));var bandwidth=Convert.ToUInt64(r.GetValue(10));var bandwidthQuota=checked((int)r.GetUInt32(5));
+        var result=new SubscriptionUsageSummary(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),Convert.ToInt32(r.GetValue(6)),r.GetUInt16(3),Convert.ToInt32(r.GetValue(7)),Convert.ToInt32(r.GetValue(8)),disk,diskQuota,bandwidth,bandwidthQuota,
+            disk>checked((ulong)diskQuota*1024UL*1024UL),bandwidth>checked((ulong)bandwidthQuota*1024UL*1024UL),r.IsDBNull(11)?null:DateTime.SpecifyKind(r.GetDateTime(11),DateTimeKind.Utc));await tx.CommitAsync(token);return result;
     }
 
     private static async Task InsertOrUpdatePlanAsync(MySqlConnection conn,MySqlTransaction tx,Guid id,string code,string name,ServicePlanLimits x,bool enabled,bool update,CancellationToken token)
