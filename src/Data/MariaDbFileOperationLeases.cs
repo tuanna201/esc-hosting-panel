@@ -7,6 +7,7 @@ public sealed record FileOperationLease(
     Guid LeaseToken,
     Guid SiteId,
     Guid? SubscriptionId,
+    int StorageLayoutVersion,
     string Kind,
     string RelativePath,
     string? DestinationPath,
@@ -24,14 +25,14 @@ public sealed class MariaDbFileOperationLeases(string connectionString)
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return null;
 
-        Guid operationId, siteId; Guid? subscriptionId;
+        Guid operationId, siteId; Guid? subscriptionId; int storageLayoutVersion;
         string kind, path, documentRoot;
         string? destination;
         byte[]? content;
         await using (var select = conn.CreateCommand())
         {
             select.Transaction = tx;
-            select.CommandText = @"SELECT f.operation_id,f.site_id,w.subscription_id,f.operation_kind,f.relative_path,f.destination_path,f.content_payload,s.document_root
+            select.CommandText = @"SELECT f.operation_id,f.site_id,w.subscription_id,w.storage_layout_version,f.operation_kind,f.relative_path,f.destination_path,f.content_payload,s.document_root
 FROM website_file_operations f
 JOIN hosting_websites w ON w.site_id=f.site_id AND w.server_id=@server
 JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded'
@@ -52,11 +53,12 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
             operationId = Guid.Parse(reader.GetString(0));
             siteId = Guid.Parse(reader.GetString(1));
             subscriptionId = reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2));
-            kind = reader.GetString(3);
-            path = reader.GetString(4);
-            destination = reader.IsDBNull(5) ? null : reader.GetString(5);
-            content = reader.IsDBNull(6) ? null : (byte[])reader.GetValue(6);
-            documentRoot = reader.GetString(7);
+            storageLayoutVersion = reader.GetByte(3);
+            kind = reader.GetString(4);
+            path = reader.GetString(5);
+            destination = reader.IsDBNull(6) ? null : reader.GetString(6);
+            content = reader.IsDBNull(7) ? null : (byte[])reader.GetValue(7);
+            documentRoot = reader.GetString(8);
         }
 
         var lease = Guid.NewGuid();
@@ -80,7 +82,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         expiry.Parameters.AddWithValue("@id", operationId.ToString("D"));
         var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing file lease expiry.")), DateTimeKind.Utc);
         await tx.CommitAsync(token);
-        return new(operationId, lease, siteId, subscriptionId, kind, path, destination, content, documentRoot, expires);
+        return new(operationId, lease, siteId, subscriptionId, storageLayoutVersion, kind, path, destination, content, documentRoot, expires);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid operationId, Guid leaseToken, bool success, byte[]? resultPayload, string? errorCode, CancellationToken token = default)
