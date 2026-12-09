@@ -1315,7 +1315,7 @@ if (agentMtls)
         const long maxBytes = 100L * 1024 * 1024 * 1024;
         var sizeFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
         if (sizeFeature is not null && !sizeFeature.IsReadOnly) sizeFeature.MaxRequestBodySize = maxBytes;
-        if (context.Request.ContentLength is <= 0 or > maxBytes) return Results.BadRequest();
+        if (context.Request.ContentLength is long contentLength && (contentLength <= 0 || contentLength > maxBytes)) return Results.BadRequest();
 
         var finalPath = Path.Combine(Path.GetFullPath(root), exportId.ToString("N") + ".escbackup.zip");
         var partialPath = finalPath + "." + Guid.NewGuid().ToString("N") + ".partial";
