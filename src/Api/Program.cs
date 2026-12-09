@@ -233,6 +233,22 @@ app.Use(async (context, next) =>
     await next();
 });
 app.UseRateLimiter();
+app.Use(async (context,next) =>
+{
+    try { await next(); }
+    catch (SubscriptionUnavailableException)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode=StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code="subscription_unavailable" });
+    }
+    catch (SubscriptionQuotaExceededException)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode=StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code="subscription_quota_exceeded" });
+    }
+});
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "0.1.0-alpha", provisioning = false }));
