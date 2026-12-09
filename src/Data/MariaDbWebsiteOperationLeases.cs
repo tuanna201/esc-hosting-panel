@@ -3,7 +3,7 @@ using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record WebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
-public sealed record WebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, bool Enabled);
+public sealed record WebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
 public sealed record WebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
 public sealed record WebsiteOperationLease(
     Guid OperationId,
@@ -95,12 +95,12 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         {
             await using var transferCmd = conn.CreateCommand();
             transferCmd.Transaction = tx;
-            transferCmd.CommandText = "SELECT access_id,protocol,login_name,ssh_public_key,enabled FROM website_transfer_access WHERE site_id=@site ORDER BY protocol";
+            transferCmd.CommandText = "SELECT access_id,protocol,login_name,ssh_public_key,listen_port,enabled FROM website_transfer_access WHERE site_id=@site ORDER BY protocol";
             transferCmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
             await using var transferReader = await transferCmd.ExecuteReaderAsync(token);
             while (await transferReader.ReadAsync(token))
                 transfer.Add(new(Guid.Parse(transferReader.GetString(0)), transferReader.GetString(1), transferReader.GetString(2),
-                    transferReader.IsDBNull(3) ? null : transferReader.GetString(3), transferReader.GetBoolean(4)));
+                    transferReader.IsDBNull(3) ? null : transferReader.GetString(3), transferReader.IsDBNull(4) ? null : transferReader.GetInt32(4), transferReader.GetBoolean(5)));
         }
 
         var scheduledTasks = new List<WebsiteScheduledTaskLease>();
