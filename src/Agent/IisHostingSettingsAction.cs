@@ -117,7 +117,7 @@ internal static class IisHostingSettingsAction
     private static string ResolveDocumentRoot(string root, string relative)
     {
         if (string.IsNullOrWhiteSpace(relative) || relative.Length > 240 || Path.IsPathRooted(relative)) throw new InvalidOperationException("Invalid document root.");
-        var normalized = relative.Replace('\', '/');
+        var normalized = relative.Replace('\\', '/');
         var parts = normalized == "." ? Array.Empty<string>() : normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length > 8 || parts.Any(p => p is "." or ".." || p.Length is < 1 or > 63 || !p.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')))
             throw new InvalidOperationException("Invalid document root.");
