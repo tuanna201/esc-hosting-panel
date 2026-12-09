@@ -5,6 +5,7 @@ namespace Esc.Panel.Data;
 
 public sealed record WebsiteSummary(Guid SiteId, string SiteName, string ServerId, string Hostname, int Port, string JobState, bool LeaseExpired, DateTime CreatedUtc);
 public sealed record WebsiteServer(string ServerId, bool Enabled);
+public sealed record WebsiteRuntimeOption(string Kind, string Version);
 public sealed record WebsiteOperation(Guid OperationId, string Kind, string State, DateTime CreatedUtc, bool LeaseExpired);
 public sealed record WebsiteDomain(Guid DomainId, string Hostname, string Kind, string BindingState, DateTime CreatedUtc);
 public sealed record WebsiteHostingSettings(string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime UpdatedUtc);
@@ -195,6 +196,26 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         await audit.ExecuteNonQueryAsync(token);
         await tx.CommitAsync(token);
         return (AccountStateResult.Success,id);
+    }
+
+    public async Task<IReadOnlyList<WebsiteRuntimeOption>?> ListRuntimeOptionsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
+        if (await LockPrimaryAsync(conn, tx, tenantId, siteId, token) is null) throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT r.runtime_kind,r.runtime_version FROM hosting_websites w JOIN server_runtime_catalog r ON r.server_id=w.server_id AND r.enabled=1 WHERE w.site_id=@site AND w.tenant_id=@tenant ORDER BY r.runtime_kind,r.runtime_version";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        cmd.Parameters.AddWithValue("@tenant", tenantId);
+        var result = new List<WebsiteRuntimeOption> { new("static", "") };
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token)) result.Add(new(reader.GetString(0), reader.GetString(1)));
+        await tx.CommitAsync(token);
+        return result;
     }
 
     public async Task<WebsiteHostingSettings?> GetSettingsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
