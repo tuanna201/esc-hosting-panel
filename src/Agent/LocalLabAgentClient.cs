@@ -110,7 +110,7 @@ public sealed class LocalLabAgentClient : IDisposable
         response.EnsureSuccessStatusCode();
         var lease = await response.Content.ReadFromJsonAsync<LabWebsiteOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing website operation.");
         var valid = lease.OperationId != Guid.Empty && lease.LeaseToken != Guid.Empty && lease.SiteId != Guid.Empty &&
-            lease.Kind is "start" or "stop" or "restart" or "applySettings" or "applyWebRules" or "syncTransfer" && lease.Hostnames is { Count: > 0 and <= 201 } &&
+            lease.Kind is "start" or "stop" or "restart" or "applySettings" or "applyWebRules" or "syncTransfer" or "syncTasks" && lease.Hostnames is { Count: > 0 and <= 201 } &&
             !string.IsNullOrWhiteSpace(lease.PrimaryHostname) && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(20);
         var success = false;
         LocalJobJournal? journal = null;
@@ -128,6 +128,9 @@ public sealed class LocalLabAgentClient : IDisposable
                 else if (lease.Kind == "syncTransfer")
                     WindowsSftpAccessAction.Apply(lease.SiteId, privateRoot, lease.DocumentRoot,
                         lease.TransferAccess.Select(a => new WindowsSftpAccessAction.Profile(a.AccessId, a.Protocol, a.LoginName, a.SshPublicKey, a.Enabled)).ToArray());
+                else if (lease.Kind == "syncTasks")
+                    WindowsScheduledTaskAction.Apply(lease.SiteId, lease.PrimaryHostname, privateRoot, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion,
+                        lease.ScheduledTasks.Select(t => new WindowsScheduledTaskAction.TaskDefinition(t.TaskId, t.Name, t.ActionKind, t.ActionValue, t.ScheduleKind, t.ScheduleValue, t.Enabled)).ToArray());
                 else
                     IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, privateRoot, lease.DocumentRoot);
                 await journal.RecordAsync("website-operation", "verified", cancellationToken);
@@ -233,7 +236,8 @@ public sealed class LocalLabAgentClient : IDisposable
     private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
     private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
     private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, bool Enabled);
-    private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules, IReadOnlyList<LabWebsiteTransferLease> TransferAccess);
+    private sealed record LabWebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
+    private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules, IReadOnlyList<LabWebsiteTransferLease> TransferAccess, IReadOnlyList<LabWebsiteScheduledTaskLease> ScheduledTasks);
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
     private static bool PrivateIpv4(IPAddress ip)
     {
