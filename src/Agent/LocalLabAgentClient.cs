@@ -144,6 +144,40 @@ public sealed class LocalLabAgentClient : IDisposable
         finally { journal?.Dispose(); }
     }
 
+    internal async Task<LabAgentResult> RunFileOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
+        using var response = await http.PostAsync("/agent/v1/file-operations/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabFileOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing file operation.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.SiteId == Guid.Empty ||
+            lease.Kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(15))
+            throw new InvalidOperationException("Invalid file operation lease.");
+        byte[]? content = null;
+        if (!string.IsNullOrEmpty(lease.ContentBase64))
+        {
+            try { content = Convert.FromBase64String(lease.ContentBase64); }
+            catch (FormatException) { content = null; }
+        }
+        ManagedFileAction.Result result;
+        try
+        {
+            result = await ManagedFileAction.ExecuteAsync(lease.SiteId, privateRoot, lease.DocumentRoot, lease.Kind, lease.RelativePath, lease.DestinationPath, content, cancellationToken);
+        }
+        catch
+        {
+            result = new(false, null, "file-operation-failed");
+        }
+        var resultBase64 = result.Payload is null ? null : Convert.ToBase64String(result.Payload);
+        using var report = await http.PostAsJsonAsync($"/agent/v1/file-operations/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, success = result.Success, resultBase64, errorCode = result.ErrorCode }, cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
     internal async Task<LabAgentResult> RunAcmeStagingOnceAsync(string privateRoot, string accountEmail, string protectedAccountKeyFile, CancellationToken cancellationToken = default)
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
@@ -189,6 +223,7 @@ public sealed class LocalLabAgentClient : IDisposable
         }
     }
 
+    private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
     private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
     private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc);
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
