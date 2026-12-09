@@ -1,7 +1,7 @@
 using Esc.Panel.Core;
 using MySqlConnector;
 namespace Esc.Panel.Data;
-public sealed record JobLease(Guid JobId, Guid LeaseToken, string TenantId, string ServerId, string Platform, Guid? SubscriptionId, int? DiskQuotaMb, SiteRequest Site, DateTime ExpiresUtc);
+public sealed record JobLease(Guid JobId, Guid LeaseToken, string TenantId, string ServerId, string Platform, Guid? SubscriptionId, int StorageLayoutVersion, int? DiskQuotaMb, SiteRequest Site, DateTime ExpiresUtc);
 // This internal queue layer has no agent transport; caller must authenticate and bind server identity via mTLS.
 public sealed class MariaDbJobLeases(string connectionString)
 {
@@ -20,9 +20,10 @@ public sealed class MariaDbJobLeases(string connectionString)
         if (pin is not null && !await MariaDbAgentStore.LockIdentityAsync(conn, tx, serverId, pin, token)) return null;
         await using var select = conn.CreateCommand();
         select.Transaction = tx;
-        select.CommandText = @"SELECT j.job_id,j.tenant_id,j.subscription_id,p.disk_quota_mb,j.site_name,j.hostname,j.port
+        select.CommandText = @"SELECT j.job_id,j.tenant_id,j.subscription_id,COALESCE(w.storage_layout_version,1),p.disk_quota_mb,j.site_name,j.hostname,j.port
 FROM provisioning_jobs j
 JOIN hosting_servers s ON s.server_id=j.server_id AND s.platform='windows' AND s.enabled=1
+LEFT JOIN hosting_websites w ON w.create_job_id=j.job_id
 JOIN tenant_servers ts ON ts.tenant_id=j.tenant_id AND ts.server_id=j.server_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=j.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
@@ -31,10 +32,10 @@ AND (j.subscription_id IS NULL OR (sub.status='active' AND sub.quota_state='norm
  AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=j.server_id))
 ORDER BY j.created_utc,j.job_id LIMIT 1 FOR UPDATE SKIP LOCKED";
         select.Parameters.AddWithValue("@server", serverId); select.Parameters.AddWithValue("@platform", platform);
-        Guid jobId; Guid? subscriptionId; int? diskQuotaMb; string tenant, name, hostname; int port;
+        Guid jobId; Guid? subscriptionId; int storageLayoutVersion; int? diskQuotaMb; string tenant, name, hostname; int port;
         await using (var reader = await select.ExecuteReaderAsync(token)) {
             if (!await reader.ReadAsync(token)) return null;
-            jobId = reader.GetGuid(0); tenant = reader.GetString(1); subscriptionId = reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2)); diskQuotaMb = reader.IsDBNull(3) ? null : checked((int)reader.GetUInt32(3)); name = reader.GetString(4); hostname = reader.GetString(5); port = reader.GetInt32(6);
+            jobId = reader.GetGuid(0); tenant = reader.GetString(1); subscriptionId = reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2)); storageLayoutVersion = reader.GetByte(3); diskQuotaMb = reader.IsDBNull(4) ? null : checked((int)reader.GetUInt32(4)); name = reader.GetString(5); hostname = reader.GetString(6); port = reader.GetInt32(7);
         }
         var lease = Guid.NewGuid();
         await using var update = conn.CreateCommand();
@@ -47,7 +48,7 @@ ORDER BY j.created_utc,j.job_id LIMIT 1 FOR UPDATE SKIP LOCKED";
         expiry.Transaction = tx; expiry.CommandText = "SELECT lease_until_utc FROM provisioning_jobs WHERE job_id=@id"; expiry.Parameters.AddWithValue("@id", jobId.ToString("D"));
         var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing lease expiry.")), DateTimeKind.Utc);
         await tx.CommitAsync(token);
-        return new(jobId, lease, tenant, serverId, platform, subscriptionId, diskQuotaMb, new SiteRequest(name, hostname, port), expires);
+        return new(jobId, lease, tenant, serverId, platform, subscriptionId, storageLayoutVersion, diskQuotaMb, new SiteRequest(name, hostname, port), expires);
     }
     public Task<bool> CompleteAsync(string serverId, Guid jobId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
         => CompleteCoreAsync(serverId, jobId, leaseToken, verifiedSuccess, null, token);
