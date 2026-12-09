@@ -78,7 +78,7 @@ FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
     {
         RequireScope(principal,"hosting.read");await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var cmd=conn.CreateCommand();cmd.CommandText=@"SELECT w.site_id,w.site_name,w.server_id,d.hostname,j.port,j.state,(j.state='leased' AND (j.lease_until_utc IS NULL OR j.lease_until_utc<=UTC_TIMESTAMP(6))),w.created_utc
 FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
-WHERE w.tenant_id=@tenant ORDER BY w.created_utc DESC,w.site_id DESC LIMIT 200";cmd.Parameters.AddWithValue("@tenant",principal.TenantId);var result=new List<WebsiteSummary>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),r.GetString(3),r.GetInt32(4),r.GetString(5),r.GetBoolean(6),DateTime.SpecifyKind(r.GetDateTime(7),DateTimeKind.Utc)));return result;
+WHERE w.tenant_id=@tenant ORDER BY w.created_utc DESC,w.site_id DESC LIMIT 200";cmd.Parameters.AddWithValue("@tenant",principal.TenantId);var result=new List<WebsiteSummary>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),r.GetString(3),r.GetInt32(4),r.GetString(5),r.GetBoolean(6),DateTime.SpecifyKind(r.GetDateTime(7),DateTimeKind.Utc),r.IsDBNull(8)?null:DateTime.SpecifyKind(r.GetDateTime(8),DateTimeKind.Utc)));return result;
     }
 
     public static void RequireScope(PartnerApiPrincipal principal,string scope)
