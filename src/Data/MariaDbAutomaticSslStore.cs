@@ -6,7 +6,7 @@ public sealed record WebsiteSslPolicy(string Mode, string Provider, int RenewBef
 public sealed record WebsiteSslOrder(Guid OrderId, string Hostname, string Provider, string State, DateTime CreatedUtc, DateTime UpdatedUtc, DateTime? NotAfterUtc, string? CertificateSha256, string? LastErrorCode);
 public sealed record WebsiteSslView(WebsiteSslPolicy Policy, IReadOnlyList<WebsiteSslOrder> Orders);
 public sealed record AcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, DateTime ExpiresUtc);
-public sealed record AgentAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
+public sealed record AgentAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
 
 public sealed class MariaDbAutomaticSslStore(string connectionString)
 {
@@ -173,20 +173,23 @@ FOR UPDATE";
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return null;
-        Guid orderId, siteId;
+        Guid orderId, siteId; Guid? subscriptionId;
         string hostname, provider, documentRoot;
         int port;
         await using (var select = conn.CreateCommand())
         {
             select.Transaction = tx;
-            select.CommandText = @"SELECT o.order_id,o.site_id,o.hostname,o.provider,s.document_root,j.port
+            select.CommandText = @"SELECT o.order_id,o.site_id,w.subscription_id,o.hostname,o.provider,s.document_root,j.port
 FROM website_ssl_orders o
 JOIN website_ssl_policies p ON p.site_id=o.site_id AND p.mode='automatic'
 JOIN hosting_websites w ON w.site_id=o.site_id AND w.server_id=@server
 JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded' AND j.port=80
 JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
-WHERE o.state='queued' AND (o.lease_until_utc IS NULL OR o.lease_until_utc<=UTC_TIMESTAMP(6))
+LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
+LEFT JOIN hosting_service_plans plan ON plan.plan_id=sub.plan_id
+WHERE o.state='queued'
+AND (w.subscription_id IS NULL OR (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND plan.enabled=1 AND plan.allow_ssl=1 AND sub.server_id=w.server_id)) AND (o.lease_until_utc IS NULL OR o.lease_until_utc<=UTC_TIMESTAMP(6))
 ORDER BY o.created_utc,o.order_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server", identity.ServerId);
@@ -194,10 +197,11 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
             if (!await reader.ReadAsync(token)) return null;
             orderId = Guid.Parse(reader.GetString(0));
             siteId = Guid.Parse(reader.GetString(1));
-            hostname = reader.GetString(2);
-            provider = reader.GetString(3);
-            documentRoot = reader.GetString(4);
-            port = reader.GetInt32(5);
+            subscriptionId = reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2));
+            hostname = reader.GetString(3);
+            provider = reader.GetString(4);
+            documentRoot = reader.GetString(5);
+            port = reader.GetInt32(6);
         }
         var lease = Guid.NewGuid();
         await using var update = conn.CreateCommand();
@@ -212,7 +216,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         expiry.Parameters.AddWithValue("@id", orderId.ToString("D"));
         var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing SSL lease expiry.")), DateTimeKind.Utc);
         await tx.CommitAsync(token);
-        return new(orderId, lease, siteId, hostname, provider, documentRoot, port, expires);
+        return new(orderId, lease, siteId, subscriptionId, hostname, provider, documentRoot, port, expires);
     }
 
     public async Task<bool> CompleteIssuedAuthenticatedAsync(AgentIdentity identity, Guid orderId, Guid leaseToken, string certificateSha256, DateTime notAfterUtc, CancellationToken token = default)
