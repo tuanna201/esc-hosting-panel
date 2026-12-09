@@ -423,6 +423,31 @@ public sealed class LocalLabAgentClient : IDisposable
         return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
     }
 
+    internal async Task<LabAgentResult> RunGithubDeploymentOnceAsync(string privateRoot,CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if(!Path.IsPathFullyQualified(privateRoot))throw new ArgumentException("Absolute private root required.");
+        using var response=await http.PostAsync("/agent/v1/github-deployments/claim",null,cancellationToken);
+        if(response.StatusCode==HttpStatusCode.NoContent)return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease=await response.Content.ReadFromJsonAsync<LabGithubDeployLease>(cancellationToken)??throw new InvalidOperationException("Missing GitHub deployment.");
+        if(lease.JobId==Guid.Empty||lease.LeaseToken==Guid.Empty||lease.SiteId==Guid.Empty||
+           lease.ExpiresUtc.ToUniversalTime()<=DateTime.UtcNow.AddMinutes(1))
+            throw new InvalidOperationException("Invalid GitHub deployment lease.");
+        GithubDeploymentResult result;
+        try
+        {
+            var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion);
+            result=await GithubDeploymentAction.ExecuteAsync(lease.JobId,lease.SiteId,siteParent,lease.DocumentRoot,lease.RepoOwner,lease.RepoName,lease.BranchName,lease.RequestedCommit,cancellationToken);
+        }
+        catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+        catch{result=new(false,null,"github-deploy-failed");}
+        using var report=await http.PostAsJsonAsync($"/agent/v1/github-deployments/{lease.JobId:D}/complete",
+            new{leaseToken=lease.LeaseToken,success=result.Success,commitSha=result.Commit,errorCode=result.ErrorCode},cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success?LabAgentResult.Succeeded:LabAgentResult.NeedsAttention;
+    }
+
     internal async Task<LabAgentResult> RunFileOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
@@ -503,6 +528,7 @@ public sealed class LocalLabAgentClient : IDisposable
         }
     }
 
+    private sealed record LabGithubDeployLease(Guid JobId,Guid LeaseToken,Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string RepoOwner,string RepoName,string BranchName,string? RequestedCommit,string DocumentRoot,DateTime ExpiresUtc);
     private sealed record LabUsageSite(Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string DocumentRoot);
     private sealed record LabFsrmQuota(Guid SubscriptionId,int DiskQuotaMb,string QuotaState);
     private sealed record LabFsrmReport(Guid SubscriptionId,int ConfiguredQuotaMb,bool HardLimit,string Status,string? ErrorCode,DateTime ReportedUtc);
