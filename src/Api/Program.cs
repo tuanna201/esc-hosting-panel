@@ -51,6 +51,7 @@ MariaDbWebsiteUsageStore? websiteUsage = null;
 MariaDbMemberIntegrationStore? memberIntegration = null;
 MariaDbPartnerApiStore? partnerApi = null;
 MariaDbFsrmQuotaStore? fsrmQuotas = null;
+MariaDbHostingMigrationStore? hostingMigrations = null;
 byte[]? memberWebhookKey = null;
 if (experimentalAuth)
 {
@@ -185,6 +186,12 @@ if (experimentalAuth)
     memberIntegration = new MariaDbMemberIntegrationStore(db);
     partnerApi = new MariaDbPartnerApiStore(db);
     fsrmQuotas = new MariaDbFsrmQuotaStore(db);
+    hostingMigrations = new MariaDbHostingMigrationStore(db);
+    if (config["ESC_PANEL_MIGRATION_COORDINATOR"] == "1")
+    {
+        builder.Services.AddSingleton(hostingMigrations);
+        builder.Services.AddHostedService<HostingMigrationCoordinatorService>();
+    }
     if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
     {
         builder.Services.AddSingleton(backupAutomation);
@@ -1019,6 +1026,43 @@ if (experimentalAuth)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    app.MapGet("/api/v1/admin/migrations", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var result=await hostingMigrations!.ListAsync(session.AccountId,session.SessionId,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/migrations/advance", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var principal=await principals!.LoadAsync(session.AccountId,token);if(principal?.Role!=PanelRole.Admin)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(new{advanced=await hostingMigrations!.AdvancePendingAsync(token)});
+    });
+    app.MapPost("/api/v1/admin/migrations", async (HostingMigrationRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        HostingMigrationPrepared? prepared=null;
+        try
+        {
+            var p=await hostingMigrations!.PrepareAsync(session.AccountId,session.SessionId,request.SourceTenantId??"",request.SourceSiteId,request.SourceBackupId,request.TargetSubscriptionId,request.TargetServerId,request.TargetSiteName,request.TargetHostname,request.TargetPort,token);
+            if(p.Result!=AccountStateResult.Success||p.Prepared is null)
+                return p.Result switch{AccountStateResult.Forbidden=>(IResult)Results.StatusCode(StatusCodes.Status403Forbidden),AccountStateResult.NotFound=>Results.NotFound(),_=>Results.Conflict()};
+            prepared=p.Prepared;
+            var queue=new QueueSiteRequest(prepared.TargetTenantId,session.AccountId.ToString("D"),request.TargetServerId??"","windows","migration-"+prepared.MigrationId.ToString("N"),new SiteRequest(request.TargetSiteName,request.TargetHostname,request.TargetPort),request.TargetSubscriptionId);
+            var site=await jobs!.EnqueueWebsiteAsync(queue,session.AccountId,session.SessionId,token);
+            var attached=await hostingMigrations.AttachTargetAsync(session.AccountId,session.SessionId,prepared.MigrationId,site.JobId,token);
+            if(attached!=AccountStateResult.Success)return Results.Conflict(new{code="migration_attach_failed",migrationId=prepared.MigrationId,siteId=site.JobId});
+            return Results.Json(new{migrationId=prepared.MigrationId,targetSiteId=site.JobId,state="provisioning",existingSiteJob=site.Existing},statusCode:StatusCodes.Status202Accepted);
+        }
+        catch(SubscriptionUnavailableException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"subscription-unavailable",token);return Results.Conflict(new{code="subscription_unavailable"});}
+        catch(SubscriptionQuotaExceededException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"quota-exceeded",token);return Results.Conflict(new{code="subscription_quota_exceeded"});}
+        catch(SubscriptionServerConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"server-conflict",token);return Results.Conflict(new{code="subscription_server_conflict"});}
+        catch(ServerNotAssignedException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"server-not-assigned",token);return Results.Conflict(new{code="server_not_assigned"});}
+        catch(WebsiteConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"website-conflict",token);return Results.Conflict(new{code="website_conflict"});}
+        catch(IdempotencyConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"idempotency-conflict",token);return Results.Conflict(new{code="idempotency_conflict"});}
+        catch(AuthorizationRevokedException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/admin/partner-clients", async (string? tenantId, HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
@@ -1779,6 +1823,7 @@ public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record HostingMigrationRequest(string? SourceTenantId,Guid SourceSiteId,Guid SourceBackupId,Guid TargetSubscriptionId,string? TargetServerId,string? TargetSiteName,string? TargetHostname,int TargetPort=80);
 public record PartnerApiClientCreateRequest(string? TenantId,string? Name,IReadOnlyList<string>? Scopes,DateTime? ExpiresUtc);
 public record PartnerApiClientStateRequest(bool Enabled);
 public record PartnerWebsiteCreateRequest(Guid SubscriptionId,string? ServerId,string? Name,string? Hostname,int Port=80);
