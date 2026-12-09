@@ -190,6 +190,7 @@ public sealed class LocalLabAgentClient : IDisposable
         {
             result = await RestoreExecutionAction.ExecuteAsync(
                 lease.OperationId, lease.BackupId, lease.SiteId, privateRoot, lease.DocumentRoot, lease.ManifestSha256,
+                new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
                 lease.Items.Select(i => new RestoreExecutionAction.RestoreLeaseItem(
                     i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.DatabaseName,i.LoginName,i.SizeBytes,i.Sha256,i.StorageKey)).ToArray(),
                 cancellationToken);
@@ -225,6 +226,7 @@ public sealed class LocalLabAgentClient : IDisposable
 
         var result = await BackupExecutionAction.CreateAsync(
             lease.BackupId, lease.SiteId, privateRoot, lease.DocumentRoot,
+            new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
             lease.Items.Select(i => new BackupExecutionAction.BackupLeaseItem(i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.DatabaseName)).ToArray(),
             cancellationToken);
 
@@ -355,9 +357,9 @@ public sealed class LocalLabAgentClient : IDisposable
     }
 
     private sealed record LabRestoreArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName, string? LoginName, ulong SizeBytes, string Sha256, string StorageKey);
-    private sealed record LabRestoreOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string DocumentRoot, string ManifestSha256, IReadOnlyList<LabRestoreArtifactLease> Items, DateTime ExpiresUtc);
+    private sealed record LabRestoreOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string DocumentRoot, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabRestoreArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabBackupArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName);
-    private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string Scope, string DocumentRoot, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
+    private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string Scope, string DocumentRoot, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
     private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
     private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
