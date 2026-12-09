@@ -46,6 +46,7 @@ MariaDbWebsiteDatabaseStore? websiteDatabases = null;
 MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
+MariaDbWebsiteUsageStore? websiteUsage = null;
 if (experimentalAuth)
 {
     var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
@@ -146,6 +147,7 @@ if (experimentalAuth)
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
     servicePlans = new MariaDbServicePlanStore(db);
+    websiteUsage = new MariaDbWebsiteUsageStore(db);
     if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
     {
         builder.Services.AddSingleton(backupAutomation);
@@ -1268,6 +1270,17 @@ if (agentMtls)
         if (identity is null) return Results.Unauthorized();
         try { return await telemetry!.PutAuthenticatedAsync(identity, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/agent/v1/usage/sites", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        var result=await websiteUsage!.ListSitesAuthenticatedAsync(identity,token);
+        return result is null?Results.Unauthorized():Results.Ok(result);
+    });
+    app.MapPost("/agent/v1/usage", async (IReadOnlyList<AgentSiteUsage> usage, HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        return await websiteUsage!.PutAuthenticatedAsync(identity,usage,token)?Results.NoContent():Results.BadRequest();
     });
     app.MapPost("/agent/v1/jobs/claim", async (HttpContext context, CancellationToken token) =>
     {
