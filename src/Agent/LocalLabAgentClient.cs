@@ -98,6 +98,50 @@ public sealed class LocalLabAgentClient : IDisposable
         }
         finally { journal?.Dispose(); }
     }
+    internal async Task<LabAgentResult> RunWebsiteOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+        if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
+        using var response = await http.PostAsync("/agent/v1/website-operations/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabWebsiteOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing website operation.");
+        var valid = lease.OperationId != Guid.Empty && lease.LeaseToken != Guid.Empty && lease.SiteId != Guid.Empty &&
+            lease.Kind is "start" or "stop" or "restart" && lease.Hostnames is { Count: > 0 and <= 201 } &&
+            !string.IsNullOrWhiteSpace(lease.PrimaryHostname) && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(20);
+        var success = false;
+        LocalJobJournal? journal = null;
+        try
+        {
+            if (valid)
+            {
+                journal = LocalJobJournal.Create(privateRoot, lease.OperationId);
+                await journal.RecordAsync("website-operation", "starting-" + lease.Kind, cancellationToken);
+                IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, privateRoot, lease.DocumentRoot);
+                await journal.RecordAsync("website-operation", "verified", cancellationToken);
+                success = true;
+            }
+            using var report = await http.PostAsJsonAsync($"/agent/v1/website-operations/{lease.OperationId:D}/complete", new { leaseToken = lease.LeaseToken, verifiedSuccess = success }, cancellationToken);
+            report.EnsureSuccessStatusCode();
+            if (journal is not null) await journal.RecordAsync("report", "accepted", CancellationToken.None);
+            return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+        }
+        catch
+        {
+            if (lease.OperationId != Guid.Empty && lease.LeaseToken != Guid.Empty)
+            {
+                try { using var report = await http.PostAsJsonAsync($"/agent/v1/website-operations/{lease.OperationId:D}/complete", new { leaseToken = lease.LeaseToken, verifiedSuccess = false }, CancellationToken.None); }
+                catch { }
+            }
+            throw;
+        }
+        finally { journal?.Dispose(); }
+    }
+
+    private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc);
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
     private static bool PrivateIpv4(IPAddress ip)
     {
