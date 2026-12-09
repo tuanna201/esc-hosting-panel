@@ -153,6 +153,11 @@ public sealed class MariaDbJobQueue(string connectionString)
         site.Parameters.AddWithValue("@server", request.ServerId);
         site.Parameters.AddWithValue("@name", request.Site.Name);
         await site.ExecuteNonQueryAsync(token);
+        await using var settings = conn.CreateCommand();
+        settings.Transaction = tx;
+        settings.CommandText = "INSERT INTO website_hosting_settings (site_id,document_root,runtime_kind,runtime_version,cpu_limit_percent,private_memory_mb,updated_utc) VALUES (@site,'.','static',NULL,0,0,UTC_TIMESTAMP(6))";
+        settings.Parameters.AddWithValue("@site", jobId.ToString("D"));
+        await settings.ExecuteNonQueryAsync(token);
         await using var domain = conn.CreateCommand();
         domain.Transaction = tx;
         domain.CommandText = "INSERT INTO hosting_domains (domain_id,site_id,hostname,domain_kind,created_utc) VALUES (@id,@site,@hostname,'primary',UTC_TIMESTAMP(6))";
