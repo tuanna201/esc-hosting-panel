@@ -21,6 +21,7 @@ var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
 MariaDbAccountStore? accounts = null;
 MariaDbAccountAdminStore? accountAdmin = null;
+MariaDbTenantAdminStore? tenantAdmin = null;
 MariaDbLoginLimiter? loginLimiter = null;
 MariaDbPrincipalStore? principals = null;
 MariaDbAuditStore? audit = null;
@@ -59,6 +60,7 @@ if (experimentalAuth)
     finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
     accountAdmin = new MariaDbAccountAdminStore(db);
+    tenantAdmin = new MariaDbTenantAdminStore(db);
     loginLimiter = new MariaDbLoginLimiter(db);
     sessions = new MariaDbSessionStore(db);
     principals = new MariaDbPrincipalStore(db);
@@ -275,6 +277,62 @@ if (experimentalAuth)
             _ => Results.Conflict()
         };
     });
+    app.MapGet("/api/v1/admin/tenants", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await tenantAdmin!.ListAsync(session.AccountId, session.SessionId, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/tenants", async (TenantCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await tenantAdmin!.CreateAsync(session.AccountId, session.SessionId, request.TenantId, request.DisplayName, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { tenantId = request.TenantId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/tenants/{tenantId}/members", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await tenantAdmin!.ListMembersAsync(session.AccountId, session.SessionId, tenantId, token);
+            if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/tenants/{tenantId}/members/{accountId:guid}", async (string tenantId, Guid accountId, TenantMembershipRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.Assigned is null) return Results.BadRequest();
+        try
+        {
+            var result = await tenantAdmin!.SetMembershipAsync(session.AccountId, session.SessionId, tenantId, accountId, request.Assigned.Value, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/admin/accounts", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -382,6 +440,8 @@ public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 serv
 {
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
+public record TenantCreateRequest(string? TenantId, string? DisplayName);
+public record TenantMembershipRequest(bool? Assigned);
 public record AccountStateRequest(bool? Enabled);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
