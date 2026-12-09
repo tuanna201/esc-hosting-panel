@@ -260,6 +260,19 @@ if (experimentalAuth)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/runtimes", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListRuntimeOptionsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/settings", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
