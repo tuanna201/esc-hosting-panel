@@ -63,6 +63,8 @@ ON DUPLICATE KEY UPDATE provider=VALUES(provider),endpoint_url=VALUES(endpoint_u
         var next=enabled?NextRun(DateTime.UtcNow,cadence,dayOfWeek,time):null;
         await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth!=AccountStateResult.Success)return auth;
+        var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
+        if(quota is not null&&retentionDays>quota.BackupRetentionDays)return AccountStateResult.Conflict;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"INSERT INTO website_backup_schedules(site_id,updated_by,scope_kind,cadence_kind,day_of_week,time_utc,retention_days,enabled,next_run_utc,last_enqueued_utc,updated_utc)
 VALUES(@site,@actor,@scope,@cadence,@day,@time,@retention,@enabled,@next,NULL,UTC_TIMESTAMP(6))
 ON DUPLICATE KEY UPDATE updated_by=VALUES(updated_by),scope_kind=VALUES(scope_kind),cadence_kind=VALUES(cadence_kind),day_of_week=VALUES(day_of_week),time_utc=VALUES(time_utc),retention_days=VALUES(retention_days),enabled=VALUES(enabled),next_run_utc=VALUES(next_run_utc),updated_utc=UTC_TIMESTAMP(6)";
@@ -86,7 +88,9 @@ ORDER BY s.next_run_utc,s.site_id LIMIT 10 FOR UPDATE SKIP LOCKED";cmd.Parameter
         var count=0;
         foreach(var schedule in due)
         {
-            await using(var siteLock=conn.CreateCommand()){siteLock.Transaction=tx;siteLock.CommandText="SELECT site_id FROM hosting_websites WHERE site_id=@site AND server_id=@server FOR UPDATE";siteLock.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));siteLock.Parameters.AddWithValue("@server",identity.ServerId);if(await siteLock.ExecuteScalarAsync(token) is null)continue;}
+            await using(var siteLock=conn.CreateCommand()){siteLock.Transaction=tx;siteLock.CommandText="SELECT tenant_id FROM hosting_websites WHERE site_id=@site AND server_id=@server FOR UPDATE";siteLock.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));siteLock.Parameters.AddWithValue("@server",identity.ServerId);var tenant=await siteLock.ExecuteScalarAsync(token) as string;if(tenant is null)continue;
+                var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenant,schedule.SiteId,token);
+                if(quota is not null&&!await MariaDbHostingQuota.CanAddBackupAsync(conn,tx,schedule.SiteId,quota,schedule.Retention,token)){await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,token);continue;}}
             await using(var active=conn.CreateCommand()){active.Transaction=tx;active.CommandText="SELECT COUNT(*) FROM hosting_backup_operations WHERE site_id=@site AND operation_kind='create' AND state IN('queued','leased')";active.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));if(Convert.ToInt64(await active.ExecuteScalarAsync(token))!=0){await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,token);continue;}}
             var storage=await ReadStorageAsync(conn,tx,identity.ServerId,token);
             var backupId=Guid.NewGuid();var operationId=Guid.NewGuid();
