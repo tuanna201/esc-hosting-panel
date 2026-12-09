@@ -20,6 +20,7 @@ builder.Services.AddRateLimiter(options => {
 var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
 MariaDbAccountStore? accounts = null;
+MariaDbAccountAdminStore? accountAdmin = null;
 MariaDbLoginLimiter? loginLimiter = null;
 MariaDbPrincipalStore? principals = null;
 MariaDbAuditStore? audit = null;
@@ -57,6 +58,7 @@ if (experimentalAuth)
     }
     finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
+    accountAdmin = new MariaDbAccountAdminStore(db);
     loginLimiter = new MariaDbLoginLimiter(db);
     sessions = new MariaDbSessionStore(db);
     principals = new MariaDbPrincipalStore(db);
@@ -242,6 +244,29 @@ if (experimentalAuth)
             return result is null ? Results.NotFound() : Results.Ok(result);
         } catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/admin/accounts", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await accountAdmin!.ListAsync(session.AccountId, session.SessionId, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
+    });
+    app.MapPut("/api/v1/admin/accounts/{accountId:guid}/enabled", async (Guid accountId, AccountStateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.Enabled is null) return Results.BadRequest();
+        var result = await accountAdmin!.SetEnabledAsync(session.AccountId, session.SessionId, accountId, request.Enabled.Value, token);
+        return result switch
+        {
+            AccountStateResult.Success => (IResult)Results.NoContent(),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
     app.MapGet("/api/v1/auth/sessions", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -324,6 +349,7 @@ public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 serv
 {
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
+public record AccountStateRequest(bool? Enabled);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
