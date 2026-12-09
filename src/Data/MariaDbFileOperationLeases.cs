@@ -58,7 +58,14 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         update.CommandText = "UPDATE website_file_operations SET state='leased',lease_token=@lease,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 2 MINUTE),error_code=NULL WHERE operation_id=@id AND state='queued'";
         update.Parameters.AddWithValue("@lease", lease.ToString("D"));
         update.Parameters.AddWithValue("@id", operationId.ToString("D"));
-        if (await update.ExecuteNonQueryAsync(token) != 1) return null;
+        try
+        {
+            if (await update.ExecuteNonQueryAsync(token) != 1) return null;
+        }
+        catch (MySqlException ex) when (ex.Number == 1062)
+        {
+            return null;
+        }
 
         await using var expiry = conn.CreateCommand();
         expiry.Transaction = tx;
