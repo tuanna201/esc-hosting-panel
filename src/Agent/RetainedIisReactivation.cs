@@ -44,8 +44,9 @@ internal static class RetainedIisReactivation
         }
         using(var verify=new ServerManager())
         {
+            var pool=verify.ApplicationPools[name];
             if(!IisSiteCreateStep.Matches(verify.Sites[name],name,binding,snapshot.DocumentRoot) ||
-               verify.ApplicationPools[name] is not {AutoStart:false} pool ||
+               pool is null || pool.AutoStart ||
                pool.ProcessModel.IdentityType!=ProcessModelIdentityType.ApplicationPoolIdentity)
                 throw new InvalidOperationException("IIS reconstruction uncertain; manual attention required.");
         }
