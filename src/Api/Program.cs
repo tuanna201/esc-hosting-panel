@@ -1608,7 +1608,7 @@ if (experimentalAuth && partnerApi is not null)
             if(string.IsNullOrWhiteSpace(suppliedKey)||suppliedKey.Length>128||suppliedKey.Any(char.IsControl))return Results.BadRequest(new{code="idempotency_key_required"});
             var hash=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(suppliedKey)));
             var idempotency="p-"+principal.ClientId.ToString("N")+"-"+hash;
-            var queue=new QueueSiteRequest(principal.TenantId,"partner:"+principal.ClientId.ToString("N"),request.ServerId??"","windows",idempotency,new SiteRequest(request.Name,request.Hostname,request.Port),request.SubscriptionId);
+            var queue=new QueueSiteRequest(principal.TenantId,"partner-"+principal.ClientId.ToString("N"),request.ServerId??"","windows",idempotency,new SiteRequest(request.Name,request.Hostname,request.Port),request.SubscriptionId);
             var created=await jobs!.EnqueuePartnerWebsiteAsync(queue,token);
             return Results.Json(new{siteId=created.JobId,jobId=created.JobId,existing=created.Existing},statusCode:created.Existing?StatusCodes.Status200OK:StatusCodes.Status202Accepted);
         }
