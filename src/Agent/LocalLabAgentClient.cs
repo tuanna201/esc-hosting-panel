@@ -183,6 +183,33 @@ public sealed class LocalLabAgentClient : IDisposable
            lease.Artifacts is null||lease.Artifacts.Count is <1 or >101)
             throw new InvalidOperationException("Invalid retention verification lease.");
         bool success=false;string? evidence=null;
+        using var work=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var stopHeartbeat=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        int leaseLost=0;
+        var heartbeat=RenewLoopAsync();
+        async Task RenewLoopAsync()
+        {
+            try
+            {
+                while(true)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(25),stopHeartbeat.Token);
+                    using var renew=await http.PostAsJsonAsync(
+                        $"/agent/v1/retention-verifications/{lease.VerificationId:D}/renew",
+                        new {leaseToken=lease.LeaseToken},stopHeartbeat.Token);
+                    renew.EnsureSuccessStatusCode();
+                    var expiry=await renew.Content.ReadFromJsonAsync<RetentionRenewalResult>(stopHeartbeat.Token);
+                    if(expiry is null||expiry.ExpiresUtc.ToUniversalTime()<=DateTime.UtcNow.AddSeconds(20))
+                        throw new InvalidOperationException("Lease renewal rejected.");
+                }
+            }
+            catch(OperationCanceledException)when(stopHeartbeat.IsCancellationRequested){}
+            catch
+            {
+                Interlocked.Exchange(ref leaseLost,1);
+                work.Cancel();
+            }
+        }
         try
         {
             var storage=new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,
@@ -190,11 +217,17 @@ public sealed class LocalLabAgentClient : IDisposable
             evidence=await RetentionBackupArtifactVerification.VerifyAsync(
                 lease.VerificationId,lease.SiteId,lease.BackupId,lease.BackupManifestSha256,
                 storage,lease.Artifacts.Select(a=>new RetentionBackupArtifactVerification.Artifact(
-                    a.ItemId,a.Kind,a.SizeBytes,a.Sha256,a.StorageKey)).ToArray(),cancellationToken);
+                    a.ItemId,a.Kind,a.SizeBytes,a.Sha256,a.StorageKey)).ToArray(),work.Token);
             success=true;
         }
         catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
         catch{success=false;}
+        finally
+        {
+            await stopHeartbeat.CancelAsync();
+            await heartbeat;
+        }
+        if(Volatile.Read(ref leaseLost)!=0)return LabAgentResult.NeedsAttention;
         using var completion=await http.PostAsJsonAsync(
           $"/agent/v1/retention-verifications/{lease.VerificationId:D}/complete",
           new {leaseToken=lease.LeaseToken,verified=success,evidenceSha256=evidence},cancellationToken);
@@ -568,6 +601,7 @@ public sealed class LocalLabAgentClient : IDisposable
     private sealed record LabUsageSite(Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string DocumentRoot);
     private sealed record LabFsrmQuota(Guid SubscriptionId,int DiskQuotaMb,string QuotaState);
     private sealed record LabFsrmReport(Guid SubscriptionId,int ConfiguredQuotaMb,bool HardLimit,string Status,string? ErrorCode,DateTime ReportedUtc);
+    private sealed record RetentionRenewalResult(DateTime ExpiresUtc);
     private sealed record LabRetentionVerificationArtifact(Guid ItemId,string Kind,ulong SizeBytes,string Sha256,string StorageKey);
     private sealed record LabRetentionVerificationLease(Guid VerificationId,Guid LeaseToken,Guid SiteId,
         Guid BackupId,string BackupManifestSha256,DateTime ExpiresUtc,string StorageProvider,
