@@ -191,7 +191,7 @@ if (experimentalAuth)
     githubDeployments = new MariaDbGithubDeploymentStore(db);
     if (config["ESC_PANEL_MIGRATION_COORDINATOR"] == "1")
     {
-        builder.Services.AddSingleton(hostingMigrations);
+        builder.Services.AddSingleton(hostingMigrations!);
         builder.Services.AddHostedService<HostingMigrationCoordinatorService>();
     }
     if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
@@ -1101,6 +1101,7 @@ if (experimentalAuth)
         catch(SubscriptionUnavailableException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"subscription-unavailable",token);return Results.Conflict(new{code="subscription_unavailable"});}
         catch(SubscriptionQuotaExceededException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"quota-exceeded",token);return Results.Conflict(new{code="subscription_quota_exceeded"});}
         catch(SubscriptionServerConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"server-conflict",token);return Results.Conflict(new{code="subscription_server_conflict"});}
+        catch(SubscriptionStorageMigrationRequiredException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"storage-migration-required",token);return Results.Conflict(new{code="subscription_storage_migration_required"});}
         catch(ServerNotAssignedException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"server-not-assigned",token);return Results.Conflict(new{code="server_not_assigned"});}
         catch(WebsiteConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"website-conflict",token);return Results.Conflict(new{code="website_conflict"});}
         catch(IdempotencyConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"idempotency-conflict",token);return Results.Conflict(new{code="idempotency_conflict"});}
