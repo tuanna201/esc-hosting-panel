@@ -26,7 +26,13 @@ public sealed class MariaDbJobQueue(string connectionString)
         if (request is null || accountId == Guid.Empty || sessionId == Guid.Empty || request.ActorId != accountId.ToString("D") || request.Platform != "windows") throw new AuthorizationRevokedException();
         return EnqueueCoreAsync(request, accountId, token, sessionId);
     }
-    private async Task<QueueSiteResult> EnqueueCoreAsync(QueueSiteRequest request, Guid? authenticatedAccountId, CancellationToken cancellationToken, Guid? websiteSession = null)
+    public Task<QueueSiteResult> EnqueueMemberWebsiteAsync(QueueSiteRequest request, CancellationToken token = default)
+    {
+        if (request is null || request.ActorId != "member.esc.vn" || request.Platform != "windows" || request.SubscriptionId is null || request.SubscriptionId == Guid.Empty)
+            throw new AuthorizationRevokedException();
+        return EnqueueCoreAsync(request, null, token, null, trustedExternalWebsite: true);
+    }
+    private async Task<QueueSiteResult> EnqueueCoreAsync(QueueSiteRequest request, Guid? authenticatedAccountId, CancellationToken cancellationToken, Guid? websiteSession = null, bool trustedExternalWebsite = false)
     {
         ArgumentNullException.ThrowIfNull(request);
         if (!ValidId(request.TenantId, 128) || !ValidId(request.ActorId, 128) || !ValidId(request.ServerId, 128) || request.Platform != "windows" || !ValidId(request.IdempotencyKey, 128) || request.IdempotencyKey.Length < 8 || request.Site is null || SiteValidator.Validate(request.Site).Count != 0)
@@ -42,7 +48,7 @@ public sealed class MariaDbJobQueue(string connectionString)
             if (websiteSession is { } sid) await EnsureSessionAsync(connection, transaction, authenticatedAccountId!.Value, sid, cancellationToken);
             await EnsureServerAssignedAsync(connection, transaction, request, cancellationToken);
             HostingQuota? quota = null;
-            if (websiteSession.HasValue)
+            if (websiteSession.HasValue || trustedExternalWebsite)
             {
                 if (request.SubscriptionId is null || request.SubscriptionId == Guid.Empty) throw new SubscriptionUnavailableException();
                 quota = await MariaDbHostingQuota.LockSubscriptionAsync(connection, transaction, request.TenantId, request.SubscriptionId.Value, cancellationToken);
@@ -65,7 +71,7 @@ public sealed class MariaDbJobQueue(string connectionString)
             job.Parameters.AddWithValue("@port", request.Site.Port);
             job.Parameters.AddWithValue("@created", DateTime.UtcNow);
             await job.ExecuteNonQueryAsync(cancellationToken);
-            if (websiteSession.HasValue) await ReserveWebsiteAsync(connection, transaction, request, jobId, quota!, cancellationToken);
+            if (websiteSession.HasValue || trustedExternalWebsite) await ReserveWebsiteAsync(connection, transaction, request, jobId, quota!, cancellationToken);
             await using var audit = connection.CreateCommand();
             audit.Transaction = transaction;
             audit.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,@time,@actor,'site.create.requested',@target,'success',@correlation)";
@@ -93,11 +99,11 @@ public sealed class MariaDbJobQueue(string connectionString)
             Guid existingId; string existingState;
             await using (var rows = await lookup.ExecuteReaderAsync(cancellationToken))
             {
-                if (!await rows.ReadAsync(cancellationToken)) { if (websiteSession.HasValue) throw new WebsiteConflictException(); throw; }
+                if (!await rows.ReadAsync(cancellationToken)) { if (websiteSession.HasValue || trustedExternalWebsite) throw new WebsiteConflictException(); throw; }
                 if (!string.Equals(rows.GetString(1), fingerprint, StringComparison.Ordinal)) throw new IdempotencyConflictException();
                 existingId = rows.GetGuid(0); existingState = rows.GetString(2);
             }
-            if (websiteSession.HasValue)
+            if (websiteSession.HasValue || trustedExternalWebsite)
             {
                 await using var check = connection.CreateCommand();
                 check.Transaction = retry;
