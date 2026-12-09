@@ -29,6 +29,7 @@ MariaDbPrincipalStore? principals = null;
 MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
+MariaDbWebsiteStore? websites = null;
 MariaDbJobRecoveryStore? recovery = null;
 SessionTokenService? tokens = null;
 MariaDbSessionStore? sessions = null;
@@ -71,6 +72,7 @@ if (experimentalAuth)
     audit = new MariaDbAuditStore(db);
     telemetry = new MariaDbTelemetryStore(db);
     jobs = new MariaDbJobQueue(db);
+    websites = new MariaDbWebsiteStore(db);
     recovery = new MariaDbJobRecoveryStore(db);
 }
 var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
@@ -216,6 +218,48 @@ if (experimentalAuth)
             return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
+    app.MapGet("/api/v1/tenants/{tenantId}/websites", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListAsync(session.AccountId, session.SessionId, tenantId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/website-servers", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListServersAsync(session.AccountId, session.SessionId, tenantId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        if (request.Platform is not (null or "windows")) return Results.BadRequest();
+        var input = new QueueSiteRequest(tenantId, session.AccountId.ToString("D"), request.ServerId ?? "", "windows", context.Request.Headers["Idempotency-Key"].ToString(), new SiteRequest(request.Name, request.Hostname, request.Port));
+        try
+        {
+            var result = await jobs!.EnqueueWebsiteAsync(input, session.AccountId, session.SessionId, token);
+            return Results.Json(new { siteId = result.JobId, result.JobId, result.Existing, result.State }, statusCode: StatusCodes.Status202Accepted);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (AuthorizationRevokedException) { return Results.StatusCode(StatusCodes.Status403Forbidden); }
+        catch (ServerNotAssignedException) { return Results.StatusCode(StatusCodes.Status403Forbidden); }
+        catch (IdempotencyConflictException) { return Results.Conflict(new { code = "idempotency_conflict" }); }
+        catch (WebsiteConflictException) { return Results.Conflict(new { code = "website_conflict" }); }
+    });
     app.MapPost("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
     {
         var id = (await ActiveSession(context, token))?.AccountId;
