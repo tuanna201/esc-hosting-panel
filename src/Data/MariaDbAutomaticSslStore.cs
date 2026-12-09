@@ -1,0 +1,194 @@
+using MySqlConnector;
+
+namespace Esc.Panel.Data;
+
+public sealed record WebsiteSslPolicy(string Mode, string Provider, int RenewBeforeDays, DateTime UpdatedUtc);
+public sealed record WebsiteSslOrder(Guid OrderId, string Hostname, string Provider, string State, DateTime CreatedUtc, DateTime UpdatedUtc, DateTime? NotAfterUtc, string? CertificateSha256, string? LastErrorCode);
+public sealed record WebsiteSslView(WebsiteSslPolicy Policy, IReadOnlyList<WebsiteSslOrder> Orders);
+
+public sealed class MariaDbAutomaticSslStore(string connectionString)
+{
+    public async Task<WebsiteSslView?> GetAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
+        if (!await SiteExistsAsync(conn, tx, tenantId, siteId, token)) throw new KeyNotFoundException();
+
+        WebsiteSslPolicy policy;
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT mode,provider,renew_before_days,updated_utc FROM website_ssl_policies WHERE site_id=@site";
+            cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await using var reader = await cmd.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) throw new InvalidOperationException("Missing SSL policy.");
+            policy = new(reader.GetString(0), reader.GetString(1), reader.GetInt32(2), DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc));
+        }
+
+        var orders = new List<WebsiteSslOrder>();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT order_id,hostname,provider,state,created_utc,updated_utc,not_after_utc,certificate_sha256,last_error_code FROM website_ssl_orders WHERE site_id=@site ORDER BY created_utc DESC,order_id DESC LIMIT 50";
+            cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await using var reader = await cmd.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+                orders.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                    DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc), DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc),
+                    reader.IsDBNull(6) ? null : DateTime.SpecifyKind(reader.GetDateTime(6), DateTimeKind.Utc),
+                    reader.IsDBNull(7) ? null : reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8)));
+        }
+        await tx.CommitAsync(token);
+        return new(policy, orders);
+    }
+
+    public async Task<(AccountStateResult Result, Guid? OrderId)> SetAutomaticAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, bool enabled, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, null);
+
+        string? hostname;
+        await using (var site = conn.CreateCommand())
+        {
+            site.Transaction = tx;
+            site.CommandText = @"SELECT d.hostname
+FROM hosting_websites w
+JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id
+JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
+JOIN hosting_servers s ON s.server_id=w.server_id AND s.platform='windows' AND s.enabled=1
+JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
+WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded'
+FOR UPDATE";
+            site.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            site.Parameters.AddWithValue("@tenant", tenantId);
+            hostname = await site.ExecuteScalarAsync(token) as string;
+        }
+        if (hostname is null) return (AccountStateResult.NotFound, null);
+
+        await using var policy = conn.CreateCommand();
+        policy.Transaction = tx;
+        policy.CommandText = "UPDATE website_ssl_policies SET mode=@mode,provider='acme-http01',renew_before_days=30,updated_utc=UTC_TIMESTAMP(6) WHERE site_id=@site";
+        policy.Parameters.AddWithValue("@mode", enabled ? "automatic" : "off");
+        policy.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        if (await policy.ExecuteNonQueryAsync(token) != 1) throw new InvalidOperationException("Missing SSL policy.");
+
+        Guid? orderId = null;
+        if (enabled)
+        {
+            await using var existing = conn.CreateCommand();
+            existing.Transaction = tx;
+            existing.CommandText = "SELECT order_id FROM website_ssl_orders WHERE hostname=@host AND state IN ('queued','validating','finalizing','installing') LIMIT 1 FOR UPDATE";
+            existing.Parameters.AddWithValue("@host", hostname.ToLowerInvariant());
+            var value = await existing.ExecuteScalarAsync(token) as string;
+            if (value is not null) orderId = Guid.Parse(value);
+            else
+            {
+                orderId = Guid.NewGuid();
+                await using var insert = conn.CreateCommand();
+                insert.Transaction = tx;
+                insert.CommandText = "INSERT INTO website_ssl_orders (order_id,site_id,hostname,provider,state,created_utc,updated_utc) VALUES (@id,@site,@host,'acme-http01','queued',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+                insert.Parameters.AddWithValue("@id", orderId.Value.ToString("D"));
+                insert.Parameters.AddWithValue("@site", siteId.ToString("D"));
+                insert.Parameters.AddWithValue("@host", hostname.ToLowerInvariant());
+                await insert.ExecuteNonQueryAsync(token);
+            }
+        }
+
+        await using var audit = conn.CreateCommand();
+        audit.Transaction = tx;
+        audit.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,UTC_TIMESTAMP(6),@actor,@action,@site,'success',@correlation)";
+        audit.Parameters.AddWithValue("@event", Guid.NewGuid().ToString("D"));
+        audit.Parameters.AddWithValue("@actor", accountId.ToString("D"));
+        audit.Parameters.AddWithValue("@action", enabled ? "ssl.automatic.enable" : "ssl.automatic.disable");
+        audit.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        audit.Parameters.AddWithValue("@correlation", (orderId ?? siteId).ToString("D"));
+        await audit.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success, orderId);
+    }
+
+    // Internal scheduler: it creates renewal requests only. Certificate issuance,
+    // challenge validation and installation are intentionally separate workers.
+    public async Task<int> ScheduleRenewalsAsync(CancellationToken token = default)
+    {
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"SELECT p.site_id,d.hostname
+FROM website_ssl_policies p
+JOIN hosting_websites w ON w.site_id=p.site_id
+JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
+WHERE p.mode='automatic'
+AND NOT EXISTS (
+ SELECT 1 FROM website_ssl_orders a WHERE a.hostname=d.hostname AND a.state IN ('queued','validating','finalizing','installing')
+)
+AND (
+ NOT EXISTS (SELECT 1 FROM website_ssl_orders i WHERE i.site_id=p.site_id AND i.state='issued')
+ OR COALESCE((SELECT MAX(i.not_after_utc) FROM website_ssl_orders i WHERE i.site_id=p.site_id AND i.state='issued'),UTC_TIMESTAMP(6))
+    <= DATE_ADD(UTC_TIMESTAMP(6),INTERVAL p.renew_before_days DAY)
+)
+ORDER BY p.site_id
+LIMIT 100
+FOR UPDATE";
+        var candidates = new List<(Guid SiteId,string Host)>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token)) candidates.Add((Guid.Parse(reader.GetString(0)),reader.GetString(1)));
+        var count = 0;
+        foreach (var candidate in candidates)
+        {
+            await using var insert = conn.CreateCommand();
+            insert.Transaction = tx;
+            insert.CommandText = "INSERT INTO website_ssl_orders (order_id,site_id,hostname,provider,state,created_utc,updated_utc) VALUES (@id,@site,@host,'acme-http01','queued',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+            insert.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("D"));
+            insert.Parameters.AddWithValue("@site", candidate.SiteId.ToString("D"));
+            insert.Parameters.AddWithValue("@host", candidate.Host.ToLowerInvariant());
+            try { count += await insert.ExecuteNonQueryAsync(token); }
+            catch (MySqlException ex) when (ex.Number == 1062) { }
+        }
+        await tx.CommitAsync(token);
+        return count;
+    }
+
+    private static async Task<bool> SiteExistsAsync(MySqlConnection conn, MySqlTransaction tx, string tenantId, Guid siteId, CancellationToken token)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT site_id FROM hosting_websites WHERE site_id=@site AND tenant_id=@tenant FOR UPDATE";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        cmd.Parameters.AddWithValue("@tenant", tenantId);
+        return await cmd.ExecuteScalarAsync(token) is not null;
+    }
+
+    private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+
+    private static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, Guid sessionId, string tenantId, CancellationToken token)
+    {
+        await using var account = conn.CreateCommand();
+        account.Transaction = tx;
+        account.CommandText = "SELECT role_name FROM panel_accounts WHERE account_id=@account AND enabled=1 FOR UPDATE";
+        account.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        var role = await account.ExecuteScalarAsync(token) as string;
+        if (role is not ("Admin" or "Reseller" or "Customer")) return false;
+        await using var session = conn.CreateCommand();
+        session.Transaction = tx;
+        session.CommandText = "SELECT session_id FROM panel_sessions WHERE account_id=@account AND session_id=@session AND revoked_utc IS NULL AND expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";
+        session.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        session.Parameters.AddWithValue("@session", sessionId.ToString("D"));
+        if (await session.ExecuteScalarAsync(token) is null) return false;
+        if (role == "Admin") return true;
+        await using var membership = conn.CreateCommand();
+        membership.Transaction = tx;
+        membership.CommandText = "SELECT tenant_id FROM account_tenants WHERE account_id=@account AND tenant_id=@tenant FOR UPDATE";
+        membership.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        membership.Parameters.AddWithValue("@tenant", tenantId);
+        return await membership.ExecuteScalarAsync(token) is not null;
+    }
+}
