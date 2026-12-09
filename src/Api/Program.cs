@@ -40,6 +40,8 @@ MariaDbTotpStore? totp = null;
 TotpSecretProtector? totpProtector = null;
 TransferSecretProtector? transferProtector = null;
 MariaDbTransferSecretStore? transferSecrets = null;
+DatabaseSecretProtector? databaseProtector = null;
+MariaDbWebsiteDatabaseStore? websiteDatabases = null;
 if (experimentalAuth)
 {
     var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
@@ -94,6 +96,34 @@ if (experimentalAuth)
             }
             finally { CryptographicOperations.ZeroMemory(transferKey); }
         }
+
+        var databaseKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE_CREDENTIAL_KEY");
+        if (!string.IsNullOrWhiteSpace(databaseKeyConfig))
+        {
+            byte[] databaseKey;
+            try { databaseKey = Convert.FromBase64String(databaseKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid database credential key encoding."); }
+            try
+            {
+                if (databaseKey.Length != 32) throw new InvalidOperationException("Database credential key must decode to 32 bytes.");
+                if (CryptographicOperations.FixedTimeEquals(key, databaseKey))
+                    throw new InvalidOperationException("Database credential key must be distinct from JWT key.");
+                if (!string.IsNullOrWhiteSpace(mfaKeyConfig))
+                {
+                    var compare = Convert.FromBase64String(mfaKeyConfig);
+                    try { if (compare.Length == databaseKey.Length && CryptographicOperations.FixedTimeEquals(compare,databaseKey)) throw new InvalidOperationException("Database credential key must be distinct from MFA key."); }
+                    finally { CryptographicOperations.ZeroMemory(compare); }
+                }
+                if (!string.IsNullOrWhiteSpace(transferKeyConfig))
+                {
+                    var compare = Convert.FromBase64String(transferKeyConfig);
+                    try { if (compare.Length == databaseKey.Length && CryptographicOperations.FixedTimeEquals(compare,databaseKey)) throw new InvalidOperationException("Database credential key must be distinct from transfer key."); }
+                    finally { CryptographicOperations.ZeroMemory(compare); }
+                }
+                databaseProtector = new DatabaseSecretProtector(databaseKey, 1);
+            }
+            finally { CryptographicOperations.ZeroMemory(databaseKey); }
+        }
     }
     finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
@@ -108,6 +138,7 @@ if (experimentalAuth)
     jobs = new MariaDbJobQueue(db);
     websites = new MariaDbWebsiteStore(db);
     siteServices = new MariaDbSiteServicesStore(db);
+    websiteDatabases = new MariaDbWebsiteDatabaseStore(db, databaseProtector);
     serverRuntimes = new MariaDbServerRuntimeStore(db);
     automaticSsl = new MariaDbAutomaticSslStore(db);
     if (config["ESC_PANEL_SSL_RENEWAL_SCHEDULER"] == "1")
@@ -135,6 +166,7 @@ MariaDbAgentStore? agents = null;
 MariaDbJobLeases? leases = null;
 MariaDbWebsiteOperationLeases? websiteOperationLeases = null;
 MariaDbFileOperationLeases? fileOperationLeases = null;
+MariaDbDatabaseOperationLeases? databaseOperationLeases = null;
 if (agentMtls)
 {
     if (!experimentalAuth) throw new InvalidOperationException("Local agent test requires experimental authentication configuration.");
@@ -152,6 +184,7 @@ if (agentMtls)
     leases = new MariaDbJobLeases(db);
     websiteOperationLeases = new MariaDbWebsiteOperationLeases(db);
     fileOperationLeases = new MariaDbFileOperationLeases(db);
+    databaseOperationLeases = new MariaDbDatabaseOperationLeases(db);
     builder.WebHost.ConfigureKestrel(options => {
         options.Listen(IPAddress.Loopback, 18575);
         options.Listen(agentBind, 18576, listen => listen.UseHttps(https => {
@@ -164,6 +197,7 @@ if (agentMtls)
 var app = builder.Build();
 if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
 if (transferProtector is not null) app.Lifetime.ApplicationStopped.Register(transferProtector.Dispose);
+if (databaseProtector is not null) app.Lifetime.ApplicationStopped.Register(databaseProtector.Dispose);
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
 var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
 app.Use(async (context, next) =>
