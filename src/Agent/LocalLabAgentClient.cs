@@ -126,8 +126,23 @@ public sealed class LocalLabAgentClient : IDisposable
                     IisWebRulesAction.Apply(lease.SiteId, privateRoot, lease.DocumentRoot,
                         lease.HttpRules.Select(r => new IisWebRulesAction.Rule(r.RuleId, r.Kind, r.SourcePath, r.TargetValue, r.StatusCode)).ToArray());
                 else if (lease.Kind == "syncTransfer")
+                {
                     WindowsSftpAccessAction.Apply(lease.SiteId, privateRoot, lease.DocumentRoot,
                         lease.TransferAccess.Select(a => new WindowsSftpAccessAction.Profile(a.AccessId, a.Protocol, a.LoginName, a.SshPublicKey, a.Enabled)).ToArray());
+                    var ftp = lease.TransferAccess.SingleOrDefault(a => a.Protocol == "ftp");
+                    if (ftp is not null)
+                    {
+                        if (ftp.ListenPort is null) throw new InvalidOperationException("FTP profile is missing a listen port.");
+                        var ftpResult = WindowsFtpAccessAction.Apply(lease.SiteId, lease.PrimaryHostname, privateRoot, lease.DocumentRoot,
+                            new WindowsFtpAccessAction.Profile(ftp.AccessId, ftp.LoginName, ftp.ListenPort.Value, ftp.Enabled));
+                        if (ftpResult is not null)
+                        {
+                            using var secret = await http.PostAsJsonAsync($"/agent/v1/transfer-access/{ftpResult.AccessId:D}/credential",
+                                new { operationId = lease.OperationId, leaseToken = lease.LeaseToken, password = ftpResult.Password }, cancellationToken);
+                            secret.EnsureSuccessStatusCode();
+                        }
+                    }
+                }
                 else if (lease.Kind == "syncTasks")
                     WindowsScheduledTaskAction.Apply(lease.SiteId, lease.PrimaryHostname, lease.Port, privateRoot, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion,
                         lease.ScheduledTasks.Select(t => new WindowsScheduledTaskAction.TaskDefinition(t.TaskId, t.Name, t.ActionKind, t.ActionValue, t.ScheduleKind, t.ScheduleValue, t.Enabled)).ToArray());
@@ -235,7 +250,7 @@ public sealed class LocalLabAgentClient : IDisposable
     private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
     private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
     private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
-    private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, bool Enabled);
+    private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
     private sealed record LabWebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
     private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules, IReadOnlyList<LabWebsiteTransferLease> TransferAccess, IReadOnlyList<LabWebsiteScheduledTaskLease> ScheduledTasks);
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
