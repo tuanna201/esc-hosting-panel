@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using Esc.Panel.Core;
 using MySqlConnector;
 
@@ -34,35 +35,36 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
         finally { CryptographicOperations.ZeroMemory(secret); }
     }
 
-    public async Task<bool> ConfirmAsync(Guid accountId, Guid sessionId, string? code, CancellationToken token = default)
+    public async Task<IReadOnlyList<string>?> ConfirmAsync(Guid accountId, Guid sessionId, string? code, CancellationToken token = default)
     {
         await using var conn = new MySqlConnection(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await LockAccountAsync(conn, tx, accountId, token) ||
-            !await ActiveSessionAsync(conn, tx, accountId, sessionId, token)) return false;
+            !await ActiveSessionAsync(conn, tx, accountId, sessionId, token)) return null;
         var row = await ReadAsync(conn, tx, accountId, token);
-        if (row is null || row.Enabled || row.CreatedUtc < DateTime.UtcNow.AddMinutes(-10)) return false;
+        if (row is null || row.Enabled || row.CreatedUtc < DateTime.UtcNow.AddMinutes(-10)) return null;
         var counter = Match(accountId, row, code);
-        if (counter is null) return false;
+        if (counter is null) return null;
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = "UPDATE account_totp SET enabled=1,last_counter=@counter WHERE account_id=@account AND enabled=0";
         cmd.Parameters.AddWithValue("@counter", counter.Value);
         cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
-        if (await cmd.ExecuteNonQueryAsync(token) != 1) return false;
+        if (await cmd.ExecuteNonQueryAsync(token) != 1) return null;
         await using var revoke = conn.CreateCommand();
         revoke.Transaction = tx;
         revoke.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@account AND revoked_utc IS NULL";
         revoke.Parameters.AddWithValue("@account", accountId.ToString("D"));
         await revoke.ExecuteNonQueryAsync(token);
+        var codes = await GenerateRecoveryCodesAsync(conn, tx, accountId, token);
         await tx.CommitAsync(token);
-        return true;
+        return codes;
     }
 
     // Login consumes a TOTP counter and creates its session in the same transaction.
     // An enabled enrollment is never bypassed when the encryption key is unavailable.
-    public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default)
+    public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default, string? recoveryCode = null)
     {
         await using var conn = new MySqlConnection(connectionString);
         await conn.OpenAsync(token);
@@ -71,6 +73,12 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
         var row = await ReadAsync(conn, tx, accountId, token);
         if (row?.Enabled == true)
         {
+            if (!string.IsNullOrEmpty(recoveryCode))
+            {
+                if (!string.IsNullOrEmpty(code) || !await ConsumeRecoveryCodeAsync(conn, tx, accountId, recoveryCode, token)) return false;
+            }
+            else
+            {
             var counter = Match(accountId, row, code);
             if (counter is null) return false;
             await using var consume = conn.CreateCommand();
@@ -79,6 +87,7 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
             consume.Parameters.AddWithValue("@counter", counter.Value);
             consume.Parameters.AddWithValue("@account", accountId.ToString("D"));
             if (await consume.ExecuteNonQueryAsync(token) != 1) return false;
+            }
         }
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -89,6 +98,39 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
         if (await cmd.ExecuteNonQueryAsync(token) != 1) return false;
         await tx.CommitAsync(token);
         return true;
+    }
+
+    private static async Task<IReadOnlyList<string>> GenerateRecoveryCodesAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, CancellationToken token)
+    {
+        await using var delete = conn.CreateCommand();
+        delete.Transaction = tx;
+        delete.CommandText = "DELETE FROM account_recovery_codes WHERE account_id=@account";
+        delete.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        await delete.ExecuteNonQueryAsync(token);
+        var codes = new List<string>(10);
+        for (int i = 0; i < 10; i++)
+        {
+            string code = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            await using var insert = conn.CreateCommand();
+            insert.Transaction = tx;
+            insert.CommandText = "INSERT INTO account_recovery_codes (account_id,code_digest,created_utc) VALUES (@account,@digest,UTC_TIMESTAMP(6))";
+            insert.Parameters.AddWithValue("@account", accountId.ToString("D"));
+            insert.Parameters.AddWithValue("@digest", SHA256.HashData(Encoding.ASCII.GetBytes(code)));
+            await insert.ExecuteNonQueryAsync(token);
+            codes.Add(code);
+        }
+        return codes;
+    }
+
+    private static async Task<bool> ConsumeRecoveryCodeAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, string code, CancellationToken token)
+    {
+        if (code.Length != 32 || !code.All(char.IsAsciiHexDigit)) return false;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE account_recovery_codes SET used_utc=UTC_TIMESTAMP(6) WHERE account_id=@account AND code_digest=@digest AND used_utc IS NULL";
+        cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        cmd.Parameters.AddWithValue("@digest", SHA256.HashData(Encoding.ASCII.GetBytes(code.ToUpperInvariant())));
+        return await cmd.ExecuteNonQueryAsync(token) == 1;
     }
 
     private long? Match(Guid accountId, TotpRow row, string? code)
