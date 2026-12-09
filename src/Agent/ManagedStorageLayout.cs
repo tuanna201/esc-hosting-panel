@@ -5,10 +5,12 @@ namespace Esc.Panel.Agent;
 
 internal static class ManagedStorageLayout
 {
-    internal static string SiteParent(string privateRoot, Guid? subscriptionId)
+    internal static string SiteParent(string privateRoot, Guid? subscriptionId, int storageLayoutVersion)
     {
         var root=ValidatePrivateRoot(privateRoot);
-        if(subscriptionId is null||subscriptionId==Guid.Empty)return root;
+        if(storageLayoutVersion==1)return root;
+        if(storageLayoutVersion!=2||subscriptionId is null||subscriptionId==Guid.Empty)
+            throw new InvalidOperationException("Invalid managed storage layout.");
         var subscriptionRoot=EnsureSubscriptionRoot(root,subscriptionId.Value);
         var sites=Path.Combine(subscriptionRoot,"sites");
         EnsureTrustedDirectory(sites,create:true);
@@ -25,7 +27,7 @@ internal static class ManagedStorageLayout
     internal static string SiteRoot(string privateRoot, Guid? subscriptionId, Guid siteId)
     {
         if(siteId==Guid.Empty)throw new ArgumentException("Site ID required.");
-        return Path.Combine(SiteParent(privateRoot,subscriptionId),IisPoolCreateStep.PoolName(siteId));
+        return Path.Combine(SiteParent(privateRoot,subscriptionId,subscriptionId is null?1:2),IisPoolCreateStep.PoolName(siteId));
     }
 
     private static string EnsureSubscriptionRoot(string root,Guid subscriptionId)
