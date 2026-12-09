@@ -319,7 +319,7 @@ internal static class RestoreExecutionAction
             var ext=f.Type=="L"?".ldf":i==0?".mdf":".ndf";var path=Path.Combine(root,"escr_"+operationId.ToString("N")+"_"+i+ext);
             moves.Add("MOVE N'"+SqlLiteral(f.Logical)+"' TO N'"+SqlLiteral(path)+"'");
         }
-        await using var restore=conn.CreateCommand();restore.CommandTimeout=1800;restore.CommandText="RESTORE DATABASE ["+SqlIdentifier(stageName)+"] FROM DISK=@path WITH CHECKSUM,RECOVERY,"+string.Join(",",moves);restore.Parameters.Add("@path",SqlDbType.NVarChar,260).Value=backupPath;await restore.ExecuteNonQueryAsync(token);
+        await using var restore=conn.CreateCommand();restore.CommandTimeout=1800;restore.CommandText="RESTORE DATABASE ["+SqlIdentifier(stageName)+"] FROM DISK=@path WITH CHECKSUM,"+string.Join(",",moves)+",RECOVERY";restore.Parameters.Add("@path",SqlDbType.NVarChar,260).Value=backupPath;await restore.ExecuteNonQueryAsync(token);
     }
 
     private static async Task BackupSqlDatabaseAsync(SqlConnection conn,string database,string path,CancellationToken token)
@@ -366,7 +366,7 @@ internal static class RestoreExecutionAction
         if(!await MySqlDatabaseExistsAsync(conn,database,token))throw new InvalidOperationException("MySQL restored database missing.");
         var tables=new List<string>();await using(var q=conn.CreateCommand()){q.CommandText="SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=@db AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME LIMIT 5001";q.Parameters.AddWithValue("@db",database);await using var r=await q.ExecuteReaderAsync(token);while(await r.ReadAsync(token))tables.Add(r.GetString(0));}
         if(tables.Count>5000)throw new InvalidOperationException("Too many tables for restore verification.");
-        foreach(var table in tables){await using var check=conn.CreateCommand();check.CommandText="CHECK TABLE `"+MySqlIdentifier(database)+"`.`"+MySqlIdentifier(table)+"` QUICK";await using var r=await check.ExecuteReaderAsync(token);while(await r.ReadAsync(token)){var msg=r.GetString("Msg_type");var text=r.GetString("Msg_text");if(msg.Equals("error",StringComparison.OrdinalIgnoreCase)||text.Contains("corrupt",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("MySQL table verification failed.");}}
+        foreach(var table in tables){await using var check=conn.CreateCommand();check.CommandText="CHECK TABLE `"+MySqlIdentifier(database)+"`.`"+MySqlIdentifier(table)+"` QUICK";await using var r=await check.ExecuteReaderAsync(token);var msgType=r.GetOrdinal("Msg_type");var msgText=r.GetOrdinal("Msg_text");while(await r.ReadAsync(token)){var msg=r.GetString(msgType);var text=r.GetString(msgText);if(msg.Equals("error",StringComparison.OrdinalIgnoreCase)||text.Contains("corrupt",StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("MySQL table verification failed.");}}
         if(login is not null){await using var grants=conn.CreateCommand();grants.CommandText="SHOW GRANTS FOR '"+MySqlLiteral(login)+"'@'localhost'";var found=false;await using var r=await grants.ExecuteReaderAsync(token);while(await r.ReadAsync(token)){var grant=r.GetString(0);if(grant.Contains(database,StringComparison.Ordinal))found=true;}if(!found)throw new InvalidOperationException("MySQL login grant verification failed.");}
     }
 
@@ -402,7 +402,7 @@ internal static class RestoreExecutionAction
     {
         using var doc=JsonDocument.Parse(bytes);var root=doc.RootElement;if(!root.TryGetProperty("version",out var version)||version.GetInt32()!=1||!root.TryGetProperty("files",out var files)||files.ValueKind!=JsonValueKind.Array)throw new InvalidOperationException("Invalid embedded file manifest.");
         var expected=new Dictionary<string,(long Size,string Sha)>(StringComparer.Ordinal);
-        foreach(var f in files.EnumerateArray()){var path=ValidateArchiveEntry(f.GetProperty("Path").GetString()??f.GetProperty("path").GetString()??"");var size=(f.TryGetProperty("Size",out var s)?s:f.GetProperty("size")).GetInt64();var sha=(f.TryGetProperty("Sha256",out var h)?h:f.GetProperty("sha256")).GetString()??"";if(size<0||!ValidSha(sha)||!expected.TryAdd(path,(size,sha)))throw new InvalidOperationException("Invalid file manifest entry.");}
+        foreach(var f in files.EnumerateArray()){if(!(f.TryGetProperty("Path",out var p)||f.TryGetProperty("path",out p))||!(f.TryGetProperty("Size",out var s)||f.TryGetProperty("size",out s))||!(f.TryGetProperty("Sha256",out var h)||f.TryGetProperty("sha256",out h)))throw new InvalidOperationException("Invalid file manifest entry.");var path=ValidateArchiveEntry(p.GetString()??"");var size=s.GetInt64();var sha=h.GetString()??"";if(size<0||!ValidSha(sha)||!expected.TryAdd(path,(size,sha)))throw new InvalidOperationException("Invalid file manifest entry.");}
         if(expected.Count!=computed.Count)throw new InvalidOperationException("File manifest count mismatch.");
         foreach(var e in expected){if(!computed.TryGetValue(e.Key,out var actual)||actual.Size!=e.Value.Size||actual.Sha!=e.Value.Sha)throw new InvalidOperationException("File manifest checksum mismatch.");}
     }
