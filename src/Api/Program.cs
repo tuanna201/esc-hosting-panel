@@ -244,6 +244,37 @@ if (experimentalAuth)
             return result is null ? Results.NotFound() : Results.Ok(result);
         } catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapPost("/api/v1/admin/accounts", async (AccountCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!TryAccountRole(request.Role, out var role)) return Results.BadRequest();
+        try
+        {
+            var result = await accountAdmin!.CreateAsync(session.AccountId, session.SessionId, request.Username, request.Password, role, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { accountId = result.AccountId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/accounts/{accountId:guid}/role", async (Guid accountId, AccountRoleRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!TryAccountRole(request.Role, out var role)) return Results.BadRequest();
+        var result = await accountAdmin!.SetRoleAsync(session.AccountId, session.SessionId, accountId, role, token);
+        return result switch
+        {
+            AccountStateResult.Success => (IResult)Results.NoContent(),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
     app.MapGet("/api/v1/admin/accounts", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -344,12 +375,16 @@ async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken toke
     return identity;
 }
 async Task LogDecision(string actor, string action, string outcome, CancellationToken token) => await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, actor, action, null, outcome, Guid.NewGuid()), token);
+static bool TryAccountRole(string? value, out PanelRole role) =>
+    Enum.TryParse(value, false, out role) && Enum.IsDefined(role) && string.Equals(value, role.ToString(), StringComparison.Ordinal);
 static bool KeyMatches(string expected, string actual) => CryptographicOperations.FixedTimeEquals(SHA256.HashData(Encoding.UTF8.GetBytes(expected)), SHA256.HashData(Encoding.UTF8.GetBytes(actual)));
 public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 server) : IDisposable
 {
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
 public record AccountStateRequest(bool? Enabled);
+public record AccountCreateRequest(string? Username, string? Password, string? Role);
+public record AccountRoleRequest(string? Role);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
