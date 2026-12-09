@@ -244,6 +244,21 @@ AND download_token_hash=@hash AND download_token_expires_utc>UTC_TIMESTAMP(6) FO
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT sha256,size_bytes FROM hosting_backup_exports WHERE export_id=@export AND backup_id=@backup AND site_id=@site AND state='ready' AND expires_utc>UTC_TIMESTAMP(6)";cmd.Parameters.AddWithValue("@export",exportId.ToString("D"));cmd.Parameters.AddWithValue("@backup",backupId.ToString("D"));cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));await using var r=await cmd.ExecuteReaderAsync(token);if(!await r.ReadAsync(token))return(AccountStateResult.NotFound,null,null);var result=(AccountStateResult.Success,r.GetString(0),(ulong?)r.GetUInt64(1));await tx.CommitAsync(token);return result;
     }
 
+    public async Task<IReadOnlyList<Guid>> ListExpiredExportIdsAsync(int limit=100,CancellationToken token=default)
+    {
+        limit=Math.Clamp(limit,1,500);await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var cmd=conn.CreateCommand();cmd.CommandText="SELECT export_id FROM hosting_backup_exports WHERE expires_utc<=UTC_TIMESTAMP(6) AND state<>'expired' ORDER BY expires_utc LIMIT "+limit;var result=new List<Guid>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(Guid.Parse(r.GetString(0)));return result;
+    }
+
+    public async Task MarkExportExpiredAsync(Guid exportId,CancellationToken token=default)
+    {
+        if(exportId==Guid.Empty)return;await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"UPDATE hosting_backup_exports e JOIN hosting_backup_operations o ON o.operation_id=e.operation_id
+SET e.state='expired',e.download_token_hash=NULL,e.download_token_expires_utc=NULL,
+ o.state=CASE WHEN o.state IN('queued','leased','needsAttention') THEN 'expired' ELSE o.state END,
+ o.lease_token=NULL,o.lease_until_utc=NULL
+WHERE e.export_id=@export AND e.expires_utc<=UTC_TIMESTAMP(6)";cmd.Parameters.AddWithValue("@export",exportId.ToString("D"));await cmd.ExecuteNonQueryAsync(token);await tx.CommitAsync(token);
+    }
+
     private static async Task AdvanceScheduleAsync(MySqlConnection conn,MySqlTransaction tx,Guid siteId,string cadence,int? day,TimeOnly time,CancellationToken token)
     {
         var next=NextRun(DateTime.UtcNow.AddSeconds(1),cadence,day,time);await using var update=conn.CreateCommand();update.Transaction=tx;update.CommandText="UPDATE website_backup_schedules SET last_enqueued_utc=UTC_TIMESTAMP(6),next_run_utc=@next WHERE site_id=@site";update.Parameters.AddWithValue("@next",next);update.Parameters.AddWithValue("@site",siteId.ToString("D"));await update.ExecuteNonQueryAsync(token);
