@@ -23,7 +23,7 @@ public sealed class MariaDbWebsiteDatabaseStore(string connectionString, Databas
 
     public async Task<AccountStateResult> UpsertEngineAsync(Guid accountId,Guid sessionId,string serverId,string? engine,string? version,bool enabled,CancellationToken token=default)
     {
-        if(!ValidId(serverId)||engine is not ("sqlserver" or "mariadb")||string.IsNullOrWhiteSpace(version)||version.Length>32) throw new ArgumentException("Invalid database engine.");
+        if(!ValidId(serverId)||engine is not ("sqlserver" or "mysql" or "mariadb")||string.IsNullOrWhiteSpace(version)||version.Length>32) throw new ArgumentException("Invalid database engine.");
         await using var conn=new MySqlConnection(connectionString); await conn.OpenAsync(token); await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token)) return AccountStateResult.Forbidden;
         await using(var server=conn.CreateCommand()){server.Transaction=tx;server.CommandText="SELECT server_id FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";server.Parameters.AddWithValue("@server",serverId);if(await server.ExecuteScalarAsync(token) is null)return AccountStateResult.NotFound;}
@@ -46,7 +46,7 @@ ON DUPLICATE KEY UPDATE engine_version=VALUES(engine_version),enabled=VALUES(ena
 
     public async Task<(AccountStateResult Result,Guid DatabaseId,Guid OperationId)> RequestCreateAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,string? engine,int quotaMb,CancellationToken token=default)
     {
-        if(engine is not ("sqlserver" or "mariadb")||quotaMb is <64 or >10240) throw new ArgumentException("Invalid database request.");
+        if(engine is not ("sqlserver" or "mysql" or "mariadb")||quotaMb is <64 or >10240) throw new ArgumentException("Invalid database request.");
         await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var server=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(server.Result!=AccountStateResult.Success)return(server.Result,Guid.Empty,Guid.Empty);
         await using(var cap=conn.CreateCommand()){cap.Transaction=tx;cap.CommandText="SELECT server_id FROM server_database_catalog WHERE server_id=@server AND engine=@engine AND enabled=1 FOR UPDATE";cap.Parameters.AddWithValue("@server",server.ServerId);cap.Parameters.AddWithValue("@engine",engine);if(await cap.ExecuteScalarAsync(token) is null)return(AccountStateResult.Conflict,Guid.Empty,Guid.Empty);}
