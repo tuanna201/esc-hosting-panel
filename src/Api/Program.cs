@@ -218,6 +218,37 @@ if (experimentalAuth)
             return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/operations", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListOperationsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/operations", async (string tenantId, Guid siteId, WebsiteOperationRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.QueueOperationAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Kind, context.Request.Headers["Idempotency-Key"].ToString(), token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/domains", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -690,6 +721,7 @@ public record AccountRoleRequest(string? Role);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record WebsiteOperationRequest(string? Kind);
 public record DomainReserveRequest(string? Hostname, string? Kind);
 public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port);
 public partial class Program;
