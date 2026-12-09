@@ -86,6 +86,9 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, Guid.Empty);
         var primary = await LockPrimaryAsync(conn, tx, tenantId, siteId, token);
         if (primary is null) return (AccountStateResult.NotFound, Guid.Empty);
+        var domainQuota = await MariaDbHostingQuota.LockSiteQuotaAsync(conn, tx, tenantId, siteId, token);
+        if (domainQuota is not null && !await MariaDbHostingQuota.CanAddDomainAsync(conn, tx, siteId, domainQuota, token))
+            return (AccountStateResult.Conflict, Guid.Empty);
         if (string.Equals(primary, host, StringComparison.OrdinalIgnoreCase) ||
             (kind == "subdomain" && !host.EndsWith("." + primary.ToLowerInvariant(), StringComparison.Ordinal)))
             throw new ArgumentException("Invalid hostname for selected website.");
@@ -249,6 +252,15 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, Guid.Empty);
         if (await LockPrimaryAsync(conn, tx, tenantId, siteId, token) is null) return (AccountStateResult.NotFound, Guid.Empty);
+        var hostingQuota = await MariaDbHostingQuota.LockSiteQuotaAsync(conn, tx, tenantId, siteId, token);
+        if (hostingQuota is not null)
+        {
+            if (settings.CpuLimitPercent > hostingQuota.CpuLimitPercent ||
+                (hostingQuota.PrivateMemoryMb != 0 && settings.PrivateMemoryMb > hostingQuota.PrivateMemoryMb) ||
+                (settings.RuntimeKind == "php" && !hostingQuota.AllowPhp) ||
+                (settings.RuntimeKind is "aspnet48" or "aspnetcore" && !hostingQuota.AllowAspnet))
+                return (AccountStateResult.Conflict, Guid.Empty);
+        }
 
         await using var ready = conn.CreateCommand();
         ready.Transaction = tx;
