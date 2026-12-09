@@ -6,6 +6,7 @@ public sealed record FileOperationLease(
     Guid OperationId,
     Guid LeaseToken,
     Guid SiteId,
+    Guid? SubscriptionId,
     string Kind,
     string RelativePath,
     string? DestinationPath,
@@ -23,21 +24,26 @@ public sealed class MariaDbFileOperationLeases(string connectionString)
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return null;
 
-        Guid operationId, siteId;
+        Guid operationId, siteId; Guid? subscriptionId;
         string kind, path, documentRoot;
         string? destination;
         byte[]? content;
         await using (var select = conn.CreateCommand())
         {
             select.Transaction = tx;
-            select.CommandText = @"SELECT f.operation_id,f.site_id,f.operation_kind,f.relative_path,f.destination_path,f.content_payload,s.document_root
+            select.CommandText = @"SELECT f.operation_id,f.site_id,w.subscription_id,f.operation_kind,f.relative_path,f.destination_path,f.content_payload,s.document_root
 FROM website_file_operations f
 JOIN hosting_websites w ON w.site_id=f.site_id AND w.server_id=@server
 JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded'
 JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AND hs.enabled=1
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
+LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
+LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
 WHERE f.state='queued'
+AND (w.subscription_id IS NULL OR
+ (sub.status='active' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6))
+  AND p.enabled=1 AND sub.server_id=w.server_id AND (sub.quota_state='normal' OR f.operation_kind IN('list','read','delete'))))
 ORDER BY f.created_utc,f.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server", identity.ServerId);
@@ -45,11 +51,12 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
             if (!await reader.ReadAsync(token)) return null;
             operationId = Guid.Parse(reader.GetString(0));
             siteId = Guid.Parse(reader.GetString(1));
-            kind = reader.GetString(2);
-            path = reader.GetString(3);
-            destination = reader.IsDBNull(4) ? null : reader.GetString(4);
-            content = reader.IsDBNull(5) ? null : (byte[])reader.GetValue(5);
-            documentRoot = reader.GetString(6);
+            subscriptionId = reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2));
+            kind = reader.GetString(3);
+            path = reader.GetString(4);
+            destination = reader.IsDBNull(5) ? null : reader.GetString(5);
+            content = reader.IsDBNull(6) ? null : (byte[])reader.GetValue(6);
+            documentRoot = reader.GetString(7);
         }
 
         var lease = Guid.NewGuid();
@@ -73,7 +80,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         expiry.Parameters.AddWithValue("@id", operationId.ToString("D"));
         var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing file lease expiry.")), DateTimeKind.Utc);
         await tx.CommitAsync(token);
-        return new(operationId, lease, siteId, kind, path, destination, content, documentRoot, expires);
+        return new(operationId, lease, siteId, subscriptionId, kind, path, destination, content, documentRoot, expires);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid operationId, Guid leaseToken, bool success, byte[]? resultPayload, string? errorCode, CancellationToken token = default)
