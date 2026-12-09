@@ -76,14 +76,67 @@ internal static class RetentionBackupArtifactVerification
     {
         using var archive=ZipFile.OpenRead(path);
         const string embedded=".esc-backup-files-manifest.json";
-        var entry=archive.GetEntry(embedded) ?? throw new InvalidOperationException("Embedded files manifest missing.");
-        if(entry.Length>16*1024*1024)throw new InvalidOperationException("Embedded files manifest too large.");
-        using var reader=new StreamReader(entry.Open());
-        using var json=JsonDocument.Parse(reader.ReadToEnd());
-        if(json.RootElement.ValueKind!=JsonValueKind.Object)
-            throw new InvalidOperationException("Invalid embedded files manifest.");
-        // Digest of ZIP bytes is checked above. Before allowing IIS cutover,
-        // compare the per-file manifest with independently read retained content.
+        var entries=new Dictionary<string,(long Size,string Sha)>(StringComparer.Ordinal);
+        JsonDocument? manifest=null;
+        try
+        {
+            if(archive.Entries.Count>100001)throw new InvalidOperationException("ZIP entry count limit exceeded.");
+            foreach(var entry in archive.Entries)
+            {
+                var name=entry.FullName;
+                if(name.Length==0||name.Length>1024||name.Contains('\\')||name.Contains(':')||
+                   Path.IsPathRooted(name)||name.Split('/').Any(p=>p==".."||p=="."||p.Any(char.IsControl)))
+                    throw new InvalidOperationException("Unsafe ZIP entry.");
+                if(name.EndsWith("/",StringComparison.Ordinal))continue;
+                if(name==embedded)
+                {
+                    if(manifest is not null||entry.Length>16*1024*1024)
+                        throw new InvalidOperationException("Duplicate or oversized embedded manifest.");
+                    using var stream=entry.Open();
+                    manifest=JsonDocument.Parse(stream);
+                    continue;
+                }
+                if(entry.Length<0||entry.Length>20L*1024*1024*1024)
+                    throw new InvalidOperationException("ZIP entry too large.");
+                using var input=entry.Open();
+                using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var buffer=new byte[1024*1024];long size=0;
+                while(true)
+                {
+                    var read=input.Read(buffer,0,buffer.Length);
+                    if(read==0)break;
+                    size=checked(size+read);
+                    if(size>entry.Length)throw new InvalidOperationException("ZIP entry length mismatch.");
+                    hash.AppendData(buffer,0,read);
+                }
+                if(size!=entry.Length||!entries.TryAdd(name,(size,Convert.ToHexString(hash.GetHashAndReset()))))
+                    throw new InvalidOperationException("Duplicate ZIP path or size mismatch.");
+            }
+            if(manifest is null||!manifest.RootElement.TryGetProperty("version",out var v)||v.GetInt32()!=1||
+               !manifest.RootElement.TryGetProperty("files",out var files)||files.ValueKind!=JsonValueKind.Array)
+                throw new InvalidOperationException("Invalid embedded files manifest.");
+            var expected=new Dictionary<string,(long Size,string Sha)>(StringComparer.Ordinal);
+            foreach(var file in files.EnumerateArray())
+            {
+                if(!(file.TryGetProperty("Path",out var p)||file.TryGetProperty("path",out p))||
+                   !(file.TryGetProperty("Size",out var s)||file.TryGetProperty("size",out s))||
+                   !(file.TryGetProperty("Sha256",out var h)||file.TryGetProperty("sha256",out h)))
+                    throw new InvalidOperationException("Invalid embedded file row.");
+                var name=p.GetString()??"";
+                var sha=h.GetString()??"";
+                if(name.Length==0||name.Length>1024||name.Contains('\\')||name.Contains(':')||
+                   name.Split('/').Any(x=>x is "" or "." or "..")||
+                   !ValidSha(sha)||s.GetInt64()<0||
+                   !expected.TryAdd(name,(s.GetInt64(),sha.ToUpperInvariant())))
+                    throw new InvalidOperationException("Invalid embedded file row.");
+            }
+            if(expected.Count!=entries.Count)throw new InvalidOperationException("Embedded manifest file count mismatch.");
+            foreach(var file in expected)
+                if(!entries.TryGetValue(file.Key,out var actual)||actual.Size!=file.Value.Size||
+                   !string.Equals(actual.Sha,file.Value.Sha,StringComparison.Ordinal))
+                    throw new InvalidOperationException("Embedded file SHA-256 mismatch.");
+        }
+        finally{manifest?.Dispose();}
     }
 
     private static bool ValidSha(string? sha)=>sha is {Length:64} && sha.All(Uri.IsHexDigit);
