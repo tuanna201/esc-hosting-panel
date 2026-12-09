@@ -92,6 +92,17 @@ WHERE w.tenant_id=@tenant AND w.site_id=@site FOR UPDATE";
             update.Parameters.AddWithValue("@actor",actor.ToString("D"));
             if(await update.ExecuteNonQueryAsync(ct)!=1)throw new InvalidOperationException("Retention state update failed.");
         }
+        if(action=="cancel-purge")
+        {
+            // Cancellation invalidates any unstarted execution plan within the same transaction.
+            await using var cancel=db.CreateCommand();
+            cancel.Transaction=tx;
+            cancel.CommandText=@"UPDATE website_retention_executions SET state='cancelled',
+updated_utc=UTC_TIMESTAMP(6),finished_utc=UTC_TIMESTAMP(6),error_code='operator_cancelled'
+WHERE site_id=@site AND action_kind='purge' AND state='preflight'";
+            cancel.Parameters.AddWithValue("@site",site.ToString("D"));
+            await cancel.ExecuteNonQueryAsync(ct);
+        }
         if(action=="approve-purge")
         {
             // A preflight plan is recorded, never dispatched to a destructive worker.
