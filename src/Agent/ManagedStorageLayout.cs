@@ -24,10 +24,10 @@ internal static class ManagedStorageLayout
         return EnsureSubscriptionRoot(root,subscriptionId);
     }
 
-    internal static string SiteRoot(string privateRoot, Guid? subscriptionId, Guid siteId)
+    internal static string SiteRoot(string privateRoot, Guid? subscriptionId, int storageLayoutVersion, Guid siteId)
     {
         if(siteId==Guid.Empty)throw new ArgumentException("Site ID required.");
-        return Path.Combine(SiteParent(privateRoot,subscriptionId,subscriptionId is null?1:2),IisPoolCreateStep.PoolName(siteId));
+        return Path.Combine(SiteParent(privateRoot,subscriptionId,storageLayoutVersion),IisPoolCreateStep.PoolName(siteId));
     }
 
     private static string EnsureSubscriptionRoot(string root,Guid subscriptionId)
