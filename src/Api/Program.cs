@@ -846,23 +846,8 @@ if (experimentalAuth)
         catch (SubscriptionUnavailableException) { return Results.Conflict(new { code = "subscription_unavailable" }); }
         catch (SubscriptionQuotaExceededException) { return Results.Conflict(new { code = "website_quota_exceeded" }); }
     });
-    app.MapPost("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
-    {
-        var id = (await ActiveSession(context, token))?.AccountId;
-        if (id is null) { await LogDecision("anonymous", "jobs.access", "denied", token); return Results.Unauthorized(); }
-        var principal = await principals!.LoadAsync(id.Value, token);
-        if (principal is null) { await LogDecision(id.Value.ToString("D"), "jobs.access", "denied", token); return Results.Unauthorized(); }
-        if (!AccessControl.CanAccess(principal, PanelPermission.SiteManage, tenantId)) { await LogDecision(principal.SubjectId, "jobs.create", "denied", token); return Results.StatusCode(StatusCodes.Status403Forbidden); }
-        var input = new QueueSiteRequest(tenantId, principal.SubjectId, request.ServerId ?? "", request.Platform ?? "", context.Request.Headers["Idempotency-Key"].ToString(), new SiteRequest(request.Name, request.Hostname, request.Port));
-        try {
-            var result = await jobs!.EnqueueAuthorizedSiteAsync(input, id.Value, token);
-            return Results.Json(new { result.JobId, result.Existing, result.State }, statusCode: StatusCodes.Status202Accepted);
-        }
-        catch (ArgumentException) { await LogDecision(principal.SubjectId, "jobs.create", "failure", token); return Results.BadRequest(); }
-        catch (AuthorizationRevokedException) { await LogDecision(principal.SubjectId, "jobs.create", "denied", token); return Results.StatusCode(StatusCodes.Status403Forbidden); }
-        catch (ServerNotAssignedException) { await LogDecision(principal.SubjectId, "jobs.create", "denied", token); return Results.StatusCode(StatusCodes.Status403Forbidden); }
-        catch (IdempotencyConflictException) { await LogDecision(principal.SubjectId, "jobs.create", "failure", token); return Results.Conflict(); }
-    });
+    app.MapPost("/api/v1/tenants/{tenantId}/jobs", (string tenantId) =>
+        Results.Conflict(new { code = "direct_provisioning_disabled", use = "/api/v1/tenants/{tenantId}/websites" }));
     app.MapGet("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, HttpContext context, CancellationToken token) =>
     {
         var id = (await ActiveSession(context, token))?.AccountId;
