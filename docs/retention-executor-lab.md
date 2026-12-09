@@ -39,6 +39,23 @@ migration, deployment, FTP/tasks or SSL jobs, a verified long-lived backup,
 storage ownership, host conflict and current short-lived lease. Never pass
 paths or arbitrary hostnames directly from an end user to the agent.
 
+## Read-only control-plane preflight
+
+`GET /api/v1/tenants/{tenantId}/websites/{siteId}/retention/preflight`
+(authenticated tenant member) now returns the retention state, a candidate
+`ready` unexpired backup ID and its **set-level** manifest SHA-256, counts
+of active website/backup operations, and machine-readable blockers.
+The UI displays this result beside retention actions. The query requires a
+successful files backup item with SHA-256 and a storage key, and no incomplete
+items. **These are database metadata checks only**: the API never claims
+that storage bytes, file-level manifests, database contents, or hashes have
+been verified.
+
+`readyForManualReview` is intentionally `false`, including when metadata
+looks healthy, until the Agent artifact and all other work families are
+checked. It must not be treated as an executor permit. No new agent lease
+or destructive endpoint is exposed.
+
 ## Backup checksum compatibility
 
 The retained-directory canonical SHA-256 used by
