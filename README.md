@@ -58,6 +58,8 @@ Khi Agent xác minh gỡ website khỏi IIS, dữ liệu được giữ lại m�
 
 **Quan trọng:** Restore/Re-activate hiện mới ghi yêu cầu để kiểm tra thủ công; **chưa tự tạo lại IIS/site**. Purge hiện chỉ là quy trình phê duyệt hai người; **chưa có worker xóa file, database, certificate hoặc backup**. Không xóa tự động khi hết hạn retention. Chi tiết và các trường hợp QA: [docs/website-retention-purge.md](docs/website-retention-purge.md).
 
+Đã bổ sung bước **Windows Agent staging**: kiểm tra thư mục retained và SHA-256 từng file, dựng lại IIS ở trạng thái stopped sau khi đối chiếu checksum snapshot tin cậy, quarantine file có thể rollback, cùng ledger 4 tài nguyên cho Purge. **Chưa kết nối API/Agent lease với các bước này; chưa tự chạy Restore/Purge; chưa có xóa vật lý.** Checksum snapshot mới không đồng nhất với backup-set manifest hiện tại: phải xác minh artifact backup độc lập trước khi kích hoạt executor. Xem [docs/retention-executor-lab.md](docs/retention-executor-lab.md).
+
 ## Kiểm thử
 
 Cài thư viện giao diện bằng `npm ci`, rồi chạy `powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-All.ps1`. Bộ này chạy kiểm thử lõi, API localhost, agent, ACL mới trong workspace, cú pháp PowerShell và build frontend; mặc định bỏ qua DB. Kiểm thử ACL tạo các thư mục mới trong `.tools/acl-tests`, không chứng minh hai tenant thực không truy cập lẫn nhau.
