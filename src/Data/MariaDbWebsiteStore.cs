@@ -7,6 +7,7 @@ public sealed record WebsiteSummary(Guid SiteId, string SiteName, string ServerI
 public sealed record WebsiteServer(string ServerId, bool Enabled);
 public sealed record WebsiteOperation(Guid OperationId, string Kind, string State, DateTime CreatedUtc, bool LeaseExpired);
 public sealed record WebsiteDomain(Guid DomainId, string Hostname, string Kind, string BindingState, DateTime CreatedUtc);
+public sealed record WebsiteHostingSettings(string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime UpdatedUtc);
 
 public sealed class MariaDbWebsiteStore(string connectionString)
 {
@@ -194,6 +195,95 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         await audit.ExecuteNonQueryAsync(token);
         await tx.CommitAsync(token);
         return (AccountStateResult.Success,id);
+    }
+
+    public async Task<WebsiteHostingSettings?> GetSettingsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
+        if (await LockPrimaryAsync(conn, tx, tenantId, siteId, token) is null) throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT document_root,runtime_kind,runtime_version,cpu_limit_percent,private_memory_mb,updated_utc FROM website_hosting_settings WHERE site_id=@site";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        await using var reader = await cmd.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token)) throw new InvalidOperationException("Missing hosting settings.");
+        var result = new WebsiteHostingSettings(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetInt32(3), checked((int)reader.GetUInt32(4)), DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    public async Task<(AccountStateResult Result, Guid OperationId)> UpdateSettingsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, WebsiteHostingSettings settings, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (!ValidId(tenantId) || siteId == Guid.Empty || !ValidDocumentRoot(settings.DocumentRoot) ||
+            !ValidRuntime(settings.RuntimeKind, settings.RuntimeVersion) || settings.CpuLimitPercent is < 0 or > 100 ||
+            (settings.PrivateMemoryMb != 0 && settings.PrivateMemoryMb is < 128 or > 32768))
+            throw new ArgumentException("Invalid hosting settings.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, Guid.Empty);
+        if (await LockPrimaryAsync(conn, tx, tenantId, siteId, token) is null) return (AccountStateResult.NotFound, Guid.Empty);
+
+        await using var ready = conn.CreateCommand();
+        ready.Transaction = tx;
+        ready.CommandText = "SELECT j.job_id FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_servers s ON s.server_id=w.server_id JOIN tenant_servers t ON t.server_id=w.server_id AND t.tenant_id=w.tenant_id WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded' AND s.platform='windows' AND s.enabled=1 FOR UPDATE";
+        ready.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        ready.Parameters.AddWithValue("@tenant", tenantId);
+        if (await ready.ExecuteScalarAsync(token) is null) return (AccountStateResult.Conflict, Guid.Empty);
+
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = "UPDATE website_hosting_settings SET document_root=@root,runtime_kind=@runtime,runtime_version=@version,cpu_limit_percent=@cpu,private_memory_mb=@memory,updated_utc=UTC_TIMESTAMP(6) WHERE site_id=@site";
+        update.Parameters.AddWithValue("@root", settings.DocumentRoot);
+        update.Parameters.AddWithValue("@runtime", settings.RuntimeKind);
+        update.Parameters.AddWithValue("@version", (object?)settings.RuntimeVersion ?? DBNull.Value);
+        update.Parameters.AddWithValue("@cpu", settings.CpuLimitPercent);
+        update.Parameters.AddWithValue("@memory", settings.PrivateMemoryMb);
+        update.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        if (await update.ExecuteNonQueryAsync(token) != 1) throw new InvalidOperationException("Missing hosting settings.");
+
+        var operationId = Guid.NewGuid();
+        await using var operation = conn.CreateCommand();
+        operation.Transaction = tx;
+        operation.CommandText = "INSERT INTO website_operations (operation_id,site_id,actor_id,operation_kind,state,idempotency_key,created_utc) VALUES (@id,@site,@actor,'applySettings','queued',@key,UTC_TIMESTAMP(6))";
+        operation.Parameters.AddWithValue("@id", operationId.ToString("D"));
+        operation.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        operation.Parameters.AddWithValue("@actor", accountId.ToString("D"));
+        operation.Parameters.AddWithValue("@key", "settings-" + operationId.ToString("N"));
+        try { await operation.ExecuteNonQueryAsync(token); }
+        catch (MySqlException ex) when (ex.Number == 1062) { return (AccountStateResult.Conflict, Guid.Empty); }
+
+        await using var audit = conn.CreateCommand();
+        audit.Transaction = tx;
+        audit.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,UTC_TIMESTAMP(6),@actor,'website.settings.requested',@site,'success',@operation)";
+        audit.Parameters.AddWithValue("@event", Guid.NewGuid().ToString("D"));
+        audit.Parameters.AddWithValue("@actor", accountId.ToString("D"));
+        audit.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        audit.Parameters.AddWithValue("@operation", operationId.ToString("D"));
+        await audit.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success, operationId);
+    }
+
+    private static bool ValidDocumentRoot(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 240 || Path.IsPathRooted(value) || value.Contains('\\')) return false;
+        if (value == ".") return true;
+        var parts = value.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length is >= 1 and <= 8 && parts.All(p => p is not ("." or "..") && p.Length <= 63 && p.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'));
+    }
+
+    private static bool ValidRuntime(string kind, string? version)
+    {
+        if (kind is "static" or "aspnet48" or "aspnetcore") return version is null;
+        if (kind != "php" || string.IsNullOrWhiteSpace(version) || version.Length > 16 || version[0] == '.' || version[^1] == '.') return false;
+        var parts = version.Split('.');
+        return parts.Length is 2 or 3 && parts.All(p => p.Length is > 0 and <= 3 && p.All(char.IsAsciiDigit));
     }
 
     private static bool ValidId(string? value) => value is {Length: > 0 and <= 128} && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
