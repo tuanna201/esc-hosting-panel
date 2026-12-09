@@ -61,6 +61,21 @@ FOR UPDATE";
         return quota;
     }
 
+    internal static async Task<bool> WithinMeasuredResourceLimitsAsync(MySqlConnection conn,MySqlTransaction tx,HostingQuota quota,CancellationToken token)
+    {
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT
+COALESCE(SUM(u.disk_bytes),0),
+COALESCE(SUM(CASE WHEN u.bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') THEN u.bandwidth_month_bytes ELSE 0 END),0)
+FROM hosting_websites w LEFT JOIN website_resource_usage u ON u.site_id=w.site_id
+WHERE w.subscription_id=@subscription";
+        cmd.Parameters.AddWithValue("@subscription",quota.SubscriptionId.ToString("D"));
+        await using var r=await cmd.ExecuteReaderAsync(token);if(!await r.ReadAsync(token))return true;
+        var disk=Convert.ToUInt64(r.GetValue(0));var bandwidth=Convert.ToUInt64(r.GetValue(1));
+        var diskLimit=checked((ulong)quota.DiskQuotaMb*1024UL*1024UL);
+        var bandwidthLimit=checked((ulong)quota.BandwidthQuotaMbMonth*1024UL*1024UL);
+        return disk<=diskLimit&&bandwidth<=bandwidthLimit;
+    }
+
     internal static async Task<bool> CanAddWebsiteAsync(MySqlConnection conn,MySqlTransaction tx,HostingQuota quota,CancellationToken token)
     {
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
