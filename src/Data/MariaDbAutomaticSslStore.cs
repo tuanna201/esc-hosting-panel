@@ -54,6 +54,8 @@ public sealed class MariaDbAutomaticSslStore(string connectionString)
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, null);
+        var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
+        if(enabled&&quota is not null&&!quota.AllowSsl)return(AccountStateResult.Conflict,null);
 
         string? hostname = null;
         var port = 0;
