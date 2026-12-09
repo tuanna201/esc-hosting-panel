@@ -154,3 +154,164 @@ If rollback itself cannot be verified, the operation becomes
   written to audit logs.
 - Verify restore failure remains `needsAttention` and is never automatically
   replayed.
+
+
+## Scheduled backups
+
+Each website can have one managed schedule:
+
+- scope: `files`, `databases` or `full`
+- cadence: `daily` or `weekly`
+- execution time: UTC
+- retention: 1–90 days
+- enabled/disabled state
+
+There is no second scheduler service on the control plane. When the authenticated
+Windows Agent polls the backup queue, the API first finds due schedules for
+websites assigned to that exact server and enqueues them transactionally.
+
+If the Agent was offline when a schedule became due, the next poll creates one
+backup and advances `next_run_utc` from the current UTC time. It does not
+create a backlog of every missed interval.
+
+A `databases`-only schedule with no ready databases is skipped and advanced
+instead of producing an empty backup set.
+
+## Retention cleanup
+
+Panel:
+
+```text
+ESC_PANEL_LAB_RETENTION=DISPOSABLE_VM_ONLY
+```
+
+Agent:
+
+```text
+ESC_AGENT_LAB_RETENTION=DISPOSABLE_VM_ONLY
+```
+
+Retention cleanup is independent from backup creation. Enabling backup does not
+enable deletion.
+
+The Agent may claim only expired `ready` backups on its own Windows Server and
+only when no restore/export/other active operation exists for that backup.
+
+Cleanup behavior:
+
+- local provider: recursively remove only the generated
+  `<site-id>/<backup-id>` set under the configured backup root;
+- S3 provider: list and delete only objects under the immutable backup-set
+  prefix.
+
+Reparse points are refused for local deletion. Expired cleanup leases are
+recovered back to a retryable state instead of silently leaving the backup in
+`deleting`.
+
+After verified deletion, metadata is retained with state `deleted` for audit
+purposes but is hidden from the normal Backup Manager list.
+
+## Server backup storage
+
+Admin can configure the default storage per Windows Server:
+
+- `local`
+- `s3` (AWS S3 or an S3-compatible endpoint)
+
+Only non-secret connection metadata is stored in MariaDB:
+
+- provider
+- HTTPS endpoint, if using a compatible service
+- region
+- bucket
+- object prefix
+
+S3 credentials exist only in the Windows Agent environment:
+
+```text
+ESC_BACKUP_S3_ACCESS_KEY=<access key>
+ESC_BACKUP_S3_SECRET_KEY=<secret key>
+ESC_BACKUP_S3_SESSION_TOKEN=<optional temporary session token>
+```
+
+For a custom endpoint, HTTPS is required. Plain HTTP is accepted only for a
+loopback endpoint in the disposable lab.
+
+Every backup snapshots its storage provider/endpoint/region/bucket/prefix when
+it is created. Changing the server default later does not change where an older
+backup is restored/exported from.
+
+For S3 backups, the Agent:
+
+1. creates and verifies artifacts locally;
+2. computes SHA-256 locally;
+3. uploads each artifact;
+4. writes a manifest containing the final object keys;
+5. uploads the manifest last;
+6. removes the local staging set only after all uploads succeed.
+
+Restore/export downloads S3 objects to an administrator-controlled cache and
+recomputes SHA-256 before using them. S3 ETag is never treated as the backup
+integrity hash.
+
+If remote publication fails after some objects were uploaded, the Agent makes a
+best-effort deletion of the generated backup-set prefix and reports the backup
+as failed/needsAttention.
+
+## Portable export and browser download
+
+Panel:
+
+```text
+ESC_PANEL_LAB_EXPORT=DISPOSABLE_VM_ONLY
+ESC_PANEL_LAB_EXPORT_ROOT=C:\...\panel-export-cache
+```
+
+Agent:
+
+```text
+ESC_AGENT_LAB_EXPORT=DISPOSABLE_VM_ONLY
+```
+
+Export builds a portable `.escbackup.zip` containing:
+
+- `manifest.json`
+- `export.json`
+- verified file/database artifacts under `artifacts/`
+
+Before packaging, the Agent materializes every local/S3 artifact and verifies
+its stored size and SHA-256. The completed export is streamed to the panel over
+the authenticated mTLS Agent channel; it is not buffered in MariaDB.
+
+Exports expire after one hour.
+
+Large browser downloads do not use `fetch().blob()`. An authenticated user
+first requests a random 256-bit download ticket. The ticket:
+
+- is stored only as a SHA-256 hash;
+- expires after five minutes;
+- is consumed on first download;
+- authorizes only the exact site/backup/export.
+
+The browser then downloads through the normal file response with HTTP range
+support, so the entire backup does not have to reside in browser memory.
+
+## Additional QA checks
+
+- Daily and weekly schedules calculate the next UTC run correctly.
+- An Agent for server A cannot enqueue a due schedule for server B.
+- Offline schedule recovery creates one run, not a large missed-run backlog.
+- Retention cannot delete a backup while restore/export is queued or leased.
+- Expired retention lease is recoverable.
+- Local retention refuses reparse points.
+- S3 backup stores artifact keys under only the configured prefix.
+- S3 credentials never appear in MariaDB, API responses, UI or audit records.
+- Rotate S3 credentials and confirm old backup metadata remains unchanged while
+  restore uses the current Agent credentials.
+- Interrupt S3 upload and confirm partial generated prefix cleanup is attempted.
+- Export from both local and S3 storage produces the same portable structure.
+- Tamper with an object before export and confirm SHA-256 verification fails.
+- Export Agent failure moves the export operation to `needsAttention`
+  immediately instead of waiting for lease expiry.
+- Download ticket cannot be reused and expires after five minutes.
+- Browser download supports range requests for a large export.
