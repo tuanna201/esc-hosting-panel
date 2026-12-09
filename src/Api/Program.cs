@@ -28,6 +28,7 @@ MariaDbPrincipalStore? principals = null;
 MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
+MariaDbJobRecoveryStore? recovery = null;
 SessionTokenService? tokens = null;
 MariaDbSessionStore? sessions = null;
 MariaDbTotpStore? totp = null;
@@ -69,6 +70,7 @@ if (experimentalAuth)
     audit = new MariaDbAuditStore(db);
     telemetry = new MariaDbTelemetryStore(db);
     jobs = new MariaDbJobQueue(db);
+    recovery = new MariaDbJobRecoveryStore(db);
 }
 var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
 MariaDbAgentStore? agents = null;
@@ -319,6 +321,15 @@ if (experimentalAuth)
         if (request.Enabled.Value && !agentMtls) return Results.Conflict();
         try { return ServerStateResponse(await windowsServers!.SetEnabledAsync(session.AccountId, session.SessionId, serverId, request.Enabled.Value, token)); }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/admin/jobs/recover-expired", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await recovery!.QuarantineExpiredAsync(session.AccountId, session.SessionId, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
     });
     app.MapGet("/api/v1/admin/servers", async (HttpContext context, CancellationToken token) =>
     {
