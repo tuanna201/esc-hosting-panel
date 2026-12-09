@@ -1545,9 +1545,6 @@ if (agentMtls)
             ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
 }
-if (agentMtls && config["ESC_PANEL_LAB_STDIN_SHUTDOWN"] == "1")
-    _ = Task.Run(async () => { await Console.In.ReadLineAsync(); app.Lifetime.StopApplication(); });
-app.Run();
 var configuredMemberWebhookKey = memberWebhookKey;
 if (experimentalAuth && configuredMemberWebhookKey is not null && memberIntegration is not null)
 {
@@ -1614,6 +1611,9 @@ if (experimentalAuth && configuredMemberWebhookKey is not null && memberIntegrat
     });
 }
 
+if (agentMtls && config["ESC_PANEL_LAB_STDIN_SHUTDOWN"] == "1")
+    _ = Task.Run(async () => { await Console.In.ReadLineAsync(); app.Lifetime.StopApplication(); });
+app.Run();
 async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token)
 {
     var authorization = context.Request.Headers.Authorization.ToString();
