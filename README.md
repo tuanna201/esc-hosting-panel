@@ -1,6 +1,6 @@
 # ESC Hosting Panel — Windows Edition 0.1.0 Alpha
 
-Project độc lập đang phát triển. **Chưa phải bản hosting panel hoàn chỉnh và không dùng production.** Các thao tác IIS có ghi chỉ được xây dựng cho VM thử nghiệm và chưa nối với worker hoặc API. Không có công việc nào tự tạo website hiện nay.
+Project độc lập đang phát triển. **Chưa phải bản hosting panel hoàn chỉnh và không dùng production.** Có luồng API đến agent tạo website trong cấu hình lab đặc biệt, đã thử trên VM; mặc định các thao tác IIS có ghi bị tắt.
 
 ## Tình trạng
 
@@ -9,9 +9,9 @@ Project độc lập đang phát triển. **Chưa phải bản hosting panel ho�
 | API, Vue 3 | Build được; giao diện Việt/Anh, kiểm tra dữ liệu, dashboard máy chạy API, dashboard agent lab chỉ dành cho quản trị viên và giao diện công việc. API mặc định chỉ chấp nhận loopback. |
 | Tài khoản và RBAC | Có đăng nhập/JWT và quyền tenant **thử nghiệm, mặc định tắt**. Có kiểm thử tài khoản vô hiệu hóa, tenant khác và giới hạn đăng nhập theo tiến trình. Chưa có bootstrap an toàn, MFA, lockout bền vững, quản lý/thu hồi phiên riêng lẻ hay bảo vệ production. |
 | MariaDB và audit | Có migration runner thử nghiệm kiểm tra thứ tự, checksum và bước bị gián đoạn; có audit và hàng đợi. Đã thử trên MariaDB portable localhost. Chưa có nâng cấp production, chính sách phân quyền DB triển khai hay bảo vệ audit bất biến hoàn chỉnh. |
-| Hàng đợi | Kiểm tra tenant và máy chủ được gán, idempotency, audit giao dịch và lease độc quyền. Agent lab chỉ nhận schema công việc phiên bản 1; lease hết hạn không tự thực thi lại. Chưa có cơ chế khôi phục sự cố hay worker thực thi IIS. |
-| Agent / mTLS | Có kiểm kê IIS chỉ đọc và kênh mTLS **test-only** ràng buộc localhost và database test; đã thử handshake, gửi CPU/RAM/ổ đĩa/trạng thái W3SVC/WAS và worker dưới console host. Worker chỉ đánh dấu việc cần kiểm tra. Chưa kiểm thử Windows Service/LocalService trên VM, chưa có thu hồi/luân chuyển certificate hoặc kết nối từ xa. |
-| IIS / NTFS | Trên VM Windows Server 2016, đã kiểm thử tạo pool, thư mục ACL riêng và site dừng rồi hoàn tác; xác nhận các tài nguyên thử đã được dọn. Chưa nối worker, chưa kiểm thử cách ly giữa các tài khoản thực, chưa hoàn thiện sửa/xóa website, HTTPS binding hay journal phục hồi crash. |
+| Hàng đợi | Kiểm tra tenant và máy chủ được gán, idempotency, audit giao dịch và lease độc quyền. Agent lab chỉ nhận schema công việc phiên bản 1; lease hết hạn không tự thực thi lại. Nhánh worker thực thi IIS chỉ bật trong lab; khôi phục sự cố tự động chưa hoàn chỉnh. |
+| Agent / mTLS | Có kiểm kê IIS chỉ đọc và kênh mTLS **test-only** ràng buộc localhost và database test; đã thử handshake, gửi CPU/RAM/ổ đĩa/trạng thái W3SVC/WAS và worker dưới console host. Worker mặc định chỉ đánh dấu việc cần kiểm tra; nhánh tạo IIS lab đã thử bằng console. MSI service LocalService đã thử cài, chạy và gỡ; chưa thử mTLS dưới service, thu hồi/luân chuyển certificate hoặc kết nối từ xa. |
+| IIS / NTFS | Trên VM Windows Server 2016, luồng lab API-agent đã tạo pool, thư mục ACL và site; kiểm tra HTTP 200 và dọn tài nguyên thành công. Có journal và giữ tài nguyên khi trạng thái không chắc chắn; chưa kiểm thử cách ly giữa tenant thực, sửa/xóa website hoàn chỉnh, HTTPS binding hoặc phục hồi tự động sau crash. |
 | SQL Server | Adapter lab chưa nối worker/API. Trên SQL Server 2017 của VM Windows Server 2016 đã tạo database/login, xác thực TLS, kiểm tra đăng nhập, vai trò và đọc/ghi rồi dọn thủ công tài nguyên thử. Chưa có quản lý secret hoặc rollback tự động; provisioning qua panel chưa hoạt động. |
 | Installer | Trên VM Windows Server 2016 đã kiểm thử chốt lab, cài MSI, khởi động/dừng service LocalService và gỡ; không bao gồm cài API/MariaDB, không có kiểm tra runtime đầy đủ hay chữ ký số. |
 | Linux / member.esc.vn | Mới chuẩn bị hợp đồng hàng đợi có platform, server và phiên bản; chưa có Linux agent hay tích hợp billing. |
@@ -63,7 +63,7 @@ Trong lab, agent có thể gửi snapshot CPU/RAM/ổ đĩa và W3SVC/WAS qua mT
 
 Workflow `.github/workflows/windows-tests.yml` chuẩn bị kiểm thử cục bộ trên GitHub-hosted Windows 2022 và 2025 khi repository được đưa lên GitHub. Workflow chưa chạy trong phiên này, không kiểm tra IIS ghi, MariaDB/mTLS tích hợp hay Windows Server 2016/2019; không suy ra tương thích từ cấu hình workflow.
 
-Các bước nội bộ dừng/khởi động site và thay binding HTTP trên site dừng đã được viết và build nhưng chưa được gọi từ API/worker hoặc kiểm thử IIS thật. Chưa có chức năng xóa site hoàn chỉnh. Thay binding chỉ chấp nhận cấu hình dự kiến; lỗi commit không rõ kết quả cần kiểm tra thủ công.
+Các bước dừng/khởi động site đã được kiểm thử trong luồng lab trên IIS thật. Thay binding HTTP trên site dừng đã được viết và build nhưng chưa kiểm thử IIS thật. Chưa có chức năng xóa site hoàn chỉnh. Thay binding chỉ chấp nhận cấu hình dự kiến; lỗi commit không rõ kết quả cần kiểm tra thủ công.
 
 `installer/Build-AgentMsi.ps1` build MSI riêng cho agent lab bằng WiX 5.0.2 đã cài trong workspace. MSI yêu cầu xác nhận `ESCLAB=1` và Windows Server khi cài mới; điều kiện này không chứng minh máy là VM. Trên VM Windows Server 2016, cài không có `ESCLAB=1` đã bị từ chối; cài có xác nhận, chạy/dừng service bằng LocalService và gỡ đều thành công. Chưa kiểm thử mTLS hoặc khóa certificate dưới service. MSI chưa ký số và không phải installer sản phẩm hoàn chỉnh.
 
