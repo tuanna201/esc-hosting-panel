@@ -91,13 +91,14 @@ VALUES(@event,@service,@tenant,@product,@hash,@state,UTC_TIMESTAMP(6),'processin
         Guid subscriptionId;string? current=null;
         await using(var subscription=conn.CreateCommand())
         {
-            subscription.Transaction=tx;subscription.CommandText=@"SELECT subscription_id,tenant_id,status FROM hosting_subscriptions
+            subscription.Transaction=tx;subscription.CommandText=@"SELECT subscription_id,tenant_id,status,quota_state FROM hosting_subscriptions
 WHERE external_source='member.esc.vn' AND external_service_id=@service FOR UPDATE";subscription.Parameters.AddWithValue("@service",request.ServiceId);
             await using var r=await subscription.ExecuteReaderAsync(token);
             if(await r.ReadAsync(token))
             {
                 if(!string.Equals(r.GetString(1),request.TenantId,StringComparison.Ordinal))throw new MemberEventConflictException();
                 subscriptionId=Guid.Parse(r.GetString(0));current=r.GetString(2);
+                if(request.DesiredState=="active"&&r.GetString(3)!="normal")throw new InvalidOperationException("Subscription quota hold.");
             }
             else subscriptionId=Guid.NewGuid();
         }
