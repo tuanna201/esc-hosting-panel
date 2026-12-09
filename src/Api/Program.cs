@@ -18,6 +18,7 @@ builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 
 builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddFixedWindowLimiter("local-login", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
+    options.AddFixedWindowLimiter("partner-api", limiter => { limiter.PermitLimit = 120; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
 });
 var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
@@ -48,6 +49,7 @@ MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
 MariaDbWebsiteUsageStore? websiteUsage = null;
 MariaDbMemberIntegrationStore? memberIntegration = null;
+MariaDbPartnerApiStore? partnerApi = null;
 byte[]? memberWebhookKey = null;
 if (experimentalAuth)
 {
@@ -180,6 +182,7 @@ if (experimentalAuth)
     servicePlans = new MariaDbServicePlanStore(db);
     websiteUsage = new MariaDbWebsiteUsageStore(db);
     memberIntegration = new MariaDbMemberIntegrationStore(db);
+    partnerApi = new MariaDbPartnerApiStore(db);
     if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
     {
         builder.Services.AddSingleton(backupAutomation);
@@ -1013,6 +1016,35 @@ if (experimentalAuth)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    app.MapGet("/api/v1/admin/partner-clients", async (string? tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{var result=await partnerApi!.ListClientsAsync(session.AccountId,session.SessionId,tenantId,token);return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPost("/api/v1/admin/partner-clients", async (PartnerApiClientCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        try
+        {
+            var result=await partnerApi!.CreateClientAsync(session.AccountId,session.SessionId,request.TenantId,request.Name,request.Scopes,request.ExpiresUtc,token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new{clientId=result.Created!.ClientId,apiKey=result.Created.ApiKey},statusCode:StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPut("/api/v1/admin/partner-clients/{clientId:guid}/enabled", async (Guid clientId, PartnerApiClientStateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await partnerApi!.SetEnabledAsync(session.AccountId,session.SessionId,clientId,request.Enabled,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/admin/integrations/member/products", async (HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
@@ -1545,6 +1577,51 @@ if (agentMtls)
             ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
 }
+if (experimentalAuth && partnerApi is not null)
+{
+    app.MapGet("/partner/v1/me", async (HttpContext context, CancellationToken token) =>
+    {
+        var principal=await PartnerPrincipal(context,token);return principal is null?Results.Unauthorized():Results.Ok(new{clientId=principal.ClientId,tenantId=principal.TenantId,name=principal.ClientName,scopes=principal.Scopes});
+    }).RequireRateLimiting("partner-api");
+
+    app.MapGet("/partner/v1/subscriptions", async (HttpContext context, CancellationToken token) =>
+    {
+        var principal=await PartnerPrincipal(context,token);if(principal is null)return Results.Unauthorized();
+        try{return Results.Ok(await partnerApi.ListSubscriptionsAsync(principal,token));}
+        catch(PartnerScopeException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+    }).RequireRateLimiting("partner-api");
+
+    app.MapGet("/partner/v1/websites", async (HttpContext context, CancellationToken token) =>
+    {
+        var principal=await PartnerPrincipal(context,token);if(principal is null)return Results.Unauthorized();
+        try{return Results.Ok(await partnerApi.ListWebsitesAsync(principal,token));}
+        catch(PartnerScopeException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+    }).RequireRateLimiting("partner-api");
+
+    app.MapPost("/partner/v1/websites", async (PartnerWebsiteCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var principal=await PartnerPrincipal(context,token);if(principal is null)return Results.Unauthorized();
+        try
+        {
+            MariaDbPartnerApiStore.RequireScope(principal,"hosting.write");
+            var suppliedKey=context.Request.Headers["Idempotency-Key"].ToString();
+            if(string.IsNullOrWhiteSpace(suppliedKey)||suppliedKey.Length>128||suppliedKey.Any(char.IsControl))return Results.BadRequest(new{code="idempotency_key_required"});
+            var hash=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(suppliedKey)));
+            var idempotency="p-"+principal.ClientId.ToString("N")+"-"+hash;
+            var queue=new QueueSiteRequest(principal.TenantId,"partner:"+principal.ClientId.ToString("N"),request.ServerId??"","windows",idempotency,new SiteRequest(request.Name,request.Hostname,request.Port),request.SubscriptionId);
+            var created=await jobs!.EnqueuePartnerWebsiteAsync(queue,token);
+            return Results.Json(new{siteId=created.JobId,jobId=created.JobId,existing=created.Existing},statusCode:created.Existing?StatusCodes.Status200OK:StatusCodes.Status202Accepted);
+        }
+        catch(PartnerScopeException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+        catch(SubscriptionUnavailableException){return Results.Conflict(new{code="subscription_unavailable"});}
+        catch(SubscriptionQuotaExceededException){return Results.Conflict(new{code="subscription_quota_exceeded"});}
+        catch(ServerNotAssignedException){return Results.Conflict(new{code="server_not_assigned"});}
+        catch(WebsiteConflictException){return Results.Conflict(new{code="website_conflict"});}
+        catch(IdempotencyConflictException){return Results.Conflict(new{code="idempotency_conflict"});}
+        catch(ArgumentException){return Results.BadRequest();}
+    }).RequireRateLimiting("partner-api");
+}
+
 var configuredMemberWebhookKey = memberWebhookKey;
 if (experimentalAuth && configuredMemberWebhookKey is not null && memberIntegration is not null)
 {
@@ -1620,6 +1697,12 @@ async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationTok
     var session = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.ValidateSession(authorization[7..]) : null;
     return session is not null && await sessions!.IsActiveAsync(session.AccountId, session.SessionId, token) ? session : null;
 }
+async Task<PartnerApiPrincipal?> PartnerPrincipal(HttpContext context,CancellationToken token)
+{
+    var authorization=context.Request.Headers.Authorization.ToString();
+    if(!authorization.StartsWith("Bearer escp_",StringComparison.Ordinal))return null;
+    return await partnerApi!.AuthenticateAsync(authorization[7..],token);
+}
 async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken token)
 {
     if (!context.Request.IsHttps || context.Connection.LocalPort != 18576) return null;
@@ -1681,6 +1764,9 @@ public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record PartnerApiClientCreateRequest(string? TenantId,string? Name,IReadOnlyList<string>? Scopes,DateTime? ExpiresUtc);
+public record PartnerApiClientStateRequest(bool Enabled);
+public record PartnerWebsiteCreateRequest(Guid SubscriptionId,string? ServerId,string? Name,string? Hostname,int Port=80);
 public record MemberProductMapRequest(string? ProductId, Guid PlanId, bool Enabled);
 public record MemberServiceSyncRequest(string? EventId,string? ServiceId,string? ProductId,string? TenantId,string? DisplayName,string? State,string? ServerId,string? SiteName,string? Hostname,int Port=80);
 public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,bool Enabled,int MaxWebsites,int MaxDomainsPerSite,int MaxDatabasesPerSite,int MaxBackupSetsPerSite,int MaxScheduledTasksPerSite,int MaxTransferAccountsPerSite,int DiskQuotaMb,int BandwidthQuotaMbMonth,int DatabaseQuotaMb,int BackupRetentionDays,int CpuLimitPercent,int PrivateMemoryMb,bool AllowPhp,bool AllowAspnet,bool AllowSsl)
