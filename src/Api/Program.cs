@@ -322,6 +322,19 @@ if (experimentalAuth)
         try { return ServerStateResponse(await windowsServers!.SetEnabledAsync(session.AccountId, session.SessionId, serverId, request.Enabled.Value, token)); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/admin/audit", async (string? action, string? outcome, int? limit, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var events = await audit!.ListAsync(session.AccountId, session.SessionId, action, outcome, limit ?? 100, token);
+            if (events is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Ok(events);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapPost("/api/v1/admin/jobs/recover-expired", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
