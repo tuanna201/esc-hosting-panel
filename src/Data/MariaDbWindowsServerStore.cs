@@ -1,0 +1,121 @@
+using MySqlConnector;
+
+namespace Esc.Panel.Data;
+
+public sealed record WindowsServerSummary(string ServerId, bool Enabled, bool CertificateAssigned);
+public sealed class MariaDbWindowsServerStore(string connectionString)
+{
+    // A registry entry is not an enrolled agent. New entries start disabled.
+    public async Task<IReadOnlyList<WindowsServerSummary>?> ListAsync(Guid actor, Guid session, string? tenantId = null, CancellationToken token = default)
+    {
+        if (tenantId is not null && !ValidId(tenantId)) throw new ArgumentException("Invalid tenant ID.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actor, session, token)) return null;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = tenantId is null
+            ? "SELECT server_id,enabled,agent_cert_sha256 IS NOT NULL FROM hosting_servers WHERE platform='windows' ORDER BY server_id LIMIT 200"
+            : "SELECT s.server_id,s.enabled,s.agent_cert_sha256 IS NOT NULL FROM hosting_servers s JOIN tenant_servers t ON t.server_id=s.server_id WHERE s.platform='windows' AND t.tenant_id=@tenant ORDER BY s.server_id LIMIT 200";
+        if (tenantId is not null) cmd.Parameters.AddWithValue("@tenant", tenantId);
+        var result = new List<WindowsServerSummary>();
+        await using (var rows = await cmd.ExecuteReaderAsync(token))
+            while (await rows.ReadAsync(token))
+                result.Add(new(rows.GetString(0), rows.GetBoolean(1), rows.GetBoolean(2)));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    public async Task<AccountStateResult> RegisterAsync(Guid actor, Guid session, string? serverId, CancellationToken token = default)
+    {
+        if (!ValidId(serverId)) throw new ArgumentException("Invalid server ID.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actor, session, token)) return AccountStateResult.Forbidden;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "INSERT INTO hosting_servers (server_id,platform,enabled) VALUES (@server,'windows',0)";
+        cmd.Parameters.AddWithValue("@server", serverId);
+        try { await cmd.ExecuteNonQueryAsync(token); }
+        catch (MySqlException ex) when (ex.Number == 1062) { return AccountStateResult.Conflict; }
+        await AuditAsync(conn, tx, actor, serverId!, "server.register", Guid.NewGuid(), token);
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
+    }
+
+    public async Task<AccountStateResult> SetAssignmentAsync(Guid actor, Guid session, string tenantId, string serverId, bool assigned, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || !ValidId(serverId)) throw new ArgumentException("Invalid assignment.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actor, session, token)) return AccountStateResult.Forbidden;
+        await using var server = conn.CreateCommand();
+        server.Transaction = tx;
+        server.CommandText = "SELECT server_id FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";
+        server.Parameters.AddWithValue("@server", serverId);
+        if (await server.ExecuteScalarAsync(token) is null) return AccountStateResult.NotFound;
+        await using var tenant = conn.CreateCommand();
+        tenant.Transaction = tx;
+        tenant.CommandText = "SELECT tenant_id FROM panel_tenants WHERE tenant_id=@tenant FOR UPDATE";
+        tenant.Parameters.AddWithValue("@tenant", tenantId);
+        if (await tenant.ExecuteScalarAsync(token) is null) return AccountStateResult.NotFound;
+        // Do not detach a server with any recorded provisioning job until
+        // migration/reconciliation can prove that its resources are safe to detach.
+        if (!assigned)
+        {
+            await using var check = conn.CreateCommand();
+            check.Transaction = tx;
+            check.CommandText = "SELECT job_id FROM provisioning_jobs WHERE server_id=@server AND tenant_id=@tenant LIMIT 1 FOR UPDATE";
+            check.Parameters.AddWithValue("@server", serverId);
+            check.Parameters.AddWithValue("@tenant", tenantId);
+            if (await check.ExecuteScalarAsync(token) is not null) return AccountStateResult.Conflict;
+        }
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = assigned
+            ? "INSERT INTO tenant_servers (tenant_id,server_id) VALUES (@tenant,@server) ON DUPLICATE KEY UPDATE server_id=VALUES(server_id)"
+            : "DELETE FROM tenant_servers WHERE tenant_id=@tenant AND server_id=@server";
+        cmd.Parameters.AddWithValue("@tenant", tenantId);
+        cmd.Parameters.AddWithValue("@server", serverId);
+        await cmd.ExecuteNonQueryAsync(token);
+        var correlation = Guid.NewGuid();
+        await AuditAsync(conn, tx, actor, serverId, assigned ? "server.tenant.assign" : "server.tenant.remove", correlation, token);
+        await AuditAsync(conn, tx, actor, tenantId, assigned ? "tenant.server.assign" : "tenant.server.remove", correlation, token);
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
+    }
+
+    private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+
+    private static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid actor, Guid session, CancellationToken token)
+    {
+        if (actor == Guid.Empty || session == Guid.Empty) return false;
+        await using var account = conn.CreateCommand();
+        account.Transaction = tx;
+        account.CommandText = "SELECT account_id FROM panel_accounts WHERE account_id=@actor AND enabled=1 AND role_name='Admin' FOR UPDATE";
+        account.Parameters.AddWithValue("@actor", actor.ToString("D"));
+        if (await account.ExecuteScalarAsync(token) is null) return false;
+        await using var active = conn.CreateCommand();
+        active.Transaction = tx;
+        active.CommandText = "SELECT session_id FROM panel_sessions WHERE account_id=@actor AND session_id=@session AND revoked_utc IS NULL AND expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";
+        active.Parameters.AddWithValue("@actor", actor.ToString("D"));
+        active.Parameters.AddWithValue("@session", session.ToString("D"));
+        return await active.ExecuteScalarAsync(token) is not null;
+    }
+
+    private static async Task AuditAsync(MySqlConnection conn, MySqlTransaction tx, Guid actor, string target, string action, Guid correlation, CancellationToken token)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@id,UTC_TIMESTAMP(6),@actor,@action,@target,'success',@correlation)";
+        cmd.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("D"));
+        cmd.Parameters.AddWithValue("@actor", actor.ToString("D"));
+        cmd.Parameters.AddWithValue("@action", action);
+        cmd.Parameters.AddWithValue("@target", target);
+        cmd.Parameters.AddWithValue("@correlation", correlation.ToString("D"));
+        await cmd.ExecuteNonQueryAsync(token);
+    }
+}
