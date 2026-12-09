@@ -45,6 +45,13 @@ public sealed class MariaDbServicePlanStore(string connectionString)
         await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return AccountStateResult.Forbidden;
         await using(var exists=conn.CreateCommand()){exists.Transaction=tx;exists.CommandText="SELECT plan_id FROM hosting_service_plans WHERE plan_id=@id FOR UPDATE";exists.Parameters.AddWithValue("@id",planId.ToString("D"));if(await exists.ExecuteScalarAsync(token) is null)return AccountStateResult.NotFound;}
+        if(!enabled)
+        {
+            await using var active=conn.CreateCommand();active.Transaction=tx;
+            active.CommandText="SELECT COUNT(*) FROM hosting_subscriptions WHERE plan_id=@plan AND status='active' AND starts_utc<=UTC_TIMESTAMP(6) AND (ends_utc IS NULL OR ends_utc>UTC_TIMESTAMP(6))";
+            active.Parameters.AddWithValue("@plan",planId.ToString("D"));
+            if(Convert.ToInt64(await active.ExecuteScalarAsync(token))!=0)return AccountStateResult.Conflict;
+        }
         await InsertOrUpdatePlanAsync(conn,tx,planId,code!,name!,limits,enabled,true,token);
         await AuditAsync(conn,tx,accountId,"hosting.plan.update",planId.ToString("D"),planId,token);await tx.CommitAsync(token);return AccountStateResult.Success;
     }
@@ -86,11 +93,15 @@ VALUES(@id,@tenant,@plan,@name,'active',@source,@service,UTC_TIMESTAMP(6),@ends,
         await using(var select=conn.CreateCommand())
         {
             select.Transaction=tx;
-            select.CommandText="SELECT status FROM hosting_subscriptions WHERE subscription_id=@id FOR UPDATE";
+            select.CommandText=@"SELECT s.status,
+CASE WHEN p.enabled=1 AND s.starts_utc<=UTC_TIMESTAMP(6) AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END
+FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
+WHERE s.subscription_id=@id FOR UPDATE";
             select.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
-            var value=await select.ExecuteScalarAsync(token) as string;
-            if(value is null)return AccountStateResult.NotFound;
-            current=value;
+            await using var r=await select.ExecuteReaderAsync(token);
+            if(!await r.ReadAsync(token))return AccountStateResult.NotFound;
+            current=r.GetString(0);
+            if(status=="active"&&!r.GetBoolean(1))return AccountStateResult.Conflict;
         }
         if(current=="cancelled"&&status!="cancelled")return AccountStateResult.Conflict;
         if(current==status){await tx.CommitAsync(token);return AccountStateResult.Success;}
