@@ -81,6 +81,14 @@ FOR UPDATE";
         if (await policy.ExecuteNonQueryAsync(token) != 1) throw new InvalidOperationException("Missing SSL policy.");
 
         Guid? orderId = null;
+        if (!enabled)
+        {
+            await using var cancel = conn.CreateCommand();
+            cancel.Transaction = tx;
+            cancel.CommandText = "UPDATE website_ssl_orders SET state='cancelled',lease_token=NULL,lease_until_utc=NULL,challenge_token=NULL,key_authorization=NULL,last_error_code=NULL,updated_utc=UTC_TIMESTAMP(6) WHERE site_id=@site AND state IN ('queued','validating','finalizing','installing')";
+            cancel.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await cancel.ExecuteNonQueryAsync(token);
+        }
         if (enabled)
         {
             await using var existing = conn.CreateCommand();
@@ -239,7 +247,7 @@ WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','fina
 JOIN hosting_websites w ON w.site_id=o.site_id
 SET o.state='failed',o.lease_token=NULL,o.lease_until_utc=NULL,o.challenge_token=NULL,o.key_authorization=NULL,
     o.last_error_code=@error,o.updated_utc=UTC_TIMESTAMP(6)
-WHERE o.order_id=@id AND o.lease_token=@lease AND w.server_id=@server";
+WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','finalizing','installing') AND w.server_id=@server";
         update.Parameters.AddWithValue("@error", errorCode);
         update.Parameters.AddWithValue("@id", orderId.ToString("D"));
         update.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
