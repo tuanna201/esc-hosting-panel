@@ -90,12 +90,28 @@ internal static class IisHostingSettingsAction
 
     private static void ValidateBindings(Site site, HashSet<string> expected)
     {
-        if (site.Bindings.Count != expected.Count) throw new InvalidOperationException("Binding count differs.");
         var remaining = new HashSet<string>(expected, StringComparer.OrdinalIgnoreCase);
+        var expectedHosts = expected.Select(x => x[(x.LastIndexOf(':') + 1)..]).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var binding in site.Bindings)
-            if (!string.Equals(binding.Protocol, "http", StringComparison.OrdinalIgnoreCase) || !remaining.Remove(binding.BindingInformation))
-                throw new InvalidOperationException("Unexpected IIS binding.");
-        if (remaining.Count != 0) throw new InvalidOperationException("Missing IIS binding.");
+        {
+            if (string.Equals(binding.Protocol, "http", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!remaining.Remove(binding.BindingInformation)) throw new InvalidOperationException("Unexpected HTTP binding.");
+                continue;
+            }
+            if (string.Equals(binding.Protocol, "https", StringComparison.OrdinalIgnoreCase))
+            {
+                const string prefix = "*:443:";
+                if (!binding.BindingInformation.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+                    !expectedHosts.Contains(binding.BindingInformation[prefix.Length..]) ||
+                    binding.SslFlags != SslFlags.Sni || binding.CertificateHash is not { Length: > 0 } ||
+                    !string.Equals(binding.CertificateStoreName, "My", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Unexpected HTTPS SNI binding.");
+                continue;
+            }
+            throw new InvalidOperationException("Unexpected IIS binding protocol.");
+        }
+        if (remaining.Count != 0) throw new InvalidOperationException("Missing HTTP IIS binding.");
     }
 
     private static string ResolveDocumentRoot(string root, string relative)
