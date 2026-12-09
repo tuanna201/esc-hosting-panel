@@ -5,6 +5,7 @@ namespace Esc.Panel.Data;
 public sealed record WebsiteSslPolicy(string Mode, string Provider, int RenewBeforeDays, DateTime UpdatedUtc);
 public sealed record WebsiteSslOrder(Guid OrderId, string Hostname, string Provider, string State, DateTime CreatedUtc, DateTime UpdatedUtc, DateTime? NotAfterUtc, string? CertificateSha256, string? LastErrorCode);
 public sealed record WebsiteSslView(WebsiteSslPolicy Policy, IReadOnlyList<WebsiteSslOrder> Orders);
+public sealed record AcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, DateTime ExpiresUtc);
 
 public sealed class MariaDbAutomaticSslStore(string connectionString)
 {
@@ -111,6 +112,72 @@ FOR UPDATE";
         await audit.ExecuteNonQueryAsync(token);
         await tx.CommitAsync(token);
         return (AccountStateResult.Success, orderId);
+    }
+
+    public async Task<AcmeOrderLease?> TryClaimOrderAsync(CancellationToken token = default)
+    {
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        Guid orderId, siteId;
+        string hostname, provider;
+        await using (var select = conn.CreateCommand())
+        {
+            select.Transaction = tx;
+            select.CommandText = "SELECT order_id,site_id,hostname,provider FROM website_ssl_orders WHERE state='queued' AND (lease_until_utc IS NULL OR lease_until_utc<=UTC_TIMESTAMP(6)) ORDER BY created_utc,order_id LIMIT 1 FOR UPDATE SKIP LOCKED";
+            await using var reader = await select.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return null;
+            orderId = Guid.Parse(reader.GetString(0));
+            siteId = Guid.Parse(reader.GetString(1));
+            hostname = reader.GetString(2);
+            provider = reader.GetString(3);
+        }
+        var lease = Guid.NewGuid();
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = "UPDATE website_ssl_orders SET state='validating',lease_token=@lease,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 10 MINUTE),updated_utc=UTC_TIMESTAMP(6),last_error_code=NULL WHERE order_id=@id AND state='queued'";
+        update.Parameters.AddWithValue("@lease", lease.ToString("D"));
+        update.Parameters.AddWithValue("@id", orderId.ToString("D"));
+        if (await update.ExecuteNonQueryAsync(token) != 1) return null;
+        await using var expiry = conn.CreateCommand();
+        expiry.Transaction = tx;
+        expiry.CommandText = "SELECT lease_until_utc FROM website_ssl_orders WHERE order_id=@id";
+        expiry.Parameters.AddWithValue("@id", orderId.ToString("D"));
+        var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing SSL lease expiry.")), DateTimeKind.Utc);
+        await tx.CommitAsync(token);
+        return new(orderId, lease, siteId, hostname, provider, expires);
+    }
+
+    public async Task<bool> SaveChallengeAsync(Guid orderId, Guid leaseToken, string orderUrl, string challengeToken, string keyAuthorization, CancellationToken token = default)
+    {
+        if (orderId == Guid.Empty || leaseToken == Guid.Empty || string.IsNullOrWhiteSpace(orderUrl) || orderUrl.Length > 1024 ||
+            string.IsNullOrWhiteSpace(challengeToken) || challengeToken.Length > 256 || challengeToken.Any(char.IsControl) ||
+            string.IsNullOrWhiteSpace(keyAuthorization) || keyAuthorization.Length > 1024 || keyAuthorization.Any(char.IsControl))
+            throw new ArgumentException("Invalid ACME challenge.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE website_ssl_orders SET acme_order_url=@url,challenge_token=@challenge,key_authorization=@auth,updated_utc=UTC_TIMESTAMP(6) WHERE order_id=@id AND state='validating' AND lease_token=@lease AND lease_until_utc>UTC_TIMESTAMP(6)";
+        cmd.Parameters.AddWithValue("@url", orderUrl);
+        cmd.Parameters.AddWithValue("@challenge", challengeToken);
+        cmd.Parameters.AddWithValue("@auth", keyAuthorization);
+        cmd.Parameters.AddWithValue("@id", orderId.ToString("D"));
+        cmd.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
+        return await cmd.ExecuteNonQueryAsync(token) == 1;
+    }
+
+    public async Task<bool> FailOrderAsync(Guid orderId, Guid leaseToken, string errorCode, CancellationToken token = default)
+    {
+        if (orderId == Guid.Empty || leaseToken == Guid.Empty || string.IsNullOrWhiteSpace(errorCode) || errorCode.Length > 64 ||
+            !errorCode.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) throw new ArgumentException("Invalid ACME failure.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE website_ssl_orders SET state='failed',lease_token=NULL,lease_until_utc=NULL,challenge_token=NULL,key_authorization=NULL,last_error_code=@error,updated_utc=UTC_TIMESTAMP(6) WHERE order_id=@id AND lease_token=@lease";
+        cmd.Parameters.AddWithValue("@error", errorCode);
+        cmd.Parameters.AddWithValue("@id", orderId.ToString("D"));
+        cmd.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
+        return await cmd.ExecuteNonQueryAsync(token) == 1;
     }
 
     // Internal scheduler: it creates renewal requests only. Certificate issuance,
