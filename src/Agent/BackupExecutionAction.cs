@@ -93,6 +93,8 @@ internal static class BackupExecutionAction
         }
         catch
         {
+            if(storage.Provider=="s3")
+                try{await BackupStorageAction.DeleteSetAsync(storage,backupRoot,siteId,backupId,CancellationToken.None);}catch{}
             var reported=results.Select(x=>x.ItemId).ToHashSet();
             foreach(var missing in items.Where(x=>!reported.Contains(x.ItemId)).OrderBy(x=>x.ItemId))
                 results.Add(FailedArtifact(missing,"backup-skipped"));
