@@ -113,11 +113,17 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
         await using (var existing = conn.CreateCommand())
         {
             existing.Transaction = tx;
-            existing.CommandText = "SELECT access_id FROM website_transfer_access WHERE site_id=@site AND protocol=@protocol FOR UPDATE";
+            existing.CommandText = "SELECT access_id,login_name FROM website_transfer_access WHERE site_id=@site AND protocol=@protocol FOR UPDATE";
             existing.Parameters.AddWithValue("@site", siteId.ToString("D"));
             existing.Parameters.AddWithValue("@protocol", protocol);
-            var value = await existing.ExecuteScalarAsync(token) as string;
-            id = value is null ? Guid.NewGuid() : Guid.Parse(value);
+            await using var reader = await existing.ExecuteReaderAsync(token);
+            if (await reader.ReadAsync(token))
+            {
+                if (!string.Equals(reader.GetString(1), loginName, StringComparison.OrdinalIgnoreCase))
+                    return (AccountStateResult.Conflict, Guid.Empty);
+                id = Guid.Parse(reader.GetString(0));
+            }
+            else id = Guid.NewGuid();
         }
         await using var upsert = conn.CreateCommand();
         upsert.Transaction = tx;
