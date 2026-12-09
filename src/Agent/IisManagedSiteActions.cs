@@ -41,6 +41,33 @@ internal static class IisManagedSiteActions
         Start(site, pool);
     }
 
+    internal static void Remove(Guid siteId, string primaryHostname, IReadOnlyList<string> hostnames, int port, string privateRoot, string documentRoot)
+    {
+        if (Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
+            throw new InvalidOperationException("Disposable VM acknowledgement required.");
+        var expected = NormalizeHosts(primaryHostname, hostnames, port);
+        var name = IisPoolCreateStep.PoolName(siteId);
+        var siteRoot = Path.Combine(Path.GetFullPath(privateRoot), name);
+        var content = ResolveDocumentRoot(siteRoot, documentRoot);
+        using (var manager = new ServerManager())
+        {
+            var site = manager.Sites[name] ?? throw new InvalidOperationException("Managed IIS site is missing.");
+            var pool = manager.ApplicationPools[name] ?? throw new InvalidOperationException("Managed application pool is missing.");
+            Validate(manager, site, pool, name, siteRoot, content, expected, port);
+            Stop(site, pool);
+            manager.Sites.Remove(site);
+            manager.ApplicationPools.Remove(pool);
+            manager.CommitChanges();
+        }
+
+        using var verify = new ServerManager();
+        if (verify.Sites[name] is not null || verify.ApplicationPools[name] is not null)
+            throw new InvalidOperationException("IIS deprovision verification failed; inspect the server manually.");
+
+        // Deliberately preserve website files, databases, backups and certificates.
+        // Data cleanup requires a separate, explicit retention workflow after IIS removal is verified.
+    }
+
     private static HashSet<string> NormalizeHosts(string primary, IReadOnlyList<string> hosts, int port)
     {
         if (port is < 1 or > 65535 || hosts is null || hosts.Count is < 1 or > 201)
