@@ -167,15 +167,18 @@ WHERE m.migration_id=@id AND s.status='active' AND s.quota_state='normal' FOR UP
         }
         if(!quotaAvailable)return await FailAsync(conn,tx,migrationId,"target-subscription-unavailable",token);
 
-        var maps=new List<(Guid Source,string Engine,int Quota)>();
-        await using(var map=conn.CreateCommand()){map.Transaction=tx;map.CommandText="SELECT source_database_id,engine,quota_mb FROM hosting_migration_databases WHERE migration_id=@id ORDER BY source_database_id FOR UPDATE";map.Parameters.AddWithValue("@id",migrationId.ToString("D"));await using var r=await map.ExecuteReaderAsync(token);while(await r.ReadAsync(token))maps.Add((Guid.Parse(r.GetString(0)),r.GetString(1),checked((int)r.GetUInt32(2))));}
+        var maps=new List<(Guid Source,string Engine,int Quota,string DatabaseName,string LoginName,string SourceServer)>();
+        await using(var map=conn.CreateCommand()){map.Transaction=tx;map.CommandText=@"SELECT m.source_database_id,m.engine,m.quota_mb,d.database_name,d.login_name,d.server_id
+FROM hosting_migration_databases m JOIN website_databases d ON d.database_id=m.source_database_id
+WHERE m.migration_id=@id ORDER BY m.source_database_id FOR UPDATE";map.Parameters.AddWithValue("@id",migrationId.ToString("D"));await using var r=await map.ExecuteReaderAsync(token);while(await r.ReadAsync(token))maps.Add((Guid.Parse(r.GetString(0)),r.GetString(1),checked((int)r.GetUInt32(2)),r.GetString(3),r.GetString(4),r.GetString(5)));}
         if(maps.Count>maxDb||maps.Any(x=>x.Quota>dbQuota))return await FailAsync(conn,tx,migrationId,"target-database-quota",token);
         foreach(var map in maps)
         {
             await using(var cap=conn.CreateCommand()){cap.Transaction=tx;cap.CommandText="SELECT server_id FROM server_database_catalog WHERE server_id=@server AND engine=@engine AND enabled=1 FOR UPDATE";cap.Parameters.AddWithValue("@server",targetServer);cap.Parameters.AddWithValue("@engine",map.Engine);if(await cap.ExecuteScalarAsync(token) is null)return await FailAsync(conn,tx,migrationId,"target-database-engine",token);}
             var targetDb=Guid.NewGuid();var operation=Guid.NewGuid();var suffix=targetDb.ToString("N");
+            var preserveNames=!string.Equals(map.SourceServer,targetServer,StringComparison.Ordinal);
             await using(var db=conn.CreateCommand()){db.Transaction=tx;db.CommandText=@"INSERT INTO website_databases(database_id,site_id,server_id,engine,database_name,login_name,quota_mb,state,created_utc,updated_utc)
-VALUES(@id,@site,@server,@engine,@name,@login,@quota,'queued',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";db.Parameters.AddWithValue("@id",targetDb.ToString("D"));db.Parameters.AddWithValue("@site",siteId.Value.ToString("D"));db.Parameters.AddWithValue("@server",targetServer);db.Parameters.AddWithValue("@engine",map.Engine);db.Parameters.AddWithValue("@name","escd_"+suffix);db.Parameters.AddWithValue("@login","escu_"+suffix);db.Parameters.AddWithValue("@quota",map.Quota);await db.ExecuteNonQueryAsync(token);}
+VALUES(@id,@site,@server,@engine,@name,@login,@quota,'queued',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";db.Parameters.AddWithValue("@id",targetDb.ToString("D"));db.Parameters.AddWithValue("@site",siteId.Value.ToString("D"));db.Parameters.AddWithValue("@server",targetServer);db.Parameters.AddWithValue("@engine",map.Engine);db.Parameters.AddWithValue("@name",preserveNames?map.DatabaseName:"escd_"+suffix);db.Parameters.AddWithValue("@login",preserveNames?map.LoginName:"escu_"+suffix);db.Parameters.AddWithValue("@quota",map.Quota);try{await db.ExecuteNonQueryAsync(token);}catch(MySqlException ex)when(ex.Number==1062){return await FailAsync(conn,tx,migrationId,"target-database-name-conflict",token);}}
             await using(var op=conn.CreateCommand()){op.Transaction=tx;op.CommandText="INSERT INTO database_operations(operation_id,database_id,actor_id,operation_kind,state,created_utc) VALUES(@op,@db,@actor,'create','queued',UTC_TIMESTAMP(6))";op.Parameters.AddWithValue("@op",operation.ToString("D"));op.Parameters.AddWithValue("@db",targetDb.ToString("D"));op.Parameters.AddWithValue("@actor",actor.ToString("D"));await op.ExecuteNonQueryAsync(token);}
             await using(var update=conn.CreateCommand()){update.Transaction=tx;update.CommandText="UPDATE hosting_migration_databases SET target_database_id=@target,target_operation_id=@op WHERE migration_id=@migration AND source_database_id=@source";update.Parameters.AddWithValue("@target",targetDb.ToString("D"));update.Parameters.AddWithValue("@op",operation.ToString("D"));update.Parameters.AddWithValue("@migration",migrationId.ToString("D"));update.Parameters.AddWithValue("@source",map.Source.ToString("D"));await update.ExecuteNonQueryAsync(token);}
         }
@@ -191,6 +194,14 @@ VALUES(@id,@site,@server,@engine,@name,@login,@quota,'queued',UTC_TIMESTAMP(6),U
 WHERE m.migration_id=@id ORDER BY d.database_id FOR UPDATE";cmd.Parameters.AddWithValue("@id",migrationId.ToString("D"));await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))states.Add(r.GetString(0));}
         if(states.Any(x=>x=="needsAttention"))return await FailAsync(conn,tx,migrationId,"target-database-failed",token);
         if(states.Any(x=>x!="ready"))return false;
+        await using(var secret=conn.CreateCommand())
+        {
+            secret.Transaction=tx;secret.CommandText=@"UPDATE database_one_time_secrets s
+JOIN hosting_migration_databases m ON m.target_database_id=s.database_id
+SET s.expires_utc=GREATEST(s.expires_utc,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 24 HOUR))
+WHERE m.migration_id=@migration AND s.consumed_utc IS NULL";
+            secret.Parameters.AddWithValue("@migration",migrationId.ToString("D"));await secret.ExecuteNonQueryAsync(token);
+        }
         return await QueueRestoreAsync(conn,tx,migrationId,actor,siteId.Value,token);
     }
 
