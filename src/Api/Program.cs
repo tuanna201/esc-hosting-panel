@@ -47,6 +47,8 @@ MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
 MariaDbWebsiteUsageStore? websiteUsage = null;
+MariaDbMemberIntegrationStore? memberIntegration = null;
+byte[]? memberWebhookKey = null;
 if (experimentalAuth)
 {
     var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
@@ -130,6 +132,35 @@ if (experimentalAuth)
             finally { CryptographicOperations.ZeroMemory(databaseKey); }
         }
     }
+        var memberKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_MEMBER_WEBHOOK_KEY");
+        if (!string.IsNullOrWhiteSpace(memberKeyConfig))
+        {
+            byte[] memberKey;
+            try { memberKey = Convert.FromBase64String(memberKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid member webhook key encoding."); }
+            try
+            {
+                if (memberKey.Length != 32) throw new InvalidOperationException("Member webhook key must decode to 32 bytes.");
+                if (CryptographicOperations.FixedTimeEquals(key, memberKey))
+                    throw new InvalidOperationException("Member webhook key must be distinct from JWT key.");
+                foreach (var otherConfig in new[] { mfaKeyConfig, transferKeyConfig, databaseKeyConfig })
+                {
+                    if (string.IsNullOrWhiteSpace(otherConfig)) continue;
+                    byte[] compare;
+                    try { compare = Convert.FromBase64String(otherConfig); }
+                    catch (FormatException) { continue; }
+                    try
+                    {
+                        if (compare.Length == memberKey.Length && CryptographicOperations.FixedTimeEquals(compare, memberKey))
+                            throw new InvalidOperationException("Member webhook key must be distinct from other panel keys.");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(compare); }
+                }
+                memberWebhookKey = (byte[])memberKey.Clone();
+            }
+            finally { CryptographicOperations.ZeroMemory(memberKey); }
+        }
+    }
     finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
     accountAdmin = new MariaDbAccountAdminStore(db);
@@ -148,6 +179,7 @@ if (experimentalAuth)
     backupAutomation = new MariaDbBackupAutomationStore(db);
     servicePlans = new MariaDbServicePlanStore(db);
     websiteUsage = new MariaDbWebsiteUsageStore(db);
+    memberIntegration = new MariaDbMemberIntegrationStore(db);
     if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
     {
         builder.Services.AddSingleton(backupAutomation);
@@ -212,6 +244,7 @@ var app = builder.Build();
 if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
 if (transferProtector is not null) app.Lifetime.ApplicationStopped.Register(transferProtector.Dispose);
 if (databaseProtector is not null) app.Lifetime.ApplicationStopped.Register(databaseProtector.Dispose);
+if (memberWebhookKey is not null) app.Lifetime.ApplicationStopped.Register(() => CryptographicOperations.ZeroMemory(memberWebhookKey));
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
 var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
 app.Use(async (context, next) =>
@@ -980,6 +1013,18 @@ if (experimentalAuth)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    app.MapGet("/api/v1/admin/integrations/member/products", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var result=await memberIntegration!.ListMappingsAsync(session.AccountId,session.SessionId,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapPut("/api/v1/admin/integrations/member/products", async (MemberProductMapRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await memberIntegration!.UpsertMappingAsync(session.AccountId,session.SessionId,request.ProductId,request.PlanId,request.Enabled,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/admin/service-plans", async (HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
@@ -1503,6 +1548,71 @@ if (agentMtls)
 if (agentMtls && config["ESC_PANEL_LAB_STDIN_SHUTDOWN"] == "1")
     _ = Task.Run(async () => { await Console.In.ReadLineAsync(); app.Lifetime.StopApplication(); });
 app.Run();
+if (experimentalAuth && memberWebhookKey is not null && memberIntegration is not null)
+{
+    app.MapPost("/api/v1/integrations/member/services/sync", async (HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var timestampText=context.Request.Headers["X-ESC-Member-Timestamp"].ToString();
+        var signatureText=context.Request.Headers["X-ESC-Member-Signature"].ToString();
+        if(!long.TryParse(timestampText,out var unixSeconds)||signatureText.Length!=64||!signatureText.All(char.IsAsciiHexDigit))
+            return Results.Unauthorized();
+        DateTimeOffset timestamp;
+        try{timestamp=DateTimeOffset.FromUnixTimeSeconds(unixSeconds);}catch(ArgumentOutOfRangeException){return Results.Unauthorized();}
+        if(Math.Abs((DateTimeOffset.UtcNow-timestamp).TotalMinutes)>5)return Results.Unauthorized();
+
+        byte[] body;
+        await using(var memory=new MemoryStream())
+        {
+            await context.Request.Body.CopyToAsync(memory,token);
+            if(memory.Length is <=0 or >65536)return Results.BadRequest();
+            body=memory.ToArray();
+        }
+        byte[] supplied;
+        try{supplied=Convert.FromHexString(signatureText);}catch(FormatException){return Results.Unauthorized();}
+        var timestampBytes=Encoding.ASCII.GetBytes(timestampText+"\n");
+        var canonical=new byte[timestampBytes.Length+body.Length];
+        Buffer.BlockCopy(timestampBytes,0,canonical,0,timestampBytes.Length);
+        Buffer.BlockCopy(body,0,canonical,timestampBytes.Length,body.Length);
+        var expectedSignature=HMACSHA256.HashData(memberWebhookKey,canonical);
+        var signatureOk=supplied.Length==expectedSignature.Length&&CryptographicOperations.FixedTimeEquals(supplied,expectedSignature);
+        CryptographicOperations.ZeroMemory(supplied);CryptographicOperations.ZeroMemory(expectedSignature);CryptographicOperations.ZeroMemory(canonical);
+        if(!signatureOk){CryptographicOperations.ZeroMemory(body);return Results.Unauthorized();}
+
+        MemberServiceSyncRequest? request;
+        try{request=System.Text.Json.JsonSerializer.Deserialize<MemberServiceSyncRequest>(body,new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));}
+        catch(System.Text.Json.JsonException){CryptographicOperations.ZeroMemory(body);return Results.BadRequest();}
+        var requestHash=SHA256.HashData(body);CryptographicOperations.ZeroMemory(body);
+        if(request is null){CryptographicOperations.ZeroMemory(requestHash);return Results.BadRequest();}
+        try
+        {
+            var sync=new MemberServiceSync(request.EventId??"",request.ServiceId??"",request.ProductId??"",request.TenantId??"",request.DisplayName??"",request.State??"",request.ServerId,request.SiteName,request.Hostname,request.Port);
+            var result=await memberIntegration.SyncServiceAsync(sync,requestHash,token);
+            if(result is null)return Results.Conflict(new{code="member_mapping_or_tenant_unavailable"});
+
+            Guid? siteId=null;Guid? jobId=null;bool? existingJob=null;
+            if(result.Status=="active"&&!string.IsNullOrWhiteSpace(request.ServerId)&&!string.IsNullOrWhiteSpace(request.SiteName)&&!string.IsNullOrWhiteSpace(request.Hostname))
+            {
+                var idempotencyHash=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(request.ServiceId??"")));
+                var queue=new QueueSiteRequest(request.TenantId??"","member.esc.vn",request.ServerId!,"windows","member-"+idempotencyHash,new SiteRequest(request.SiteName,request.Hostname,request.Port),result.SubscriptionId);
+                var created=await jobs!.EnqueueMemberWebsiteAsync(queue,token);
+                siteId=created.JobId;jobId=created.JobId;existingJob=created.Existing;
+            }
+            return Results.Ok(new{subscriptionId=result.SubscriptionId,status=result.Status,existingEvent=result.ExistingEvent,siteId,jobId,existingJob});
+        }
+        catch(MemberEventConflictException){return Results.Conflict(new{code="member_event_conflict"});}
+        catch(SubscriptionUnavailableException){return Results.Conflict(new{code="subscription_unavailable"});}
+        catch(SubscriptionQuotaExceededException){return Results.Conflict(new{code="subscription_quota_exceeded"});}
+        catch(ServerNotAssignedException){return Results.Conflict(new{code="server_not_assigned"});}
+        catch(WebsiteConflictException){return Results.Conflict(new{code="website_conflict"});}
+        catch(IdempotencyConflictException){return Results.Conflict(new{code="idempotency_conflict"});}
+        catch(AuthorizationRevokedException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+        catch(InvalidOperationException){return Results.Conflict(new{code="member_sync_busy"});}
+        catch(ArgumentException){return Results.BadRequest();}
+        finally{CryptographicOperations.ZeroMemory(requestHash);}
+    });
+}
+
 async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token)
 {
     var authorization = context.Request.Headers.Authorization.ToString();
@@ -1570,6 +1680,8 @@ public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record MemberProductMapRequest(string? ProductId, Guid PlanId, bool Enabled);
+public record MemberServiceSyncRequest(string? EventId,string? ServiceId,string? ProductId,string? TenantId,string? DisplayName,string? State,string? ServerId,string? SiteName,string? Hostname,int Port=80);
 public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,bool Enabled,int MaxWebsites,int MaxDomainsPerSite,int MaxDatabasesPerSite,int MaxBackupSetsPerSite,int MaxScheduledTasksPerSite,int MaxTransferAccountsPerSite,int DiskQuotaMb,int BandwidthQuotaMbMonth,int DatabaseQuotaMb,int BackupRetentionDays,int CpuLimitPercent,int PrivateMemoryMb,bool AllowPhp,bool AllowAspnet,bool AllowSsl)
 {
     public ServicePlanLimits ToLimits()=>new(MaxWebsites,MaxDomainsPerSite,MaxDatabasesPerSite,MaxBackupSetsPerSite,MaxScheduledTasksPerSite,MaxTransferAccountsPerSite,DiskQuotaMb,BandwidthQuotaMbMonth,DatabaseQuotaMb,BackupRetentionDays,CpuLimitPercent,PrivateMemoryMb,AllowPhp,AllowAspnet,AllowSsl);
