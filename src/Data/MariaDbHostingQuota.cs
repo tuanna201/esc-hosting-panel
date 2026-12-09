@@ -56,7 +56,9 @@ FOR UPDATE";
         site.Parameters.AddWithValue("@site",siteId.ToString("D"));site.Parameters.AddWithValue("@tenant",tenantId);
         var value=await site.ExecuteScalarAsync(token);
         if(value is null||value is DBNull)return null;
-        return await LockSubscriptionAsync(conn,tx,tenantId,Guid.Parse((string)value),token);
+        var quota=await LockSubscriptionAsync(conn,tx,tenantId,Guid.Parse((string)value),token);
+        if(quota is null)throw new SubscriptionUnavailableException();
+        return quota;
     }
 
     internal static async Task<bool> CanAddWebsiteAsync(MySqlConnection conn,MySqlTransaction tx,HostingQuota quota,CancellationToken token)
