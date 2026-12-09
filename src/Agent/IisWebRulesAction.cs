@@ -36,7 +36,7 @@ internal static class IisWebRulesAction
 
     private static void ApplyRedirects(Configuration configuration, string siteName, IReadOnlyList<Rule> rules)
     {
-        ConfigurationSection section;
+        Microsoft.Web.Administration.ConfigurationSection section;
         try { section = configuration.GetSection("system.webServer/rewrite/rules", siteName); }
         catch (Exception ex) { throw new InvalidOperationException("IIS URL Rewrite module is unavailable.", ex); }
         var collection = section.GetCollection();
