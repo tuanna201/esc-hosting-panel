@@ -21,6 +21,16 @@ public sealed class MariaDbWebsiteDatabaseStore(string connectionString, Databas
         await tx.CommitAsync(token); return result;
     }
 
+    public async Task<IReadOnlyList<DatabaseEngineCapability>?> ListAdminEnginesAsync(Guid accountId,Guid sessionId,string serverId,CancellationToken token=default)
+    {
+        if(!ValidId(serverId))throw new ArgumentException("Invalid server.");
+        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return null;
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT server_id,engine,engine_version,enabled,updated_utc FROM server_database_catalog WHERE server_id=@server ORDER BY engine";cmd.Parameters.AddWithValue("@server",serverId);
+        var result=new List<DatabaseEngineCapability>();await using(var r=await cmd.ExecuteReaderAsync(token))while(await r.ReadAsync(token))result.Add(new(r.GetString(0),r.GetString(1),r.GetString(2),r.GetBoolean(3),DateTime.SpecifyKind(r.GetDateTime(4),DateTimeKind.Utc)));
+        await tx.CommitAsync(token);return result;
+    }
+
     public async Task<AccountStateResult> UpsertEngineAsync(Guid accountId,Guid sessionId,string serverId,string? engine,string? version,bool enabled,CancellationToken token=default)
     {
         if(!ValidId(serverId)||engine is not ("sqlserver" or "mysql" or "mariadb")||string.IsNullOrWhiteSpace(version)||version.Length>32) throw new ArgumentException("Invalid database engine.");
