@@ -166,8 +166,8 @@ WHERE subscription_id=@subscription AND state='queued'";
         {
             var operationId=Guid.NewGuid();
             await using var op=conn.CreateCommand();op.Transaction=tx;
-            op.CommandText=@"INSERT INTO website_operations(operation_id,site_id,actor_id,operation_kind,state,idempotency_key,created_utc)
-VALUES(@id,@site,@actor,@kind,'queued',@key,UTC_TIMESTAMP(6))";
+            op.CommandText=@"INSERT INTO website_operations(operation_id,site_id,actor_id,operation_kind,operation_reason,state,idempotency_key,created_utc)
+VALUES(@id,@site,@actor,@kind,'subscription','queued',@key,UTC_TIMESTAMP(6))";
             op.Parameters.AddWithValue("@id",operationId.ToString("D"));
             op.Parameters.AddWithValue("@site",siteId.ToString("D"));
             op.Parameters.AddWithValue("@actor",accountId.ToString("D"));
