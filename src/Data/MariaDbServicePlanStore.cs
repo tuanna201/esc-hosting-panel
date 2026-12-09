@@ -96,7 +96,7 @@ VALUES(@id,@tenant,@plan,@name,'active',@source,@service,UTC_TIMESTAMP(6),@ends,
         {
             select.Transaction=tx;
             select.CommandText=@"SELECT s.status,
-CASE WHEN p.enabled=1 AND s.starts_utc<=UTC_TIMESTAMP(6) AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END
+CASE WHEN p.enabled=1 AND s.quota_state='normal' AND s.starts_utc<=UTC_TIMESTAMP(6) AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
 WHERE s.subscription_id=@id FOR UPDATE";
             select.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
