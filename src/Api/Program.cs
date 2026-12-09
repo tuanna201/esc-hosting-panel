@@ -45,6 +45,7 @@ DatabaseSecretProtector? databaseProtector = null;
 MariaDbWebsiteDatabaseStore? websiteDatabases = null;
 MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
+MariaDbServicePlanStore? servicePlans = null;
 if (experimentalAuth)
 {
     var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
@@ -144,6 +145,7 @@ if (experimentalAuth)
     websiteDatabases = new MariaDbWebsiteDatabaseStore(db, databaseProtector);
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
+    servicePlans = new MariaDbServicePlanStore(db);
     if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
     {
         builder.Services.AddSingleton(backupAutomation);
@@ -309,6 +311,18 @@ if (experimentalAuth)
             return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
+    app.MapGet("/api/v1/tenants/{tenantId}/subscriptions", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{var result=await servicePlans!.ListSubscriptionsAsync(session.AccountId,session.SessionId,tenantId,token);return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/subscriptions/{subscriptionId:guid}/usage", async (string tenantId, Guid subscriptionId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{var result=await servicePlans!.GetUsageAsync(session.AccountId,session.SessionId,tenantId,subscriptionId,token);return result is null?Results.NotFound():Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backup-schedule", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -800,7 +814,7 @@ if (experimentalAuth)
         if (session is null) return Results.Unauthorized();
         context.Response.Headers.CacheControl = "no-store";
         if (request.Platform is not (null or "windows")) return Results.BadRequest();
-        var input = new QueueSiteRequest(tenantId, session.AccountId.ToString("D"), request.ServerId ?? "", "windows", context.Request.Headers["Idempotency-Key"].ToString(), new SiteRequest(request.Name, request.Hostname, request.Port));
+        var input = new QueueSiteRequest(tenantId, session.AccountId.ToString("D"), request.ServerId ?? "", "windows", context.Request.Headers["Idempotency-Key"].ToString(), new SiteRequest(request.Name, request.Hostname, request.Port), request.SubscriptionId);
         try
         {
             var result = await jobs!.EnqueueWebsiteAsync(input, session.AccountId, session.SessionId, token);
@@ -811,6 +825,8 @@ if (experimentalAuth)
         catch (ServerNotAssignedException) { return Results.StatusCode(StatusCodes.Status403Forbidden); }
         catch (IdempotencyConflictException) { return Results.Conflict(new { code = "idempotency_conflict" }); }
         catch (WebsiteConflictException) { return Results.Conflict(new { code = "website_conflict" }); }
+        catch (SubscriptionUnavailableException) { return Results.Conflict(new { code = "subscription_unavailable" }); }
+        catch (SubscriptionQuotaExceededException) { return Results.Conflict(new { code = "website_quota_exceeded" }); }
     });
     app.MapPost("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
     {
@@ -960,6 +976,46 @@ if (experimentalAuth)
         var result = await recovery!.QuarantineExpiredAsync(session.AccountId, session.SessionId, token);
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
+    });
+    app.MapGet("/api/v1/admin/service-plans", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var result=await servicePlans!.ListPlansAsync(session.AccountId,session.SessionId,true,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/service-plans", async (ServicePlanRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try
+        {
+            var limits=request.ToLimits();var result=await servicePlans!.CreatePlanAsync(session.AccountId,session.SessionId,request.PlanCode,request.DisplayName,limits,token);
+            return result.Result switch{AccountStateResult.Success=>(IResult)Results.Json(new{planId=result.PlanId},statusCode:StatusCodes.Status201Created),AccountStateResult.Forbidden=>Results.StatusCode(StatusCodes.Status403Forbidden),_=>Results.Conflict()};
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+        catch(InvalidOperationException){return Results.Conflict(new{code="plan_code_conflict"});}
+    });
+    app.MapPut("/api/v1/admin/service-plans/{planId:guid}", async (Guid planId, ServicePlanRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await servicePlans!.UpdatePlanAsync(session.AccountId,session.SessionId,planId,request.PlanCode,request.DisplayName,request.ToLimits(),request.Enabled,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+        catch(InvalidOperationException){return Results.Conflict(new{code="plan_code_conflict"});}
+    });
+    app.MapPost("/api/v1/admin/tenants/{tenantId}/subscriptions", async (string tenantId, SubscriptionCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try
+        {
+            var result=await servicePlans!.CreateSubscriptionAsync(session.AccountId,session.SessionId,tenantId,request.PlanId,request.DisplayName,request.ExternalSource,request.ExternalServiceId,request.EndsUtc,token);
+            return result.Result switch{AccountStateResult.Success=>(IResult)Results.Json(new{subscriptionId=result.SubscriptionId},statusCode:StatusCodes.Status201Created),AccountStateResult.Forbidden=>Results.StatusCode(StatusCodes.Status403Forbidden),AccountStateResult.NotFound=>Results.NotFound(),_=>Results.Conflict()};
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPut("/api/v1/admin/subscriptions/{subscriptionId:guid}/status", async (Guid subscriptionId, SubscriptionStatusRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await servicePlans!.SetSubscriptionStatusAsync(session.AccountId,session.SessionId,subscriptionId,request.Status,token));}
+        catch(ArgumentException){return Results.BadRequest();}
     });
     app.MapGet("/api/v1/admin/servers/{serverId}/backup-storage", async (string serverId, HttpContext context, CancellationToken token) =>
     {
@@ -1500,6 +1556,12 @@ public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,bool Enabled,int MaxWebsites,int MaxDomainsPerSite,int MaxDatabasesPerSite,int MaxBackupSetsPerSite,int MaxScheduledTasksPerSite,int MaxTransferAccountsPerSite,int DiskQuotaMb,int BandwidthQuotaMbMonth,int DatabaseQuotaMb,int BackupRetentionDays,int CpuLimitPercent,int PrivateMemoryMb,bool AllowPhp,bool AllowAspnet,bool AllowSsl)
+{
+    public ServicePlanLimits ToLimits()=>new(MaxWebsites,MaxDomainsPerSite,MaxDatabasesPerSite,MaxBackupSetsPerSite,MaxScheduledTasksPerSite,MaxTransferAccountsPerSite,DiskQuotaMb,BandwidthQuotaMbMonth,DatabaseQuotaMb,BackupRetentionDays,CpuLimitPercent,PrivateMemoryMb,AllowPhp,AllowAspnet,AllowSsl);
+}
+public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
+public record SubscriptionStatusRequest(string? Status);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
 public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);
 public record BackupRestoreRequest(bool Confirm);
@@ -1513,5 +1575,5 @@ public record AutomaticSslRequest(bool Enabled);
 public record WebsiteHostingSettingsRequest(string? DocumentRoot, string? RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb);
 public record WebsiteOperationRequest(string? Kind);
 public record DomainReserveRequest(string? Hostname, string? Kind);
-public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port);
+public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port;
 public partial class Program;
