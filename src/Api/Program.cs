@@ -74,6 +74,19 @@ if (experimentalAuth)
     recovery = new MariaDbJobRecoveryStore(db);
 }
 var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
+// Optional two-VM QA transport. Remote access is restricted to telemetry, a
+// specific private address and the disposable database. No remote IIS jobs.
+var remoteAgentLab = config["ESC_PANEL_REMOTE_AGENT_LAB"] == "ISOLATED_QA_ONLY";
+IPAddress agentBind = IPAddress.Loopback;
+IPAddress? allowedAgentIp = null;
+if (remoteAgentLab)
+{
+    if (!agentMtls || !IPAddress.TryParse(config["ESC_PANEL_AGENT_BIND_IP"], out var bindIp) || !PrivateIpv4(bindIp) ||
+        !IPAddress.TryParse(config["ESC_PANEL_AGENT_ALLOWED_IP"], out var peerIp) || !PrivateIpv4(peerIp) || bindIp.Equals(peerIp))
+        throw new InvalidOperationException("Remote QA requires distinct explicit private IPv4 addresses and lab mTLS.");
+    agentBind = bindIp;
+    allowedAgentIp = peerIp;
+}
 MariaDbAgentStore? agents = null;
 MariaDbJobLeases? leases = null;
 if (agentMtls)
@@ -93,10 +106,10 @@ if (agentMtls)
     leases = new MariaDbJobLeases(db);
     builder.WebHost.ConfigureKestrel(options => {
         options.Listen(IPAddress.Loopback, 18575);
-        options.Listen(IPAddress.Loopback, 18576, listen => listen.UseHttps(https => {
+        options.Listen(agentBind, 18576, listen => listen.UseHttps(https => {
             https.ServerCertificate = serverCert;
             https.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
-            https.ClientCertificateValidation = (certificate, _, _) => certificate is not null && AgentCertificateValidator.Validate(certificate, rootCert, Convert.ToHexString(SHA256.HashData(certificate.RawData)), DateTimeOffset.UtcNow);
+            https.ClientCertificateValidation = (certificate, _, _) => certificate is not null && AgentCertificateValidator.Validate(certificate, rootCert, Convert.ToHexString(SHA256.HashData(certificate.RawData)), DateTimeOffset.UtcNow, remoteAgentLab);
         }));
     });
 }
@@ -107,7 +120,14 @@ var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
 app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
-    if (remote is null || !IPAddress.IsLoopback(remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote))
+    if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
+    if (remoteAgentLab && context.Connection.LocalPort == 18576)
+    {
+        if (remote is null || !remote.Equals(allowedAgentIp) || !context.Request.IsHttps ||
+            !HttpMethods.IsPost(context.Request.Method) || context.Request.Path != "/agent/v1/telemetry")
+        { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+    }
+    else if (remote is null || !IPAddress.IsLoopback(remote))
     { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
     if (context.Request.Path.StartsWithSegments("/api/v1/validate") || context.Request.Path.StartsWithSegments("/api/v1/metrics"))
     {
@@ -298,7 +318,7 @@ if (experimentalAuth)
                 using var cert = X509CertificateLoader.LoadCertificate(bytes);
                 var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
                 var root = app.Services.GetRequiredService<LabCertificates>().Root;
-                if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow)) return Results.BadRequest();
+                if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab)) return Results.BadRequest();
                 var result = await windowsServers!.SetCertificateAsync(session.AccountId, session.SessionId, serverId, pin, token);
                 return ServerStateResponse(result);
             }
@@ -554,7 +574,7 @@ async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken toke
     if (cert is null) return null;
     var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
     var root = app.Services.GetRequiredService<LabCertificates>().Root;
-    if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow))
+    if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab))
     {
         await LogDecision("anonymous", "agent.auth", "denied", token);
         return null;
@@ -571,6 +591,12 @@ static IResult ServerStateResponse(AccountStateResult result) => result switch
     AccountStateResult.NotFound => Results.NotFound(),
     _ => Results.Conflict()
 };
+static bool PrivateIpv4(IPAddress ip)
+{
+    if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+    var b = ip.GetAddressBytes();
+    return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+}
 static bool TryAccountRole(string? value, out PanelRole role) =>
     Enum.TryParse(value, false, out role) && Enum.IsDefined(role) && string.Equals(value, role.ToString(), StringComparison.Ordinal);
 static bool KeyMatches(string expected, string actual) => CryptographicOperations.FixedTimeEquals(SHA256.HashData(Encoding.UTF8.GetBytes(expected)), SHA256.HashData(Encoding.UTF8.GetBytes(actual)));
