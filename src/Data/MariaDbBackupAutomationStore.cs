@@ -86,6 +86,8 @@ ORDER BY s.next_run_utc,s.site_id LIMIT 10 FOR UPDATE SKIP LOCKED";cmd.Parameter
         var count=0;
         foreach(var schedule in due)
         {
+            await using(var siteLock=conn.CreateCommand()){siteLock.Transaction=tx;siteLock.CommandText="SELECT site_id FROM hosting_websites WHERE site_id=@site AND server_id=@server FOR UPDATE";siteLock.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));siteLock.Parameters.AddWithValue("@server",identity.ServerId);if(await siteLock.ExecuteScalarAsync(token) is null)continue;}
+            await using(var active=conn.CreateCommand()){active.Transaction=tx;active.CommandText="SELECT COUNT(*) FROM hosting_backup_operations WHERE site_id=@site AND operation_kind='create' AND state IN('queued','leased')";active.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));if(Convert.ToInt64(await active.ExecuteScalarAsync(token))!=0){await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,token);continue;}}
             var storage=await ReadStorageAsync(conn,tx,identity.ServerId,token);
             var backupId=Guid.NewGuid();var operationId=Guid.NewGuid();
             await using(var set=conn.CreateCommand()){set.Transaction=tx;set.CommandText=@"INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,storage_provider,storage_endpoint,storage_region,storage_bucket,storage_prefix,state,created_utc,retention_until_utc)
