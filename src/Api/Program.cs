@@ -50,6 +50,7 @@ MariaDbServicePlanStore? servicePlans = null;
 MariaDbWebsiteUsageStore? websiteUsage = null;
 MariaDbMemberIntegrationStore? memberIntegration = null;
 MariaDbPartnerApiStore? partnerApi = null;
+MariaDbFsrmQuotaStore? fsrmQuotas = null;
 byte[]? memberWebhookKey = null;
 if (experimentalAuth)
 {
@@ -183,6 +184,7 @@ if (experimentalAuth)
     websiteUsage = new MariaDbWebsiteUsageStore(db);
     memberIntegration = new MariaDbMemberIntegrationStore(db);
     partnerApi = new MariaDbPartnerApiStore(db);
+    fsrmQuotas = new MariaDbFsrmQuotaStore(db);
     if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
     {
         builder.Services.AddSingleton(backupAutomation);
@@ -881,6 +883,7 @@ if (experimentalAuth)
         catch (WebsiteConflictException) { return Results.Conflict(new { code = "website_conflict" }); }
         catch (SubscriptionUnavailableException) { return Results.Conflict(new { code = "subscription_unavailable" }); }
         catch (SubscriptionQuotaExceededException) { return Results.Conflict(new { code = "website_quota_exceeded" }); }
+        catch (SubscriptionServerConflictException) { return Results.Conflict(new { code = "subscription_server_conflict" }); }
     });
     app.MapPost("/api/v1/tenants/{tenantId}/jobs", (string tenantId) =>
         Results.Conflict(new { code = "direct_provisioning_disabled", use = "/api/v1/tenants/{tenantId}/websites" }));
@@ -1333,6 +1336,17 @@ if (agentMtls)
         try { return await telemetry!.PutAuthenticatedAsync(identity, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/agent/v1/fsrm/quotas", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        var result=await fsrmQuotas!.ListAuthenticatedAsync(identity,token);
+        return result is null?Results.Unauthorized():Results.Ok(result);
+    });
+    app.MapPost("/agent/v1/fsrm/report", async (IReadOnlyList<AgentFsrmReport> reports, HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        return await fsrmQuotas!.ReportAuthenticatedAsync(identity,reports,token)?Results.NoContent():Results.BadRequest();
+    });
     app.MapGet("/agent/v1/usage/sites", async (HttpContext context, CancellationToken token) =>
     {
         var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
@@ -1615,6 +1629,7 @@ if (experimentalAuth && partnerApi is not null)
         catch(PartnerScopeException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
         catch(SubscriptionUnavailableException){return Results.Conflict(new{code="subscription_unavailable"});}
         catch(SubscriptionQuotaExceededException){return Results.Conflict(new{code="subscription_quota_exceeded"});}
+        catch(SubscriptionServerConflictException){return Results.Conflict(new{code="subscription_server_conflict"});}
         catch(ServerNotAssignedException){return Results.Conflict(new{code="server_not_assigned"});}
         catch(WebsiteConflictException){return Results.Conflict(new{code="website_conflict"});}
         catch(IdempotencyConflictException){return Results.Conflict(new{code="idempotency_conflict"});}
