@@ -91,6 +91,7 @@ if (remoteAgentLab)
 }
 MariaDbAgentStore? agents = null;
 MariaDbJobLeases? leases = null;
+MariaDbWebsiteOperationLeases? websiteOperationLeases = null;
 if (agentMtls)
 {
     if (!experimentalAuth) throw new InvalidOperationException("Local agent test requires experimental authentication configuration.");
@@ -106,6 +107,7 @@ if (agentMtls)
     builder.Services.AddSingleton(new LabCertificates(rootCert, serverCert));
     agents = new MariaDbAgentStore(db);
     leases = new MariaDbJobLeases(db);
+    websiteOperationLeases = new MariaDbWebsiteOperationLeases(db);
     builder.WebHost.ConfigureKestrel(options => {
         options.Listen(IPAddress.Loopback, 18575);
         options.Listen(agentBind, 18576, listen => listen.UseHttps(https => {
@@ -653,6 +655,21 @@ if (agentMtls)
         if (identity is null) return Results.Unauthorized();
         var lease = await leases!.TryClaimAuthenticatedAsync(identity, token);
         return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/website-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await websiteOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/website-operations/{operationId:guid}/complete", async (Guid operationId, AgentCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        if (request.VerifiedSuccess && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
+        return await websiteOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.VerifiedSuccess, token)
+            ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
     app.MapPost("/agent/v1/jobs/{jobId:guid}/complete", async (Guid jobId, AgentCompletion request, HttpContext context, CancellationToken token) =>
     {
