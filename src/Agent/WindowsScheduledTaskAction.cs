@@ -238,7 +238,7 @@ internal static class WindowsScheduledTaskAction
             security.SetOwner(admins);
             security.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, AccessControlType.Allow));
             security.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, AccessControlType.Allow));
-            File.SetAccessControl(path, security);
+            new FileInfo(path).SetAccessControl(security);
         }
         finally
         {
