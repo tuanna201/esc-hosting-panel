@@ -2,6 +2,7 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
+public sealed record WebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
 public sealed record WebsiteOperationLease(
     Guid OperationId,
     Guid LeaseToken,
@@ -15,7 +16,8 @@ public sealed record WebsiteOperationLease(
     string? RuntimeVersion,
     int CpuLimitPercent,
     int PrivateMemoryMb,
-    DateTime ExpiresUtc);
+    DateTime ExpiresUtc,
+    IReadOnlyList<WebsiteHttpRuleLease> HttpRules);
 
 public sealed class MariaDbWebsiteOperationLeases(string connectionString)
 {
@@ -43,7 +45,7 @@ JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
 JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AND hs.enabled=1
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
-WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded'
+WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','applySettings','applyWebRules')
 ORDER BY o.created_utc,o.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server", identity.ServerId);
@@ -72,6 +74,18 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         }
         if (hosts.Count == 0 || !hosts.Contains(primary, StringComparer.OrdinalIgnoreCase)) return null;
 
+        var rules = new List<WebsiteHttpRuleLease>();
+        if (kind == "applyWebRules")
+        {
+            await using var ruleCmd = conn.CreateCommand();
+            ruleCmd.Transaction = tx;
+            ruleCmd.CommandText = "SELECT rule_id,rule_kind,source_path,target_value,status_code FROM website_http_rules WHERE site_id=@site AND enabled=1 ORDER BY created_utc,rule_id";
+            ruleCmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await using var ruleReader = await ruleCmd.ExecuteReaderAsync(token);
+            while (await ruleReader.ReadAsync(token))
+                rules.Add(new(Guid.Parse(ruleReader.GetString(0)), ruleReader.GetString(1), ruleReader.GetString(2), ruleReader.GetString(3), ruleReader.IsDBNull(4) ? null : ruleReader.GetInt32(4)));
+        }
+
         var lease = Guid.NewGuid();
         await using var update = conn.CreateCommand();
         update.Transaction = tx;
@@ -88,7 +102,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
 
         await AuditAsync(conn, tx, identity.ServerId, "website.operation.claim", operationId, "success", token);
         await tx.CommitAsync(token);
-        return new(operationId, lease, siteId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires);
+        return new(operationId, lease, siteId, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid operationId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
