@@ -299,6 +299,60 @@ if (experimentalAuth)
             return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-engines", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await websiteDatabases!.ListEnginesAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/databases", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await websiteDatabases!.ListAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/databases", async (string tenantId, Guid siteId, DatabaseCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (databaseProtector is null) return Results.Conflict(new { code = "database_credential_key_missing" });
+        try
+        {
+            var result = await websiteDatabases!.RequestCreateAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Engine, request.QuotaMb, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { databaseId = result.DatabaseId, operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/databases/{databaseId:guid}/credential/reveal", async (string tenantId, Guid siteId, Guid databaseId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await websiteDatabases!.RevealPasswordOnceAsync(session.AccountId, session.SessionId, tenantId, siteId, databaseId, token);
+        return result.Result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Ok(new { password = result.Password }),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -778,6 +832,24 @@ if (experimentalAuth)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    app.MapGet("/api/v1/admin/servers/{serverId}/database-engines", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await websiteDatabases!.ListAdminEnginesAsync(session.AccountId, session.SessionId, serverId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/database-engines", async (string serverId, DatabaseEngineRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try { return ServerStateResponse(await websiteDatabases!.UpsertEngineAsync(session.AccountId, session.SessionId, serverId, request.Engine, request.Version, request.Enabled, token)); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/admin/servers/{serverId}/runtimes", async (string serverId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -1016,6 +1088,30 @@ if (agentMtls)
         return await transferSecrets.StoreGeneratedCredentialAuthenticatedAsync(identity, request.OperationId, request.LeaseToken, accessId, request.Password ?? "", token)
             ? Results.NoContent() : Results.Conflict();
     });
+    app.MapPost("/agent/v1/database-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await databaseOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/database-operations/{operationId:guid}/credential", async (Guid operationId, AgentDatabaseCredential request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY" || databaseProtector is null) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await websiteDatabases!.StoreGeneratedPasswordAuthenticatedAsync(identity, operationId, request.LeaseToken, request.DatabaseId, request.Password ?? "", token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/database-operations/{operationId:guid}/complete", async (Guid operationId, AgentDatabaseCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await databaseOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.VerifiedSuccess, request.ErrorCode, token)
+            ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
+    });
     app.MapPost("/agent/v1/file-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
@@ -1112,6 +1208,7 @@ public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 serv
     public X509Certificate2 Root => root;
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
+public record DatabaseEngineRequest(string? Engine, string? Version, bool Enabled);
 public record ServerRuntimeRequest(string? Kind, string? Version, bool Enabled);
 public record ServerCertificateRequest(string? CertificateBase64);
 public record WindowsServerCreateRequest(string? ServerId);
@@ -1120,6 +1217,8 @@ public record TenantMembershipRequest(bool? Assigned);
 public record AccountStateRequest(bool? Enabled);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
+public record AgentDatabaseCredential(Guid LeaseToken, Guid DatabaseId, string? Password);
+public record AgentDatabaseCompletion(Guid LeaseToken, bool VerifiedSuccess, string? ErrorCode);
 public record AgentTransferCredential(Guid OperationId, Guid LeaseToken, string? Password);
 public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultBase64, string? ErrorCode);
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
@@ -1127,6 +1226,7 @@ public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record DatabaseCreateRequest(string? Engine, int QuotaMb);
 public record FileOperationRequest(string? Kind, string? RelativePath, string? DestinationPath, string? ContentBase64);
 public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
 public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);
