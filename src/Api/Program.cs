@@ -77,6 +77,18 @@ if (experimentalAuth)
                 if (transferKey.Length != 32) throw new InvalidOperationException("Transfer key must decode to 32 bytes.");
                 if (CryptographicOperations.FixedTimeEquals(key, transferKey))
                     throw new InvalidOperationException("Transfer key must be distinct from JWT key.");
+                if (!string.IsNullOrWhiteSpace(mfaKeyConfig))
+                {
+                    byte[] compareMfa;
+                    try { compareMfa = Convert.FromBase64String(mfaKeyConfig); }
+                    catch (FormatException) { throw new InvalidOperationException("Invalid MFA key encoding."); }
+                    try
+                    {
+                        if (compareMfa.Length == transferKey.Length && CryptographicOperations.FixedTimeEquals(compareMfa, transferKey))
+                            throw new InvalidOperationException("Transfer key must be distinct from MFA key.");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(compareMfa); }
+                }
                 transferProtector = new TransferSecretProtector(transferKey, 1);
                 transferSecrets = new MariaDbTransferSecretStore(db, transferProtector);
             }
