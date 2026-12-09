@@ -17,7 +17,7 @@ internal static class BackupExecutionAction
     internal sealed record Result(bool Success,ulong TotalSizeBytes,string ManifestSha256,string? ErrorCode,IReadOnlyList<Artifact> Items);
 
     internal static async Task<Result> CreateAsync(Guid backupId,Guid siteId,string privateRoot,string documentRoot,
-        IReadOnlyList<BackupLeaseItem> items,CancellationToken token)
+        BackupStorageConfig storage,IReadOnlyList<BackupLeaseItem> items,CancellationToken token)
     {
         if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP")!="DISPOSABLE_VM_ONLY")
             throw new InvalidOperationException("Backup lab gate is disabled.");
@@ -60,11 +60,24 @@ internal static class BackupExecutionAction
             }
 
             var success=results.Count==items.Count&&results.All(x=>x.State=="succeeded");
+            if(success && storage.Provider=="s3")
+            {
+                for(var i=0;i<results.Count;i++)
+                {
+                    var artifact=results[i];
+                    var localPath=Path.Combine(Path.GetFullPath(backupRoot),artifact.StorageKey.Replace('/',Path.DirectorySeparatorChar));
+                    var fileName=Path.GetFileName(localPath);
+                    var remoteKey=await BackupStorageAction.PublishFileAsync(storage,backupRoot,siteId,backupId,localPath,fileName,token);
+                    results[i]=artifact with { StorageKey=remoteKey };
+                }
+            }
+
             var manifestModel=new
             {
                 version=1,
                 backupId,
                 siteId,
+                storage=storage.Provider,
                 createdUtc=DateTime.UtcNow,
                 artifacts=results.OrderBy(x=>x.ItemId).Select(x=>new{x.ItemId,x.Kind,x.DatabaseId,x.Engine,x.SizeBytes,x.Sha256,x.StorageKey,x.State,x.ErrorCode}).ToArray()
             };
@@ -72,7 +85,10 @@ internal static class BackupExecutionAction
             var manifestSha=Convert.ToHexString(SHA256.HashData(manifestBytes));
             var manifestPath=Path.Combine(setStorage,"manifest.json");
             await File.WriteAllBytesAsync(manifestPath,manifestBytes,token);
+            if(success)
+                await BackupStorageAction.PublishFileAsync(storage,backupRoot,siteId,backupId,manifestPath,"manifest.json",token);
             var total=results.Aggregate(checked((ulong)manifestBytes.Length),(sum,x)=>checked(sum+x.SizeBytes));
+            if(success && storage.Provider=="s3") BackupStorageAction.DeleteLocalStaging(backupRoot,siteId,backupId);
             return new(success,total,manifestSha,success?null:"backup-item-failed",results);
         }
         catch
