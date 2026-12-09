@@ -163,6 +163,22 @@ if (experimentalAuth)
             return result is null ? Results.NotFound() : Results.Ok(result);
         } catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/auth/sessions", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var active = await sessions!.ListActiveAsync(session.AccountId, token);
+        return Results.Ok(active.Select(s => new { s.SessionId, s.CreatedUtc, s.ExpiresUtc, current = s.SessionId == session.SessionId }));
+    });
+    app.MapDelete("/api/v1/auth/sessions/{sessionId:guid}", async (Guid sessionId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!await sessions!.RevokeAsync(session.AccountId, sessionId, token)) return Results.NotFound();
+        await LogDecision(session.AccountId.ToString("D"), "auth.session.revoke", "success", token);
+        return Results.NoContent();
+    });
     app.MapPost("/api/v1/auth/logout", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
