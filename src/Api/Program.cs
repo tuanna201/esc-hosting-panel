@@ -380,18 +380,29 @@ if (experimentalAuth)
         var result = await backupAutomation!.ListExportsAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
         return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
     });
-    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports/{exportId:guid}/download", async (string tenantId, Guid siteId, Guid backupId, Guid exportId, HttpContext context, CancellationToken token) =>
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports/{exportId:guid}/download-ticket", async (string tenantId, Guid siteId, Guid backupId, Guid exportId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
-        var authorization = await backupAutomation!.AuthorizeExportDownloadAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, exportId, token);
-        if (authorization.Result == AccountStateResult.Forbidden) return Results.StatusCode(StatusCodes.Status403Forbidden);
-        if (authorization.Result != AccountStateResult.Success) return Results.NotFound();
+        var issued = await backupAutomation!.IssueExportDownloadTicketAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, exportId, token);
+        return issued.Result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Ok(new { ticket = issued.Ticket }),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            _ => Results.NotFound()
+        };
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports/{exportId:guid}/download", async (string tenantId, Guid siteId, Guid backupId, Guid exportId, string? ticket, CancellationToken token) =>
+    {
         var root = config["ESC_PANEL_LAB_EXPORT_ROOT"];
         if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root) || !Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
-            return Results.Conflict(new { code = "export_root_unavailable" });
+            return Results.NotFound();
         var file = Path.Combine(Path.GetFullPath(root), exportId.ToString("N") + ".escbackup.zip");
         if (!File.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return Results.NotFound();
+        var authorization = await backupAutomation!.ConsumeExportDownloadTicketAsync(siteId, backupId, exportId, ticket, token);
+        if (authorization.Result != AccountStateResult.Success) return Results.NotFound();
+        var info = new FileInfo(file);
+        if (authorization.Size is null || checked((ulong)info.Length) != authorization.Size.Value) return Results.Conflict();
         return Results.File(file, "application/zip", "esc-backup-" + backupId.ToString("N") + ".escbackup.zip", enableRangeProcessing: true);
     });
     app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/restore", async (string tenantId, Guid siteId, Guid backupId, BackupRestoreRequest request, HttpContext context, CancellationToken token) =>
