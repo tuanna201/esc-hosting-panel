@@ -10,6 +10,8 @@ createApp({
   const lang=ref('vi'), status=ref('…'), devKey=ref(''), metrics=ref(null), services=ref([]), metricsError=ref('');
   const username=ref(''), password=ref(''), token=ref(''), principal=ref(null), authError=ref(''), signingIn=ref(false), activeSessions=ref([]), totpCode=ref(''), mfaPassword=ref(''), mfaCode=ref(''), mfaSecret=ref(''), mfaBusy=ref(false), mfaNotice=ref(''), recoveryCode=ref(''), recoveryMode=ref(false), recoveryCodes=ref([]);
   const tenant=ref(''), server=ref(''), platform=ref('windows'), name=ref(''), hostname=ref(''), port=ref(80), jobs=ref(null), result=ref(''), serverMetrics=ref(null);
+  const adminAccounts=ref([]), adminBusy=ref(false), adminError=ref(''), newUsername=ref(''), newPassword=ref(''), newRole=ref('Customer'), selectedRoles=ref({});
+  const roles=['Admin','Reseller','Customer'];
   let idempotencyKey = null, jobsGeneration = 0, metricsGeneration = 0, authGeneration = 0, resultGeneration = 0;
   watch([tenant, server, platform, name, hostname, port], () => { idempotencyKey = null; resultGeneration++; }, { flush:'sync' });
   watch(tenant, () => { jobsGeneration++; jobs.value=null; result.value=''; }, { flush:'sync' });
@@ -42,7 +44,7 @@ createApp({
    } catch(e) { if(generation===authGeneration) { token.value=''; principal.value=null; authError.value=e.message; } }
    finally { if(generation===authGeneration) { password.value=''; totpCode.value=''; recoveryCode.value=''; signingIn.value=false; } }
   }
-  function clearSession() { recoveryCodes.value=[]; recoveryCode.value=''; recoveryMode.value=false; mfaSecret.value=''; mfaPassword.value=''; mfaCode.value=''; totpCode.value=''; mfaBusy.value=false; activeSessions.value=[]; authGeneration++; resultGeneration++; signingIn.value=false; jobsGeneration++; metricsGeneration++; token.value=''; principal.value=null; jobs.value=null; result.value=''; serverMetrics.value=null; idempotencyKey=null; }
+  function clearSession() { adminAccounts.value=[]; adminBusy.value=false; adminError.value=''; newUsername.value=''; newPassword.value=''; newRole.value='Customer'; selectedRoles.value={}; recoveryCodes.value=[]; recoveryCode.value=''; recoveryMode.value=false; mfaSecret.value=''; mfaPassword.value=''; mfaCode.value=''; totpCode.value=''; mfaBusy.value=false; activeSessions.value=[]; authGeneration++; resultGeneration++; signingIn.value=false; jobsGeneration++; metricsGeneration++; token.value=''; principal.value=null; jobs.value=null; result.value=''; serverMetrics.value=null; idempotencyKey=null; }
   async function signOut() {
    const previous=token.value;
    clearSession();
@@ -73,6 +75,43 @@ createApp({
     }
    } catch(e) { if(generation===authGeneration) authError.value=e.message; }
    finally { if(generation===authGeneration) { mfaBusy.value=false; mfaPassword.value=''; mfaCode.value=''; } }
+  }
+  async function adminRequest(path='', method='GET', body=null) {
+   if(adminBusy.value || principal.value?.role!=='Admin') return;
+   const generation=authGeneration, requestedToken=token.value;
+   const current=()=>generation===authGeneration && requestedToken===token.value;
+   adminBusy.value=true; adminError.value='';
+   const headers={Authorization:'Bearer '+requestedToken,'Content-Type':'application/json'};
+   try {
+    if(method!=='GET') {
+     const response=await fetch('/api/v1/admin/accounts'+path,{method,headers,body:JSON.stringify(body),cache:'no-store'});
+     if(!response.ok) throw Error('HTTP '+response.status);
+     if(!current()) return;
+     if(method==='POST') { newUsername.value=''; newPassword.value=''; newRole.value='Customer'; }
+    }
+    const r=await fetch('/api/v1/admin/accounts',{headers,cache:'no-store'});
+    if(!r.ok) throw Error('HTTP '+r.status);
+    const data=await r.json();
+    if(current()) {
+     adminAccounts.value=data;
+     selectedRoles.value=Object.fromEntries(data.map(a=>[a.accountId,a.role]));
+    }
+   } catch(e) {
+    if(current()) { adminError.value=e.message; adminAccounts.value=[]; selectedRoles.value={}; }
+   } finally {
+    if(current()) { adminBusy.value=false; newPassword.value=''; }
+   }
+  }
+  function createAccount() {
+   return adminRequest('','POST',{username:newUsername.value,password:newPassword.value,role:newRole.value});
+  }
+  function changeRole(account) {
+   if(!window.confirm(lang.value==='vi'?'Đổi vai trò sẽ thu hồi phiên và xóa phân quyền tenant cũ. Tiếp tục?':'Changing role revokes sessions and clears tenant assignments. Continue?')) return;
+   return adminRequest('/'+encodeURIComponent(account.accountId)+'/role','PUT',{role:selectedRoles.value[account.accountId]});
+  }
+  function toggleAccount(account) {
+   if(!window.confirm(lang.value==='vi'?'Xác nhận thay đổi trạng thái tài khoản?':'Confirm account state change?')) return;
+   return adminRequest('/'+encodeURIComponent(account.accountId)+'/enabled','PUT',{enabled:!account.enabled});
   }
   async function loadSessions() {
    const generation=authGeneration, requestedToken=token.value;
@@ -129,11 +168,15 @@ createApp({
     if(generation===resultGeneration && tenant.value===requestedTenant && token.value===requestedToken) result.value=JSON.stringify(data,null,2);
    } catch(e){if(generation===resultGeneration && tenant.value===requestedTenant && token.value===requestedToken) result.value=e.message;}
   }
-  return {lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
+  return {adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
  },
  template:`<main><header><div class="brand"><span class="brand-mark" aria-hidden="true">ESC</span><div><h1>ESC Hosting Panel</h1><p>{{messages[lang].subtitle}}</p></div></div><button class="language" type="button" @click="lang=lang==='vi'?'en':'vi'">{{lang==='vi'?'English':'Tiếng Việt'}}</button></header>
  <section><h2>{{messages[lang].health}}</h2><p class="status" :class="status==='ok' ? 'status-ok' : (status==='offline' ? 'status-offline' : 'status-pending')" role="status"><span class="status-dot" aria-hidden="true"></span>{{status}}</p><label>{{messages[lang].key}}<input type="password" v-model="devKey" autocomplete="off"></label></section>
  <section><h2>{{messages[lang].metrics}}</h2><button type="button" @click="loadMetrics">{{messages[lang].load}}</button><p v-if="metricsError" role="alert">{{metricsError}}</p><div v-if="metrics"><p>{{metrics.machineName}} · {{metrics.collectedAtUtc}}</p><p v-if="metrics.cpuPercent !== null">CPU: {{metrics.cpuPercent}}%</p><p v-if="metrics.memory">{{messages[lang].memory}}: {{gib(metrics.memory.availableBytes)}} / {{gib(metrics.memory.totalBytes)}}</p><p v-for="service in services" :key="service.name">{{service.name}}: {{service.state}}</p><p v-for="disk in metrics.disks" :key="disk.name">{{disk.name}} — {{messages[lang].disk}}: {{gib(disk.availableBytes)}} / {{gib(disk.totalBytes)}}</p></div></section>
  <section><h2>{{messages[lang].login}}</h2><form v-if="!principal" @submit.prevent="signIn"><label>{{messages[lang].username}}<input v-model="username" autocomplete="username" required></label><label>{{messages[lang].password}}<input type="password" v-model="password" autocomplete="current-password" required></label><label><input type="checkbox" v-model="recoveryMode">{{lang==='vi'?'Dùng mã khôi phục':'Use recovery code'}}</label><label v-if="!recoveryMode">{{lang==='vi'?'Mã xác thực (nếu đã bật MFA)':'Authenticator code (if enabled)'}}<input v-model="totpCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></label><label v-else>{{lang==='vi'?'Mã khôi phục':'Recovery code'}}<input type="password" v-model="recoveryCode" autocomplete="off" maxlength="32" pattern="[0-9a-fA-F]{32}" required></label><button :disabled="signingIn">{{messages[lang].signin}}</button></form><div v-else><p>{{messages[lang].session}}: {{principal.id}} · {{principal.role}}</p><button type="button" @click="signOut">{{messages[lang].signout}}</button><button type="button" @click="loadSessions">{{lang==='vi'?'Quản lý phiên':'Manage sessions'}}</button><ul><li v-for="s in activeSessions" :key="s.sessionId">{{s.createdUtc}} — {{s.expiresUtc}} {{s.current ? (lang==='vi'?'Phiên hiện tại':'Current session') : ''}} <button type="button" @click="revokeSession(s)">{{lang==='vi'?'Thu hồi':'Revoke'}}</button></li></ul><h3>{{lang==='vi'?'Xác thực hai yếu tố':'Two-factor authentication'}}</h3><form @submit.prevent="configureMfa(!!mfaSecret)"><label>{{messages[lang].password}}<input type="password" v-model="mfaPassword" autocomplete="current-password" required></label><div v-if="mfaSecret"><p>{{lang==='vi'?'Nhập khóa này thủ công vào ứng dụng Authenticator (TOTP, 6 chữ số, 30 giây). Không chia sẻ khóa.':'Enter this key manually in your authenticator (TOTP, six digits, 30 seconds). Do not share it.'}}</p><code>{{mfaSecret}}</code><label>{{lang==='vi'?'Mã xác thực':'Verification code'}}<input v-model="mfaCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label></div><button :disabled="mfaBusy">{{mfaSecret?(lang==='vi'?'Xác nhận kích hoạt':'Confirm activation'):(lang==='vi'?'Đăng ký MFA':'Enroll MFA')}}</button><button v-if="mfaSecret" type="button" :disabled="mfaBusy" @click="mfaSecret='';mfaPassword='';mfaCode=''">{{lang==='vi'?'Hủy':'Cancel'}}</button></form></div><p v-if="mfaNotice" role="status">{{mfaNotice}}</p><div v-if="recoveryCodes.length"><p>{{lang==='vi'?'Lưu các mã khôi phục ở nơi an toàn trước khi đăng nhập lại. Mỗi mã dùng một lần và chỉ hiển thị tại đây.':'Save these recovery codes securely before signing in again. Each code is single-use and shown only here.'}}</p><ul><li v-for="code in recoveryCodes" :key="code"><code>{{code}}</code></li></ul><button type="button" @click="recoveryCodes=[]">{{lang==='vi'?'Đã lưu mã':'I saved the codes'}}</button></div><p v-if="authError" role="alert">{{authError}}</p></section>
+ <section v-if="principal && principal.role==='Admin'"><h2>{{lang==='vi'?'Quản trị tài khoản':'Account administration'}}</h2>
+ <form @submit.prevent="createAccount"><div class="fields"><label>{{messages[lang].username}}<input v-model="newUsername" autocomplete="off" minlength="3" maxlength="64" pattern="[a-z0-9._-]+" required></label><label>{{messages[lang].password}}<input type="password" v-model="newPassword" autocomplete="new-password" minlength="12" maxlength="1024" required></label><label>{{lang==='vi'?'Vai trò':'Role'}}<select v-model="newRole"><option v-for="role in roles" :key="role">{{role}}</option></select></label></div><button :disabled="adminBusy">{{lang==='vi'?'Tạo tài khoản':'Create account'}}</button></form>
+ <button type="button" :disabled="adminBusy" @click="adminRequest()">{{lang==='vi'?'Tải danh sách tài khoản':'Load accounts'}}</button><p v-if="adminError" role="alert">{{adminError}}</p>
+ <ul><li v-for="a in adminAccounts" :key="a.accountId"><strong>{{a.username}}</strong> · {{a.role}} · {{a.enabled?(lang==='vi'?'Hoạt động':'Enabled'):(lang==='vi'?'Đã khóa':'Disabled')}} <select v-model="selectedRoles[a.accountId]" :disabled="adminBusy || a.accountId===principal.id" :aria-label="lang==='vi'?'Vai trò':'Role'"><option v-for="role in roles" :key="role">{{role}}</option></select><button type="button" :disabled="adminBusy || a.accountId===principal.id || selectedRoles[a.accountId]===a.role" @click="changeRole(a)">{{lang==='vi'?'Đổi vai trò':'Change role'}}</button><button type="button" :disabled="adminBusy || a.accountId===principal.id" @click="toggleAccount(a)">{{a.enabled?(lang==='vi'?'Khóa':'Disable'):(lang==='vi'?'Mở khóa':'Enable')}}</button></li></ul></section>
  <section><h2>{{messages[lang].jobs}}</h2><p class="notice">{{messages[lang].warning}}</p><div class="fields"><label>{{messages[lang].tenant}}<input v-model="tenant"></label><label>{{messages[lang].server}}<input v-model="server"></label><label>{{messages[lang].platform}}<select v-model="platform"><option value="windows">Windows</option></select></label><label>{{messages[lang].name}}<input v-model="name"></label><label>{{messages[lang].host}}<input v-model="hostname"></label><label>{{messages[lang].port}}<input type="number" min="1" max="65535" v-model.number="port"></label></div><div class="actions"><button type="button" @click="validate">{{messages[lang].check}}</button><button type="button" :disabled="!token" @click="enqueue">{{messages[lang].enqueue}}</button><button type="button" :disabled="!token" @click="loadJobs">{{messages[lang].refresh}}</button><button v-if="principal && principal.role==='Admin'" type="button" @click="loadServerMetrics">{{messages[lang].loadAgent}}</button></div><div v-if="serverMetrics"><h3>{{messages[lang].agentMetrics}}</h3><p>{{messages[lang].received}}: {{serverMetrics.receivedUtc}}</p><p>{{serverMetrics.snapshot.host.machineName}}</p><p v-if="serverMetrics.snapshot.host.cpuPercent !== null">CPU: {{serverMetrics.snapshot.host.cpuPercent}}%</p><p v-if="serverMetrics.snapshot.host.memory">{{messages[lang].memory}}: {{gib(serverMetrics.snapshot.host.memory.availableBytes)}} / {{gib(serverMetrics.snapshot.host.memory.totalBytes)}}</p><p v-for="service in serverMetrics.snapshot.services" :key="service.name">{{service.name}}: {{service.state}}</p><p v-for="disk in serverMetrics.snapshot.host.disks" :key="disk.name">{{disk.name}} — {{messages[lang].disk}}: {{gib(disk.availableBytes)}} / {{gib(disk.totalBytes)}}</p></div><pre v-if="result" aria-live="polite">{{result}}</pre><p v-if="jobs && jobs.length===0">{{messages[lang].noJobs}}</p><ul v-if="jobs"><li v-for="job in jobs" :key="job.jobId">{{job.siteName}} · {{job.hostname}} · {{job.serverId}} · {{job.leaseExpired ? messages[lang].expired : job.state}}</li></ul></section></main>`
 }).mount('#app');
