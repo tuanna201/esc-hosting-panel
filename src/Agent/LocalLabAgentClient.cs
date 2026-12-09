@@ -168,6 +168,70 @@ public sealed class LocalLabAgentClient : IDisposable
         finally { journal?.Dispose(); }
     }
 
+    internal async Task<LabAgentResult> RunRetentionCleanupOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var response = await http.PostAsync("/agent/v1/backup-retention/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabRetentionCleanupLease>(cancellationToken) ?? throw new InvalidOperationException("Missing retention cleanup lease.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.BackupId == Guid.Empty || lease.SiteId == Guid.Empty ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(30))
+            throw new InvalidOperationException("Invalid retention cleanup lease.");
+
+        var success = false;
+        string? error = null;
+        try
+        {
+            await BackupMaintenanceAction.CleanupExpiredAsync(
+                lease.BackupId, lease.SiteId,
+                new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
+                cancellationToken);
+            success = true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch { error = "retention-cleanup-failed"; }
+
+        using var complete = await http.PostAsJsonAsync($"/agent/v1/backup-retention/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, success, errorCode = error }, cancellationToken);
+        complete.EnsureSuccessStatusCode();
+        return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
+    internal async Task<LabAgentResult> RunBackupExportOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var response = await http.PostAsync("/agent/v1/backup-exports/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabBackupExportLease>(cancellationToken) ?? throw new InvalidOperationException("Missing backup export lease.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.ExportId == Guid.Empty || lease.BackupId == Guid.Empty || lease.SiteId == Guid.Empty ||
+            lease.Items is null || lease.Items.Count is < 1 or > 101 || lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(2))
+            throw new InvalidOperationException("Invalid backup export lease.");
+
+        var result = await BackupMaintenanceAction.CreateExportAsync(
+            lease.ExportId, lease.BackupId, lease.SiteId, lease.ManifestSha256,
+            new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
+            lease.Items.Select(i => new BackupMaintenanceAction.ExportItem(i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.SizeBytes,i.Sha256,i.StorageKey)).ToArray(),
+            cancellationToken);
+        try
+        {
+            await using var input = new FileStream(result.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024*1024, FileOptions.Asynchronous|FileOptions.SequentialScan);
+            using var content = new StreamContent(input, 1024*1024);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/zip");
+            content.Headers.ContentLength = checked((long)result.SizeBytes);
+            var url = $"/agent/v1/backup-exports/{lease.ExportId:D}/upload?operationId={lease.OperationId:D}&leaseToken={lease.LeaseToken:D}";
+            using var request = new HttpRequestMessage(HttpMethod.Put, url) { Content = content };
+            using var upload = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            upload.EnsureSuccessStatusCode();
+            return LabAgentResult.Succeeded;
+        }
+        finally
+        {
+            BackupMaintenanceAction.DeleteExportFile(result.Path);
+        }
+    }
+
     internal async Task<LabAgentResult> RunRestoreOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
@@ -356,6 +420,9 @@ public sealed class LocalLabAgentClient : IDisposable
         }
     }
 
+    private sealed record LabRetentionCleanupLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, DateTime ExpiresUtc);
+    private sealed record LabBackupExportItem(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string Sha256, string StorageKey);
+    private sealed record LabBackupExportLease(Guid OperationId, Guid LeaseToken, Guid ExportId, Guid BackupId, Guid SiteId, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupExportItem> Items, DateTime ExpiresUtc);
     private sealed record LabRestoreArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName, string? LoginName, ulong SizeBytes, string Sha256, string StorageKey);
     private sealed record LabRestoreOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string DocumentRoot, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabRestoreArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabBackupArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName);
