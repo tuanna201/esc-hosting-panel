@@ -81,8 +81,94 @@ VALUES(@id,@tenant,@plan,@name,'active',@source,@service,UTC_TIMESTAMP(6),@ends,
         if(subscriptionId==Guid.Empty||status is not("active" or "suspended" or "cancelled"))throw new ArgumentException("Invalid subscription status.");
         await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return AccountStateResult.Forbidden;
-        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="UPDATE hosting_subscriptions SET status=@status,updated_utc=UTC_TIMESTAMP(6) WHERE subscription_id=@id";cmd.Parameters.AddWithValue("@status",status);cmd.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));if(await cmd.ExecuteNonQueryAsync(token)!=1)return AccountStateResult.NotFound;
-        await AuditAsync(conn,tx,accountId,"hosting.subscription.status",subscriptionId.ToString("D"),subscriptionId,token);await tx.CommitAsync(token);return AccountStateResult.Success;
+
+        string current;
+        await using(var select=conn.CreateCommand())
+        {
+            select.Transaction=tx;
+            select.CommandText="SELECT status FROM hosting_subscriptions WHERE subscription_id=@id FOR UPDATE";
+            select.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
+            var value=await select.ExecuteScalarAsync(token) as string;
+            if(value is null)return AccountStateResult.NotFound;
+            current=value;
+        }
+        if(current=="cancelled"&&status!="cancelled")return AccountStateResult.Conflict;
+        if(current==status){await tx.CommitAsync(token);return AccountStateResult.Success;}
+
+        var stopping=status is "suspended" or "cancelled";
+        if(stopping)
+        {
+            await using var leased=conn.CreateCommand();leased.Transaction=tx;
+            leased.CommandText="SELECT COUNT(*) FROM provisioning_jobs WHERE subscription_id=@subscription AND state='leased'";
+            leased.Parameters.AddWithValue("@subscription",subscriptionId.ToString("D"));
+            if(Convert.ToInt64(await leased.ExecuteScalarAsync(token))!=0)return AccountStateResult.Conflict;
+        }
+
+        var sites=new List<Guid>();
+        await using(var site=conn.CreateCommand())
+        {
+            site.Transaction=tx;
+            site.CommandText=@"SELECT w.site_id
+FROM hosting_websites w
+JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded'
+WHERE w.subscription_id=@subscription
+ORDER BY w.site_id
+FOR UPDATE";
+            site.Parameters.AddWithValue("@subscription",subscriptionId.ToString("D"));
+            await using var r=await site.ExecuteReaderAsync(token);
+            while(await r.ReadAsync(token))sites.Add(Guid.Parse(r.GetString(0)));
+        }
+
+        if(sites.Count>0)
+        {
+            await using var active=conn.CreateCommand();active.Transaction=tx;
+            active.CommandText=@"SELECT COUNT(*)
+FROM website_operations o
+JOIN hosting_websites w ON w.site_id=o.site_id
+WHERE w.subscription_id=@subscription AND o.state IN('queued','leased','needsAttention')";
+            active.Parameters.AddWithValue("@subscription",subscriptionId.ToString("D"));
+            if(Convert.ToInt64(await active.ExecuteScalarAsync(token))!=0)return AccountStateResult.Conflict;
+        }
+
+        if(stopping)
+        {
+            await using var queued=conn.CreateCommand();queued.Transaction=tx;
+            queued.CommandText=@"UPDATE provisioning_jobs
+SET state='needsAttention'
+WHERE subscription_id=@subscription AND state='queued'";
+            queued.Parameters.AddWithValue("@subscription",subscriptionId.ToString("D"));
+            await queued.ExecuteNonQueryAsync(token);
+        }
+
+        await using(var update=conn.CreateCommand())
+        {
+            update.Transaction=tx;
+            update.CommandText="UPDATE hosting_subscriptions SET status=@status,updated_utc=UTC_TIMESTAMP(6) WHERE subscription_id=@id";
+            update.Parameters.AddWithValue("@status",status);
+            update.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
+            if(await update.ExecuteNonQueryAsync(token)!=1)return AccountStateResult.NotFound;
+        }
+
+        var correlation=Guid.NewGuid();
+        var operationKind=stopping?"stop":"start";
+        foreach(var siteId in sites)
+        {
+            var operationId=Guid.NewGuid();
+            await using var op=conn.CreateCommand();op.Transaction=tx;
+            op.CommandText=@"INSERT INTO website_operations(operation_id,site_id,actor_id,operation_kind,state,idempotency_key,created_utc)
+VALUES(@id,@site,@actor,@kind,'queued',@key,UTC_TIMESTAMP(6))";
+            op.Parameters.AddWithValue("@id",operationId.ToString("D"));
+            op.Parameters.AddWithValue("@site",siteId.ToString("D"));
+            op.Parameters.AddWithValue("@actor",accountId.ToString("D"));
+            op.Parameters.AddWithValue("@kind",operationKind);
+            op.Parameters.AddWithValue("@key","subscription-"+correlation.ToString("N")+"-"+siteId.ToString("N"));
+            await op.ExecuteNonQueryAsync(token);
+            await AuditAsync(conn,tx,accountId,"hosting.subscription.website."+operationKind,siteId.ToString("D"),correlation,token);
+        }
+
+        await AuditAsync(conn,tx,accountId,"hosting.subscription.status."+status,subscriptionId.ToString("D"),correlation,token);
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
     }
 
     public async Task<SubscriptionUsageSummary?> GetUsageAsync(Guid accountId,Guid sessionId,string tenantId,Guid subscriptionId,CancellationToken token=default)
