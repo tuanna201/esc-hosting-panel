@@ -12,6 +12,7 @@ createApp({
   const tenant=ref(''), server=ref(''), platform=ref('windows'), name=ref(''), hostname=ref(''), port=ref(80), jobs=ref(null), result=ref(''), serverMetrics=ref(null);
   const adminAccounts=ref([]), adminBusy=ref(false), adminError=ref(''), newUsername=ref(''), newPassword=ref(''), newRole=ref('Customer'), selectedRoles=ref({});
   const roles=['Admin','Reseller','Customer'];
+  const adminTenants=ref([]), tenantMembers=ref([]), tenantBusy=ref(false), tenantError=ref(''), newTenantId=ref(''), newTenantName=ref(''), selectedTenant=ref(''), selectedMember=ref('');
   let idempotencyKey = null, jobsGeneration = 0, metricsGeneration = 0, authGeneration = 0, resultGeneration = 0;
   watch([tenant, server, platform, name, hostname, port], () => { idempotencyKey = null; resultGeneration++; }, { flush:'sync' });
   watch(tenant, () => { jobsGeneration++; jobs.value=null; result.value=''; }, { flush:'sync' });
@@ -44,7 +45,7 @@ createApp({
    } catch(e) { if(generation===authGeneration) { token.value=''; principal.value=null; authError.value=e.message; } }
    finally { if(generation===authGeneration) { password.value=''; totpCode.value=''; recoveryCode.value=''; signingIn.value=false; } }
   }
-  function clearSession() { adminAccounts.value=[]; adminBusy.value=false; adminError.value=''; newUsername.value=''; newPassword.value=''; newRole.value='Customer'; selectedRoles.value={}; recoveryCodes.value=[]; recoveryCode.value=''; recoveryMode.value=false; mfaSecret.value=''; mfaPassword.value=''; mfaCode.value=''; totpCode.value=''; mfaBusy.value=false; activeSessions.value=[]; authGeneration++; resultGeneration++; signingIn.value=false; jobsGeneration++; metricsGeneration++; token.value=''; principal.value=null; jobs.value=null; result.value=''; serverMetrics.value=null; idempotencyKey=null; }
+  function clearSession() { adminTenants.value=[]; tenantMembers.value=[]; tenantBusy.value=false; tenantError.value=''; newTenantId.value=''; newTenantName.value=''; selectedTenant.value=''; selectedMember.value=''; adminAccounts.value=[]; adminBusy.value=false; adminError.value=''; newUsername.value=''; newPassword.value=''; newRole.value='Customer'; selectedRoles.value={}; recoveryCodes.value=[]; recoveryCode.value=''; recoveryMode.value=false; mfaSecret.value=''; mfaPassword.value=''; mfaCode.value=''; totpCode.value=''; mfaBusy.value=false; activeSessions.value=[]; authGeneration++; resultGeneration++; signingIn.value=false; jobsGeneration++; metricsGeneration++; token.value=''; principal.value=null; jobs.value=null; result.value=''; serverMetrics.value=null; idempotencyKey=null; }
   async function signOut() {
    const previous=token.value;
    clearSession();
@@ -113,6 +114,47 @@ createApp({
    if(!window.confirm(lang.value==='vi'?'Xác nhận thay đổi trạng thái tài khoản?':'Confirm account state change?')) return;
    return adminRequest('/'+encodeURIComponent(account.accountId)+'/enabled','PUT',{enabled:!account.enabled});
   }
+  async function tenantRequest(action, memberId=null) {
+   if(tenantBusy.value || principal.value?.role!=='Admin') return;
+   const generation=authGeneration, requestedToken=token.value, requestedTenant=selectedTenant.value;
+   const current=()=>generation===authGeneration && requestedToken===token.value;
+   const headers={Authorization:'Bearer '+requestedToken,'Content-Type':'application/json'};
+   tenantBusy.value=true; tenantError.value='';
+   const base='/api/v1/admin/tenants';
+   try {
+    if(action==='create') {
+     const response=await fetch(base,{method:'POST',headers,body:JSON.stringify({tenantId:newTenantId.value,displayName:newTenantName.value}),cache:'no-store'});
+     if(!response.ok) throw Error('HTTP '+response.status);
+     if(!current()) return;
+     selectedTenant.value=newTenantId.value; newTenantId.value=''; newTenantName.value=''; tenantMembers.value=[];
+    }
+    if(action==='assign' || action==='remove') {
+     if(!requestedTenant || !memberId) return;
+     const response=await fetch(base+'/'+encodeURIComponent(requestedTenant)+'/members/'+encodeURIComponent(memberId),{method:'PUT',headers,body:JSON.stringify({assigned:action==='assign'}),cache:'no-store'});
+     if(!response.ok) throw Error('HTTP '+response.status);
+     if(!current()) return;
+    }
+    if(action==='list' || action==='create') {
+     const response=await fetch(base,{headers,cache:'no-store'});
+     if(!response.ok) throw Error('HTTP '+response.status);
+     const data=await response.json();
+     if(!current()) return;
+     adminTenants.value=data;
+    }
+    const target=selectedTenant.value;
+    if(target) {
+     const response=await fetch(base+'/'+encodeURIComponent(target)+'/members',{headers,cache:'no-store'});
+     if(!response.ok) throw Error('HTTP '+response.status);
+     const data=await response.json();
+     if(current() && selectedTenant.value===target) tenantMembers.value=data;
+    } else if(current()) tenantMembers.value=[];
+   } catch(e) { if(current()) { tenantError.value=e.message; tenantMembers.value=[]; } }
+   finally { if(current()) tenantBusy.value=false; }
+  }
+  function changeMembership(action, memberId) {
+   if(!window.confirm(lang.value==='vi'?'Thay đổi quyền Tenant sẽ thu hồi phiên của tài khoản. Tiếp tục?':'Changing tenant membership revokes account sessions. Continue?')) return;
+   return tenantRequest(action,memberId);
+  }
   async function loadSessions() {
    const generation=authGeneration, requestedToken=token.value;
    try {
@@ -168,7 +210,7 @@ createApp({
     if(generation===resultGeneration && tenant.value===requestedTenant && token.value===requestedToken) result.value=JSON.stringify(data,null,2);
    } catch(e){if(generation===resultGeneration && tenant.value===requestedTenant && token.value===requestedToken) result.value=e.message;}
   }
-  return {adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
+  return {adminTenants,tenantMembers,tenantBusy,tenantError,newTenantId,newTenantName,selectedTenant,selectedMember,tenantRequest,changeMembership,adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
  },
  template:`<main><header><div class="brand"><span class="brand-mark" aria-hidden="true">ESC</span><div><h1>ESC Hosting Panel</h1><p>{{messages[lang].subtitle}}</p></div></div><button class="language" type="button" @click="lang=lang==='vi'?'en':'vi'">{{lang==='vi'?'English':'Tiếng Việt'}}</button></header>
  <section><h2>{{messages[lang].health}}</h2><p class="status" :class="status==='ok' ? 'status-ok' : (status==='offline' ? 'status-offline' : 'status-pending')" role="status"><span class="status-dot" aria-hidden="true"></span>{{status}}</p><label>{{messages[lang].key}}<input type="password" v-model="devKey" autocomplete="off"></label></section>
@@ -178,5 +220,10 @@ createApp({
  <form @submit.prevent="createAccount"><div class="fields"><label>{{messages[lang].username}}<input v-model="newUsername" autocomplete="off" minlength="3" maxlength="64" pattern="[a-z0-9._-]+" required></label><label>{{messages[lang].password}}<input type="password" v-model="newPassword" autocomplete="new-password" minlength="12" maxlength="1024" required></label><label>{{lang==='vi'?'Vai trò':'Role'}}<select v-model="newRole"><option v-for="role in roles" :key="role">{{role}}</option></select></label></div><button :disabled="adminBusy">{{lang==='vi'?'Tạo tài khoản':'Create account'}}</button></form>
  <button type="button" :disabled="adminBusy" @click="adminRequest()">{{lang==='vi'?'Tải danh sách tài khoản':'Load accounts'}}</button><p v-if="adminError" role="alert">{{adminError}}</p>
  <ul><li v-for="a in adminAccounts" :key="a.accountId"><strong>{{a.username}}</strong> · {{a.role}} · {{a.enabled?(lang==='vi'?'Hoạt động':'Enabled'):(lang==='vi'?'Đã khóa':'Disabled')}} <select v-model="selectedRoles[a.accountId]" :disabled="adminBusy || a.accountId===principal.id" :aria-label="lang==='vi'?'Vai trò':'Role'"><option v-for="role in roles" :key="role">{{role}}</option></select><button type="button" :disabled="adminBusy || a.accountId===principal.id || selectedRoles[a.accountId]===a.role" @click="changeRole(a)">{{lang==='vi'?'Đổi vai trò':'Change role'}}</button><button type="button" :disabled="adminBusy || a.accountId===principal.id" @click="toggleAccount(a)">{{a.enabled?(lang==='vi'?'Khóa':'Disable'):(lang==='vi'?'Mở khóa':'Enable')}}</button></li></ul></section>
+ <section v-if="principal && principal.role==='Admin'"><h2>{{lang==='vi'?'Quản lý Tenant':'Tenant management'}}</h2>
+ <form @submit.prevent="tenantRequest('create')"><div class="fields"><label>{{lang==='vi'?'Mã Tenant':'Tenant ID'}}<input v-model="newTenantId" maxlength="128" required></label><label>{{lang==='vi'?'Tên hiển thị':'Display name'}}<input v-model="newTenantName" maxlength="200" required></label></div><button :disabled="tenantBusy">{{lang==='vi'?'Tạo Tenant':'Create tenant'}}</button></form>
+ <button type="button" :disabled="tenantBusy" @click="tenantRequest('list')">{{lang==='vi'?'Tải danh sách Tenant':'Load tenants'}}</button>
+ <label>{{lang==='vi'?'Chọn Tenant':'Select tenant'}}<select v-model="selectedTenant" :disabled="tenantBusy" @change="tenantMembers=[];tenantRequest('members')"><option value="">—</option><option v-for="t in adminTenants" :key="t.tenantId" :value="t.tenantId">{{t.displayName}} ({{t.tenantId}})</option></select></label>
+ <div v-if="selectedTenant"><h3>{{lang==='vi'?'Thành viên':'Members'}}</h3><button type="button" :disabled="adminBusy" @click="adminRequest()">{{lang==='vi'?'Tải danh sách tài khoản':'Load accounts'}}</button><label>{{lang==='vi'?'Tài khoản':'Account'}}<select v-model="selectedMember" :disabled="tenantBusy"><option value="">—</option><option v-for="a in adminAccounts.filter(x=>x.role==='Reseller'||x.role==='Customer')" :key="a.accountId" :value="a.accountId">{{a.username}} ({{a.role}})</option></select></label><button type="button" :disabled="tenantBusy || !selectedMember" @click="changeMembership('assign',selectedMember)">{{lang==='vi'?'Cấp quyền':'Assign'}}</button><ul><li v-for="m in tenantMembers" :key="m.accountId">{{m.username}} · {{m.role}} <button type="button" :disabled="tenantBusy" @click="changeMembership('remove',m.accountId)">{{lang==='vi'?'Thu hồi quyền':'Remove'}}</button></li></ul></div><p v-if="tenantError" role="alert">{{tenantError}}</p></section>
  <section><h2>{{messages[lang].jobs}}</h2><p class="notice">{{messages[lang].warning}}</p><div class="fields"><label>{{messages[lang].tenant}}<input v-model="tenant"></label><label>{{messages[lang].server}}<input v-model="server"></label><label>{{messages[lang].platform}}<select v-model="platform"><option value="windows">Windows</option></select></label><label>{{messages[lang].name}}<input v-model="name"></label><label>{{messages[lang].host}}<input v-model="hostname"></label><label>{{messages[lang].port}}<input type="number" min="1" max="65535" v-model.number="port"></label></div><div class="actions"><button type="button" @click="validate">{{messages[lang].check}}</button><button type="button" :disabled="!token" @click="enqueue">{{messages[lang].enqueue}}</button><button type="button" :disabled="!token" @click="loadJobs">{{messages[lang].refresh}}</button><button v-if="principal && principal.role==='Admin'" type="button" @click="loadServerMetrics">{{messages[lang].loadAgent}}</button></div><div v-if="serverMetrics"><h3>{{messages[lang].agentMetrics}}</h3><p>{{messages[lang].received}}: {{serverMetrics.receivedUtc}}</p><p>{{serverMetrics.snapshot.host.machineName}}</p><p v-if="serverMetrics.snapshot.host.cpuPercent !== null">CPU: {{serverMetrics.snapshot.host.cpuPercent}}%</p><p v-if="serverMetrics.snapshot.host.memory">{{messages[lang].memory}}: {{gib(serverMetrics.snapshot.host.memory.availableBytes)}} / {{gib(serverMetrics.snapshot.host.memory.totalBytes)}}</p><p v-for="service in serverMetrics.snapshot.services" :key="service.name">{{service.name}}: {{service.state}}</p><p v-for="disk in serverMetrics.snapshot.host.disks" :key="disk.name">{{disk.name}} — {{messages[lang].disk}}: {{gib(disk.availableBytes)}} / {{gib(disk.totalBytes)}}</p></div><pre v-if="result" aria-live="polite">{{result}}</pre><p v-if="jobs && jobs.length===0">{{messages[lang].noJobs}}</p><ul v-if="jobs"><li v-for="job in jobs" :key="job.jobId">{{job.siteName}} · {{job.hostname}} · {{job.serverId}} · {{job.leaseExpired ? messages[lang].expired : job.state}}</li></ul></section></main>`
 }).mount('#app');
