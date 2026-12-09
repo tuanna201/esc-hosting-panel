@@ -8,6 +8,7 @@ using System.Text.Json;
 namespace Esc.Panel.Agent;
 public enum LabAgentResult { NoJobs, NeedsAttention, Succeeded }
 internal sealed record UsageCollectionResult(int Reported,int Failed);
+internal sealed record FsrmReconcileResult(int Configured,int Failed);
 // Local test transport only; IIS execution requires explicit disposable-VM gates.
 public sealed class LocalLabAgentClient : IDisposable
 {
@@ -59,7 +60,11 @@ public sealed class LocalLabAgentClient : IDisposable
         foreach(var site in sites)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            try{reports.Add(await WindowsSiteUsageCollector.CollectAsync(privateRoot,new SiteUsageTarget(site.SiteId,site.DocumentRoot),cancellationToken));}
+            try
+            {
+                var siteParent=ManagedStorageLayout.SiteParent(privateRoot,site.SubscriptionId);
+                reports.Add(await WindowsSiteUsageCollector.CollectAsync(siteParent,new SiteUsageTarget(site.SiteId,site.DocumentRoot),cancellationToken));
+            }
             catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
             catch{failed++;}
         }
@@ -69,6 +74,36 @@ public sealed class LocalLabAgentClient : IDisposable
             report.EnsureSuccessStatusCode();
         }
         return new(reports.Count,failed);
+    }
+    internal async Task<FsrmReconcileResult> ReconcileFsrmAsync(string privateRoot,CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if(!Path.IsPathFullyQualified(privateRoot))throw new ArgumentException("Absolute private root required.");
+        using var inventory=await http.GetAsync("/agent/v1/fsrm/quotas",cancellationToken);
+        inventory.EnsureSuccessStatusCode();
+        var quotas=await inventory.Content.ReadFromJsonAsync<IReadOnlyList<LabFsrmQuota>>(cancellationToken)??Array.Empty<LabFsrmQuota>();
+        if(quotas.Count>1000)throw new InvalidOperationException("FSRM quota inventory exceeds server limit.");
+        var reports=new List<LabFsrmReport>(quotas.Count);var configured=0;var failed=0;
+        foreach(var quota in quotas)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            FsrmApplyResult result;
+            try
+            {
+                var root=ManagedStorageLayout.SubscriptionRoot(privateRoot,quota.SubscriptionId);
+                result=await FsrmQuotaAction.EnsureHardQuotaAsync(root,quota.DiskQuotaMb,cancellationToken);
+            }
+            catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+            catch{result=new(false,"failed","fsrm-reconcile-failed");}
+            if(result.Success)configured++;else failed++;
+            reports.Add(new(quota.SubscriptionId,quota.DiskQuotaMb,result.Success,result.Status,result.ErrorCode,DateTime.UtcNow));
+        }
+        if(reports.Count>0)
+        {
+            using var report=await http.PostAsJsonAsync("/agent/v1/fsrm/report",reports,cancellationToken);
+            report.EnsureSuccessStatusCode();
+        }
+        return new(configured,failed);
     }
     public async Task<LabAgentResult> CheckOnceAsync(CancellationToken cancellationToken = default)
     {
@@ -96,6 +131,7 @@ public sealed class LocalLabAgentClient : IDisposable
         var lease = await response.Content.ReadFromJsonAsync<LabLease>(cancellationToken) ?? throw new InvalidOperationException("Missing job.");
         var valid = lease.JobId != Guid.Empty && lease.LeaseToken != Guid.Empty &&
             lease.Platform == "windows" && lease.Site is not null &&
+            (lease.SubscriptionId is null || (lease.SubscriptionId!=Guid.Empty && lease.DiskQuotaMb is >=128 and <=10_485_760)) &&
             SiteValidator.Validate(lease.Site).Count == 0 &&
             lease.Site.Hostname!.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase) &&
             lease.Site.Port == 49377 && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(30);
@@ -106,9 +142,18 @@ public sealed class LocalLabAgentClient : IDisposable
             if (valid)
             {
                 journal = LocalJobJournal.Create(privateRoot, lease.JobId);
+                var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId);
+                if(lease.SubscriptionId is { } subscriptionId)
+                {
+                    if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM")!="DISPOSABLE_VM_ONLY")
+                        throw new InvalidOperationException("FSRM hard quota is required for subscription provisioning.");
+                    var quotaResult=await FsrmQuotaAction.EnsureHardQuotaAsync(ManagedStorageLayout.SubscriptionRoot(privateRoot,subscriptionId),lease.DiskQuotaMb!.Value,cancellationToken);
+                    if(!quotaResult.Success)throw new InvalidOperationException("FSRM hard quota could not be verified.");
+                    await journal.RecordAsync("fsrm","hard-quota-verified",cancellationToken);
+                }
                 var name = IisPoolCreateStep.PoolName(lease.JobId);
-                var directory = Path.Combine(Path.GetFullPath(privateRoot), name);
-                var steps = WindowsSitePlan.Create(lease.JobId, privateRoot, lease.Site!.Hostname!, lease.Site.Port).ToList();
+                var directory = Path.Combine(Path.GetFullPath(siteParent), name);
+                var steps = WindowsSitePlan.Create(lease.JobId, siteParent, lease.Site!.Hostname!, lease.Site.Port).ToList();
                 steps.Add(new LabWelcomePageStep(directory));
                 steps.Add(new LabSiteStartStep(lease.JobId, lease.Site.Hostname!, lease.Site.Port, directory, journal));
                 var result = await ProvisioningWorkflow.ExecuteJournaledAsync(steps, journal, cancellationToken);
@@ -143,21 +188,22 @@ public sealed class LocalLabAgentClient : IDisposable
             if (valid)
             {
                 journal = LocalJobJournal.Create(privateRoot, lease.OperationId);
+                var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId);
                 await journal.RecordAsync("website-operation", "starting-" + lease.Kind, cancellationToken);
                 if (lease.Kind == "applySettings")
-                    IisHostingSettingsAction.Apply(lease.SiteId, privateRoot, lease.Hostnames, lease.Port, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion, lease.CpuLimitPercent, lease.PrivateMemoryMb);
+                    IisHostingSettingsAction.Apply(lease.SiteId, siteParent, lease.Hostnames, lease.Port, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion, lease.CpuLimitPercent, lease.PrivateMemoryMb);
                 else if (lease.Kind == "applyWebRules")
-                    IisWebRulesAction.Apply(lease.SiteId, privateRoot, lease.DocumentRoot,
+                    IisWebRulesAction.Apply(lease.SiteId, siteParent, lease.DocumentRoot,
                         lease.HttpRules.Select(r => new IisWebRulesAction.Rule(r.RuleId, r.Kind, r.SourcePath, r.TargetValue, r.StatusCode)).ToArray());
                 else if (lease.Kind == "syncTransfer")
                 {
-                    WindowsSftpAccessAction.Apply(lease.SiteId, privateRoot, lease.DocumentRoot,
+                    WindowsSftpAccessAction.Apply(lease.SiteId, siteParent, lease.DocumentRoot,
                         lease.TransferAccess.Select(a => new WindowsSftpAccessAction.Profile(a.AccessId, a.Protocol, a.LoginName, a.SshPublicKey, a.Enabled)).ToArray());
                     var ftp = lease.TransferAccess.SingleOrDefault(a => a.Protocol == "ftp");
                     if (ftp is not null)
                     {
                         if (ftp.ListenPort is null) throw new InvalidOperationException("FTP profile is missing a listen port.");
-                        var ftpResult = WindowsFtpAccessAction.Apply(lease.SiteId, lease.PrimaryHostname, privateRoot, lease.DocumentRoot,
+                        var ftpResult = WindowsFtpAccessAction.Apply(lease.SiteId, lease.PrimaryHostname, siteParent, lease.DocumentRoot,
                             new WindowsFtpAccessAction.Profile(ftp.AccessId, ftp.LoginName, ftp.ListenPort.Value, ftp.Enabled));
                         if (ftpResult is not null)
                         {
@@ -168,10 +214,10 @@ public sealed class LocalLabAgentClient : IDisposable
                     }
                 }
                 else if (lease.Kind == "syncTasks")
-                    WindowsScheduledTaskAction.Apply(lease.SiteId, lease.PrimaryHostname, lease.Port, privateRoot, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion,
+                    WindowsScheduledTaskAction.Apply(lease.SiteId, lease.PrimaryHostname, lease.Port, siteParent, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion,
                         lease.ScheduledTasks.Select(t => new WindowsScheduledTaskAction.TaskDefinition(t.TaskId, t.Name, t.ActionKind, t.ActionValue, t.ScheduleKind, t.ScheduleValue, t.Enabled)).ToArray());
                 else
-                    IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, privateRoot, lease.DocumentRoot);
+                    IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, siteParent, lease.DocumentRoot);
                 await journal.RecordAsync("website-operation", "verified", cancellationToken);
                 success = true;
             }
@@ -289,7 +335,7 @@ public sealed class LocalLabAgentClient : IDisposable
         try
         {
             result = await RestoreExecutionAction.ExecuteAsync(
-                lease.OperationId, lease.BackupId, lease.SiteId, privateRoot, lease.DocumentRoot, lease.ManifestSha256,
+                lease.OperationId, lease.BackupId, lease.SiteId, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId), lease.DocumentRoot, lease.ManifestSha256,
                 new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
                 lease.Items.Select(i => new RestoreExecutionAction.RestoreLeaseItem(
                     i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.DatabaseName,i.LoginName,i.SizeBytes,i.Sha256,i.StorageKey)).ToArray(),
@@ -325,7 +371,7 @@ public sealed class LocalLabAgentClient : IDisposable
             throw new InvalidOperationException("Invalid backup operation lease.");
 
         var result = await BackupExecutionAction.CreateAsync(
-            lease.BackupId, lease.SiteId, privateRoot, lease.DocumentRoot,
+            lease.BackupId, lease.SiteId, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId), lease.DocumentRoot,
             new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
             lease.Items.Select(i => new BackupExecutionAction.BackupLeaseItem(i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.DatabaseName)).ToArray(),
             cancellationToken);
@@ -398,7 +444,8 @@ public sealed class LocalLabAgentClient : IDisposable
         ManagedFileAction.Result result;
         try
         {
-            result = await ManagedFileAction.ExecuteAsync(lease.SiteId, privateRoot, lease.DocumentRoot, lease.Kind, lease.RelativePath, lease.DestinationPath, content, cancellationToken);
+            var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId);
+            result = await ManagedFileAction.ExecuteAsync(lease.SiteId, siteParent, lease.DocumentRoot, lease.Kind, lease.RelativePath, lease.DestinationPath, content, cancellationToken);
         }
         catch
         {
@@ -437,7 +484,7 @@ public sealed class LocalLabAgentClient : IDisposable
 
         try
         {
-            var issued = await AcmeStagingIssuer.IssueAsync(lease.SiteId, lease.Hostname, privateRoot, lease.DocumentRoot, accountEmail, protectedAccountKeyFile, cancellationToken);
+            var issued = await AcmeStagingIssuer.IssueAsync(lease.SiteId, lease.Hostname, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId), lease.DocumentRoot, accountEmail, protectedAccountKeyFile, cancellationToken);
             using var report = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/complete",
                 new { leaseToken = lease.LeaseToken, certificateSha256 = issued.Sha256, notAfterUtc = issued.NotAfterUtc }, cancellationToken);
             report.EnsureSuccessStatusCode();
@@ -456,22 +503,24 @@ public sealed class LocalLabAgentClient : IDisposable
         }
     }
 
-    private sealed record LabUsageSite(Guid SiteId,string DocumentRoot);
+    private sealed record LabUsageSite(Guid SiteId,Guid? SubscriptionId,string DocumentRoot);
+    private sealed record LabFsrmQuota(Guid SubscriptionId,int DiskQuotaMb,string QuotaState);
+    private sealed record LabFsrmReport(Guid SubscriptionId,int ConfiguredQuotaMb,bool HardLimit,string Status,string? ErrorCode,DateTime ReportedUtc);
     private sealed record LabRetentionCleanupLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, DateTime ExpiresUtc);
     private sealed record LabBackupExportItem(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string Sha256, string StorageKey);
     private sealed record LabBackupExportLease(Guid OperationId, Guid LeaseToken, Guid ExportId, Guid BackupId, Guid SiteId, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupExportItem> Items, DateTime ExpiresUtc);
     private sealed record LabRestoreArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName, string? LoginName, ulong SizeBytes, string Sha256, string StorageKey);
-    private sealed record LabRestoreOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string DocumentRoot, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabRestoreArtifactLease> Items, DateTime ExpiresUtc);
+    private sealed record LabRestoreOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, string DocumentRoot, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabRestoreArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabBackupArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName);
-    private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string Scope, string DocumentRoot, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
+    private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, string Scope, string DocumentRoot, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
-    private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
-    private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
+    private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
+    private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
     private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
     private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
     private sealed record LabWebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
-    private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules, IReadOnlyList<LabWebsiteTransferLease> TransferAccess, IReadOnlyList<LabWebsiteScheduledTaskLease> ScheduledTasks);
-    private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
+    private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules, IReadOnlyList<LabWebsiteTransferLease> TransferAccess, IReadOnlyList<LabWebsiteScheduledTaskLease> ScheduledTasks);
+    private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, Guid? SubscriptionId, int? DiskQuotaMb, SiteRequest? Site, DateTime ExpiresUtc);
     private static bool PrivateIpv4(IPAddress ip)
     {
         if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
