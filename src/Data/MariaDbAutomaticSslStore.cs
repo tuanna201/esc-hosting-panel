@@ -6,6 +6,7 @@ public sealed record WebsiteSslPolicy(string Mode, string Provider, int RenewBef
 public sealed record WebsiteSslOrder(Guid OrderId, string Hostname, string Provider, string State, DateTime CreatedUtc, DateTime UpdatedUtc, DateTime? NotAfterUtc, string? CertificateSha256, string? LastErrorCode);
 public sealed record WebsiteSslView(WebsiteSslPolicy Policy, IReadOnlyList<WebsiteSslOrder> Orders);
 public sealed record AcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, DateTime ExpiresUtc);
+public sealed record AgentAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
 
 public sealed class MariaDbAutomaticSslStore(string connectionString)
 {
@@ -64,7 +65,7 @@ JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id
 JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
 JOIN hosting_servers s ON s.server_id=w.server_id AND s.platform='windows' AND s.enabled=1
 JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
-WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded'
+WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded' AND j.port=80
 FOR UPDATE";
             site.Parameters.AddWithValue("@site", siteId.ToString("D"));
             site.Parameters.AddWithValue("@tenant", tenantId);
@@ -146,6 +147,106 @@ FOR UPDATE";
         var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing SSL lease expiry.")), DateTimeKind.Utc);
         await tx.CommitAsync(token);
         return new(orderId, lease, siteId, hostname, provider, expires);
+    }
+
+    public async Task<AgentAcmeOrderLease?> TryClaimAuthenticatedAsync(AgentIdentity identity, CancellationToken token = default)
+    {
+        if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256)) return null;
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return null;
+        Guid orderId, siteId;
+        string hostname, provider, documentRoot;
+        int port;
+        await using (var select = conn.CreateCommand())
+        {
+            select.Transaction = tx;
+            select.CommandText = @"SELECT o.order_id,o.site_id,o.hostname,o.provider,s.document_root,j.port
+FROM website_ssl_orders o
+JOIN website_ssl_policies p ON p.site_id=o.site_id AND p.mode='automatic'
+JOIN hosting_websites w ON w.site_id=o.site_id AND w.server_id=@server
+JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded' AND j.port=80
+JOIN website_hosting_settings s ON s.site_id=w.site_id
+JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
+WHERE o.state='queued' AND (o.lease_until_utc IS NULL OR o.lease_until_utc<=UTC_TIMESTAMP(6))
+ORDER BY o.created_utc,o.order_id
+LIMIT 1 FOR UPDATE SKIP LOCKED";
+            select.Parameters.AddWithValue("@server", identity.ServerId);
+            await using var reader = await select.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return null;
+            orderId = Guid.Parse(reader.GetString(0));
+            siteId = Guid.Parse(reader.GetString(1));
+            hostname = reader.GetString(2);
+            provider = reader.GetString(3);
+            documentRoot = reader.GetString(4);
+            port = reader.GetInt32(5);
+        }
+        var lease = Guid.NewGuid();
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = "UPDATE website_ssl_orders SET state='validating',lease_token=@lease,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 15 MINUTE),updated_utc=UTC_TIMESTAMP(6),last_error_code=NULL WHERE order_id=@id AND state='queued'";
+        update.Parameters.AddWithValue("@lease", lease.ToString("D"));
+        update.Parameters.AddWithValue("@id", orderId.ToString("D"));
+        if (await update.ExecuteNonQueryAsync(token) != 1) return null;
+        await using var expiry = conn.CreateCommand();
+        expiry.Transaction = tx;
+        expiry.CommandText = "SELECT lease_until_utc FROM website_ssl_orders WHERE order_id=@id";
+        expiry.Parameters.AddWithValue("@id", orderId.ToString("D"));
+        var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing SSL lease expiry.")), DateTimeKind.Utc);
+        await tx.CommitAsync(token);
+        return new(orderId, lease, siteId, hostname, provider, documentRoot, port, expires);
+    }
+
+    public async Task<bool> CompleteIssuedAuthenticatedAsync(AgentIdentity identity, Guid orderId, Guid leaseToken, string certificateSha256, DateTime notAfterUtc, CancellationToken token = default)
+    {
+        if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256) || orderId == Guid.Empty || leaseToken == Guid.Empty ||
+            certificateSha256.Length != 64 || certificateSha256.Any(c => !char.IsAsciiHexDigit(c)) || certificateSha256 != certificateSha256.ToUpperInvariant() ||
+            notAfterUtc.Kind != DateTimeKind.Utc || notAfterUtc <= DateTime.UtcNow.AddDays(1)) return false;
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return false;
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = @"UPDATE website_ssl_orders o
+JOIN hosting_websites w ON w.site_id=o.site_id
+SET o.state='issued',o.not_after_utc=@notAfter,o.certificate_sha256=@sha,o.lease_token=NULL,o.lease_until_utc=NULL,
+    o.challenge_token=NULL,o.key_authorization=NULL,o.last_error_code=NULL,o.updated_utc=UTC_TIMESTAMP(6)
+WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','finalizing','installing')
+  AND w.server_id=@server";
+        update.Parameters.AddWithValue("@notAfter", notAfterUtc);
+        update.Parameters.AddWithValue("@sha", certificateSha256);
+        update.Parameters.AddWithValue("@id", orderId.ToString("D"));
+        update.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
+        update.Parameters.AddWithValue("@server", identity.ServerId);
+        if (await update.ExecuteNonQueryAsync(token) != 1) return false;
+        await tx.CommitAsync(token);
+        return true;
+    }
+
+    public async Task<bool> FailAuthenticatedAsync(AgentIdentity identity, Guid orderId, Guid leaseToken, string errorCode, CancellationToken token = default)
+    {
+        if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256) || orderId == Guid.Empty || leaseToken == Guid.Empty ||
+            string.IsNullOrWhiteSpace(errorCode) || errorCode.Length > 64 || !errorCode.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) return false;
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return false;
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = @"UPDATE website_ssl_orders o
+JOIN hosting_websites w ON w.site_id=o.site_id
+SET o.state='failed',o.lease_token=NULL,o.lease_until_utc=NULL,o.challenge_token=NULL,o.key_authorization=NULL,
+    o.last_error_code=@error,o.updated_utc=UTC_TIMESTAMP(6)
+WHERE o.order_id=@id AND o.lease_token=@lease AND w.server_id=@server";
+        update.Parameters.AddWithValue("@error", errorCode);
+        update.Parameters.AddWithValue("@id", orderId.ToString("D"));
+        update.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
+        update.Parameters.AddWithValue("@server", identity.ServerId);
+        if (await update.ExecuteNonQueryAsync(token) != 1) return false;
+        await tx.CommitAsync(token);
+        return true;
     }
 
     public async Task<bool> SaveChallengeAsync(Guid orderId, Guid leaseToken, string orderUrl, string challengeToken, string keyAuthorization, CancellationToken token = default)
