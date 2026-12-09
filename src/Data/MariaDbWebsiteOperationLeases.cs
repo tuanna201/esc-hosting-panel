@@ -166,6 +166,18 @@ WHERE o.operation_id=@id AND w.server_id=@server AND o.state='leased'
         update.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
         if (await update.ExecuteNonQueryAsync(token) != 1) return false;
 
+        if (verifiedSuccess)
+        {
+            await using var retention = conn.CreateCommand();
+            retention.Transaction = tx;
+            retention.CommandText = @"INSERT INTO website_retention(site_id,state,retain_until_utc,updated_utc)
+SELECT site_id,'retained',DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 DAY),UTC_TIMESTAMP(6)
+FROM website_operations WHERE operation_id=@operation AND operation_kind='removeIis'
+ON DUPLICATE KEY UPDATE site_id=VALUES(site_id)";
+            retention.Parameters.AddWithValue("@operation", operationId.ToString("D"));
+            await retention.ExecuteNonQueryAsync(token);
+        }
+
         await AuditAsync(conn, tx, identity.ServerId, "website.operation.complete", operationId, verifiedSuccess ? "success" : "failure", token);
         await tx.CommitAsync(token);
         return true;
