@@ -30,7 +30,7 @@ internal static class RestoreExecutionAction
     }
 
     internal static async Task<Result> ExecuteAsync(Guid operationId,Guid backupId,Guid siteId,string privateRoot,string documentRoot,string expectedManifestSha,
-        IReadOnlyList<RestoreLeaseItem> items,CancellationToken token)
+        BackupStorageConfig storage,IReadOnlyList<RestoreLeaseItem> items,CancellationToken token)
     {
         if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE")!="DISPOSABLE_VM_ONLY")
             throw new InvalidOperationException("Restore lab gate is disabled.");
@@ -38,73 +38,87 @@ internal static class RestoreExecutionAction
             throw new ArgumentException("Invalid restore plan.");
 
         var backupRoot=RequiredSafeDirectory("ESC_AGENT_LAB_BACKUP_ROOT");
-        var setStorage=Path.Combine(backupRoot,siteId.ToString("N"),backupId.ToString("N"));
-        EnsureNoReparse(new DirectoryInfo(setStorage));
-        var manifestPath=Path.Combine(setStorage,"manifest.json");
-        if(!File.Exists(manifestPath)||(File.GetAttributes(manifestPath)&FileAttributes.ReparsePoint)!=0)return new(false,"manifest-missing");
-        if(!string.Equals(await Sha256Async(manifestPath,token),expectedManifestSha,StringComparison.Ordinal))return new(false,"manifest-checksum-mismatch");
+        var cacheRoot=Path.Combine(backupRoot,".restore-cache",operationId.ToString("N"));
+        if(Directory.Exists(cacheRoot))SafeDeleteTree(cacheRoot);
+        Directory.CreateDirectory(cacheRoot);EnsureNoReparse(new DirectoryInfo(cacheRoot));
 
-        var verified=new Dictionary<Guid,string>();
-        foreach(var item in items)
-        {
-            if(item.ItemId==Guid.Empty||!ValidSha(item.Sha256)||item.SizeBytes>1099511627776UL)return new(false,"invalid-artifact");
-            var path=ResolveArtifact(backupRoot,setStorage,item.StorageKey);
-            var info=new FileInfo(path);
-            if(!info.Exists||checked((ulong)info.Length)!=item.SizeBytes)return new(false,"artifact-size-mismatch");
-            if(!string.Equals(await Sha256Async(path,token),item.Sha256,StringComparison.Ordinal))return new(false,"artifact-checksum-mismatch");
-            verified.Add(item.ItemId,path);
-        }
-
-        var prepared=new List<PreparedRestore>();
         try
         {
-            foreach(var item in items.OrderBy(x=>x.Kind,StringComparer.Ordinal).ThenBy(x=>x.ItemId))
+            var manifestPath=Path.Combine(cacheRoot,"manifest.json");
+            await BackupStorageAction.MaterializeManifestAsync(storage,backupRoot,siteId,backupId,manifestPath,token);
+            if(!string.Equals(await Sha256Async(manifestPath,token),expectedManifestSha,StringComparison.Ordinal))
+                return new(false,"manifest-checksum-mismatch");
+
+            var verified=new Dictionary<Guid,string>();
+            foreach(var item in items)
             {
-                token.ThrowIfCancellationRequested();
-                if(item.Kind=="files")
-                    prepared.Add(await PrepareFilesAsync(operationId,siteId,privateRoot,documentRoot,verified[item.ItemId],token));
-                else if(item.Kind=="database"&&item.DatabaseId is not null&&item.Engine is not null&&item.DatabaseName is not null&&item.LoginName is not null)
-                    prepared.Add(item.Engine=="sqlserver"
-                        ? await PrepareSqlServerAsync(operationId,item.DatabaseId.Value,item.DatabaseName,item.LoginName,verified[item.ItemId],backupRoot,token)
-                        : item.Engine is "mysql" or "mariadb"
-                            ? await PrepareMySqlAsync(operationId,item.DatabaseId.Value,item.Engine,item.DatabaseName,item.LoginName,verified[item.ItemId],backupRoot,token)
-                            : throw new InvalidOperationException("Unsupported restore database engine."));
-                else throw new InvalidOperationException("Invalid restore artifact.");
+                if(item.ItemId==Guid.Empty||!ValidSha(item.Sha256)||item.SizeBytes>1099511627776UL)
+                    return new(false,"invalid-artifact");
+                var extension=item.Kind=="files"?".zip":item.Engine=="sqlserver"?".bak":".sql";
+                var path=Path.Combine(cacheRoot,item.ItemId.ToString("N")+extension);
+                await BackupStorageAction.MaterializeFileAsync(storage,backupRoot,siteId,backupId,item.StorageKey,path,token);
+                var info=new FileInfo(path);
+                if(!info.Exists||checked((ulong)info.Length)!=item.SizeBytes)return new(false,"artifact-size-mismatch");
+                if(!string.Equals(await Sha256Async(path,token),item.Sha256,StringComparison.Ordinal))return new(false,"artifact-checksum-mismatch");
+                verified.Add(item.ItemId,path);
             }
-        }
-        catch(OperationCanceledException) when(token.IsCancellationRequested){await CleanupPreparedAsync(prepared);throw;}
-        catch{await CleanupPreparedAsync(prepared);return new(false,"restore-staging-failed");}
 
-        var applied=new List<PreparedRestore>();
-        try
-        {
+            var prepared=new List<PreparedRestore>();
+            try
+            {
+                foreach(var item in items.OrderBy(x=>x.Kind,StringComparer.Ordinal).ThenBy(x=>x.ItemId))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if(item.Kind=="files")
+                        prepared.Add(await PrepareFilesAsync(operationId,siteId,privateRoot,documentRoot,verified[item.ItemId],token));
+                    else if(item.Kind=="database"&&item.DatabaseId is not null&&item.Engine is not null&&item.DatabaseName is not null&&item.LoginName is not null)
+                        prepared.Add(item.Engine=="sqlserver"
+                            ? await PrepareSqlServerAsync(operationId,item.DatabaseId.Value,item.DatabaseName,item.LoginName,verified[item.ItemId],backupRoot,token)
+                            : item.Engine is "mysql" or "mariadb"
+                                ? await PrepareMySqlAsync(operationId,item.DatabaseId.Value,item.Engine,item.DatabaseName,item.LoginName,verified[item.ItemId],backupRoot,token)
+                                : throw new InvalidOperationException("Unsupported restore database engine."));
+                    else throw new InvalidOperationException("Invalid restore artifact.");
+                }
+            }
+            catch(OperationCanceledException) when(token.IsCancellationRequested){await CleanupPreparedAsync(prepared);throw;}
+            catch{await CleanupPreparedAsync(prepared);return new(false,"restore-staging-failed");}
+
+            var applied=new List<PreparedRestore>();
+            try
+            {
+                foreach(var item in prepared)
+                {
+                    token.ThrowIfCancellationRequested();
+                    await item.ApplyAsync(token);
+                    applied.Add(item);
+                }
+            }
+            catch(OperationCanceledException) when(token.IsCancellationRequested)
+            {
+                await RollbackAppliedAsync(applied);
+                await CleanupPreparedAsync(prepared);
+                throw;
+            }
+            catch
+            {
+                var rollbackOk=await RollbackAppliedAsync(applied);
+                await CleanupPreparedAsync(prepared);
+                return new(false,rollbackOk?"restore-cutover-failed":"restore-rollback-failed");
+            }
+
+            var commitOk=true;
             foreach(var item in prepared)
             {
-                token.ThrowIfCancellationRequested();
-                await item.ApplyAsync(token);
-                applied.Add(item);
+                try{await item.CommitAsync(CancellationToken.None);}
+                catch{commitOk=false;}
             }
+            return commitOk?new(true,null):new(false,"restore-cleanup-needs-attention");
         }
-        catch(OperationCanceledException) when(token.IsCancellationRequested)
+        finally
         {
-            await RollbackAppliedAsync(applied);
-            await CleanupPreparedAsync(prepared);
-            throw;
+            try{if(Directory.Exists(cacheRoot))SafeDeleteTree(cacheRoot);}catch{}
+            TryDeleteEmpty(Path.GetDirectoryName(cacheRoot)!);
         }
-        catch
-        {
-            var rollbackOk=await RollbackAppliedAsync(applied);
-            await CleanupPreparedAsync(prepared);
-            return new(false,rollbackOk?"restore-cutover-failed":"restore-rollback-failed");
-        }
-
-        var commitOk=true;
-        foreach(var item in prepared)
-        {
-            try{await item.CommitAsync(CancellationToken.None);}
-            catch{commitOk=false;}
-        }
-        return commitOk?new(true,null):new(false,"restore-cleanup-needs-attention");
     }
 
     private static async Task<PreparedRestore> PrepareFilesAsync(Guid operationId,Guid siteId,string privateRoot,string documentRoot,string archivePath,CancellationToken token)
