@@ -32,9 +32,15 @@ internal static class BackupExecutionAction
         var results=new List<Artifact>();
         try
         {
+            var abortRemaining=false;
             foreach(var item in items.OrderBy(x=>x.ItemId))
             {
                 token.ThrowIfCancellationRequested();
+                if(abortRemaining)
+                {
+                    results.Add(FailedArtifact(item,"backup-skipped"));
+                    continue;
+                }
                 try
                 {
                     Artifact artifact=item.Kind switch
@@ -48,8 +54,8 @@ internal static class BackupExecutionAction
                 catch(OperationCanceledException) when(token.IsCancellationRequested){throw;}
                 catch
                 {
-                    results.Add(new(item.ItemId,item.Kind,item.DatabaseId,item.Engine,0,new string('0',64),"failed/"+item.ItemId.ToString("N"),"failed","backup-item-failed"));
-                    break;
+                    results.Add(FailedArtifact(item,"backup-item-failed"));
+                    abortRemaining=true;
                 }
             }
 
@@ -71,9 +77,15 @@ internal static class BackupExecutionAction
         }
         catch
         {
+            var reported=results.Select(x=>x.ItemId).ToHashSet();
+            foreach(var missing in items.Where(x=>!reported.Contains(x.ItemId)).OrderBy(x=>x.ItemId))
+                results.Add(FailedArtifact(missing,"backup-skipped"));
             return new(false,0,new string('0',64),"backup-execution-failed",results);
         }
     }
+
+    private static Artifact FailedArtifact(BackupLeaseItem item,string errorCode) =>
+        new(item.ItemId,item.Kind,item.DatabaseId,item.Engine,0,new string('0',64),"failed/"+item.ItemId.ToString("N"),"failed",errorCode);
 
     internal sealed record BackupLeaseItem(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string? DatabaseName);
 
