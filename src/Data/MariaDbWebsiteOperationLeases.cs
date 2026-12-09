@@ -53,8 +53,8 @@ JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AN
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
-WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','applySettings','applyWebRules','syncTransfer','syncTasks')
-AND (w.subscription_id IS NULL OR o.operation_kind='stop' OR
+WHERE w.server_id=@server AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','removeIis','applySettings','applyWebRules','syncTransfer','syncTasks')
+AND (w.subscription_id IS NULL OR o.operation_kind IN ('stop','removeIis') OR
  (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=w.server_id))
 ORDER BY o.created_utc,o.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
