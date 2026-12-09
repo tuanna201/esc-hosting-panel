@@ -157,7 +157,7 @@ internal static class ManagedFileAction
 
     private static string Resolve(string root, string relative, bool allowMissingLeaf)
     {
-        if (string.IsNullOrWhiteSpace(relative) || relative.Length > 512 || Path.IsPathRooted(relative) || relative.Contains('\') || relative.Contains(':'))
+        if (string.IsNullOrWhiteSpace(relative) || relative.Length > 512 || Path.IsPathRooted(relative) || relative.Contains('\\') || relative.Contains(':'))
             throw new ArgumentException("Invalid relative path.");
         var parts = relative == "." ? Array.Empty<string>() : relative.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length > 32 || parts.Any(p => p is "." or ".." || p.Length is < 1 or > 128 || p.Any(char.IsControl)))

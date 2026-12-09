@@ -185,9 +185,9 @@ internal static class WindowsSftpAccessAction
         var stripped = RemoveManagedBlock(original, begin, end).TrimEnd() + Environment.NewLine;
         if (enabled)
         {
-            var chroot = siteRoot.Replace('\', '/');
-            var key = keyFile.Replace('\', '/');
-            var start = "/" + documentRoot.Replace('\', '/').Trim('/');
+            var chroot = siteRoot.Replace('\\', '/');
+            var key = keyFile.Replace('\\', '/');
+            var start = "/" + documentRoot.Replace('\\', '/').Trim('/');
             stripped += $@"{begin}
 Match User {login}
     AuthenticationMethods publickey
@@ -278,7 +278,7 @@ Match User {login}
 
     private static string ResolveDocumentRoot(string siteRoot, string relative)
     {
-        if (string.IsNullOrWhiteSpace(relative) || relative == "." || Path.IsPathRooted(relative) || relative.Contains('\') || relative.Contains(':'))
+        if (string.IsNullOrWhiteSpace(relative) || relative == "." || Path.IsPathRooted(relative) || relative.Contains('\\') || relative.Contains(':'))
             throw new InvalidOperationException("SFTP requires a non-root relative document root.");
         var basePath = Path.GetFullPath(siteRoot);
         var target = Path.GetFullPath(relative.Split('/', StringSplitOptions.RemoveEmptyEntries).Aggregate(basePath, Path.Combine));
@@ -329,7 +329,6 @@ Match User {login}
     private static bool ValidLogin(string value) => value is { Length: >= 3 and <= 32 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
     private static bool ValidKey(string? value) => value is { Length: >= 32 and <= 2048 } &&
         (value.StartsWith("ssh-ed25519 ", StringComparison.Ordinal) || value.StartsWith("ecdsa-sha2-nistp256 ", StringComparison.Ordinal) || value.StartsWith("ssh-rsa ", StringComparison.Ordinal)) &&
-        !value.Any(c => c is '' or '
-' or ' ');
+        !value.Any(c => c is '\r' or '\n' or '\0');
 
 }

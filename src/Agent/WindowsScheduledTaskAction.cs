@@ -64,7 +64,7 @@ internal static class WindowsScheduledTaskAction
         dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")
             ?? throw new InvalidOperationException("Windows Task Scheduler COM service is unavailable."))!;
         service.Connect();
-        dynamic root = service.GetFolder("\");
+        dynamic root = service.GetFolder("\\");
         dynamic folder;
         try { folder = root.GetFolder("\\ESC Hosting Panel"); }
         catch { folder = root.CreateFolder("ESC Hosting Panel", null); }
@@ -85,13 +85,13 @@ internal static class WindowsScheduledTaskAction
             definition.Settings.ExecutionTimeLimit = "PT30M";
             definition.Settings.MultipleInstances = 2; // ignore new
 
-            definition.Principal.UserId = Environment.MachineName + "\" + user;
+            definition.Principal.UserId = Environment.MachineName + "\\" + user;
             definition.Principal.LogonType = 1; // TASK_LOGON_PASSWORD
             definition.Principal.RunLevel = 0; // LUA
 
             AddTrigger(definition, task);
             AddAction(definition, task, primaryHostname, port, contentRoot, runtimeKind, runtimeVersion);
-            folder.RegisterTaskDefinition(taskName, definition, 6, Environment.MachineName + "\" + user, password, 1);
+            folder.RegisterTaskDefinition(taskName, definition, 6, Environment.MachineName + "\\" + user, password, 1);
         }
 
         var all = folder.GetTasks(0);
@@ -260,7 +260,7 @@ internal static class WindowsScheduledTaskAction
     private static string ResolveDocumentRoot(string siteRoot, string relative)
     {
         var basePath = Path.GetFullPath(siteRoot);
-        if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative) || relative.Contains('\') || relative.Contains(':'))
+        if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative) || relative.Contains('\\') || relative.Contains(':'))
             throw new InvalidOperationException("Invalid task document root.");
         var target = relative == "." ? basePath : Path.GetFullPath(relative.Split('/', StringSplitOptions.RemoveEmptyEntries).Aggregate(basePath, Path.Combine));
         if (!string.Equals(target, basePath, StringComparison.OrdinalIgnoreCase) && !target.StartsWith(basePath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
@@ -289,7 +289,7 @@ internal static class WindowsScheduledTaskAction
     }
 
     private static bool ValidRelativePath(string value) => value is { Length: >= 1 and <= 512 } && !Path.IsPathRooted(value) &&
-        !value.Contains('\') && !value.Contains(':') && value.Split('/', StringSplitOptions.RemoveEmptyEntries).All(p => p is not ("." or "..") && p.Length <= 128 && !p.Any(char.IsControl));
+        !value.Contains('\\') && !value.Contains(':') && value.Split('/', StringSplitOptions.RemoveEmptyEntries).All(p => p is not ("." or "..") && p.Length <= 128 && !p.Any(char.IsControl));
     private static bool ValidHttpPath(string value) => value is { Length: >= 1 and <= 512 } && value[0] == '/' &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.');
     private static void EnsureNoReparse(DirectoryInfo directory)
@@ -297,7 +297,7 @@ internal static class WindowsScheduledTaskAction
         if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new InvalidOperationException("Unsafe or missing managed directory.");
     }
-    private static string Quote(string value) => """ + value.Replace(""", "") + """;
+    private static string Quote(string value) => "\"" + value.Replace("\"", "") + "\"";
     private static string CreatePassword()
     {
         const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_";

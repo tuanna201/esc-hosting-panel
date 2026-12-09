@@ -28,7 +28,7 @@ internal static class BackupStorageAction
             throw new InvalidOperationException("Backup source artifact is missing or unsafe.");
 
         if (config.Provider == "local")
-            return Path.GetRelativePath(backupRoot, localPath).Replace('\','/');
+            return Path.GetRelativePath(backupRoot, localPath).Replace('\\', '/');
 
         var key = ObjectKey(config, siteId, backupId, fileName);
         using var client = CreateS3(config);
@@ -142,7 +142,7 @@ internal static class BackupStorageAction
     internal static string ObjectKey(BackupStorageConfig config, Guid siteId, Guid backupId, string fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName) || fileName.Length > 160 ||
-            fileName.Contains('/') || fileName.Contains('\') || fileName.Contains("..", StringComparison.Ordinal))
+            fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains("..", StringComparison.Ordinal))
             throw new InvalidOperationException("Invalid backup object filename.");
         return ObjectSetPrefix(config, siteId, backupId) + "/" + fileName;
     }
@@ -210,7 +210,7 @@ internal static class BackupStorageAction
     private static bool ValidObjectKey(string value) =>
         value is { Length: >= 1 and <= 512 } &&
         !value.Contains("..", StringComparison.Ordinal) &&
-        !value.Contains('\') &&
+        !value.Contains('\\') &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.');
 
     private static void SafeDeleteTree(string path)

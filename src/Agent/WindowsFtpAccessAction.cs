@@ -236,7 +236,7 @@ internal static class WindowsFtpAccessAction
     private static string ResolveDocumentRoot(string siteRoot, string relative)
     {
         var basePath = Path.GetFullPath(siteRoot);
-        if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative) || relative.Contains('\') || relative.Contains(':'))
+        if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative) || relative.Contains('\\') || relative.Contains(':'))
             throw new InvalidOperationException("Invalid FTP document root.");
         var target = relative == "." ? basePath : Path.GetFullPath(relative.Split('/', StringSplitOptions.RemoveEmptyEntries).Aggregate(basePath, Path.Combine));
         if (!string.Equals(target, basePath, StringComparison.OrdinalIgnoreCase) &&

@@ -136,7 +136,6 @@ if (experimentalAuth)
             }
             finally { CryptographicOperations.ZeroMemory(databaseKey); }
         }
-    }
         var memberKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_MEMBER_WEBHOOK_KEY");
         if (!string.IsNullOrWhiteSpace(memberKeyConfig))
         {

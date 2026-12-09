@@ -139,12 +139,12 @@ internal static class IisWebRulesAction
 
     private static bool ValidRelativePath(string? value)
     {
-        if (string.IsNullOrWhiteSpace(value) || value.Length > 512 || Path.IsPathRooted(value) || value.Contains('\') || value.Contains(':')) return false;
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 512 || Path.IsPathRooted(value) || value.Contains('\\') || value.Contains(':')) return false;
         if (value == ".") return true;
         var parts = value.Split('/', StringSplitOptions.RemoveEmptyEntries);
         return parts.Length is >= 1 and <= 32 && parts.All(p => p is not ("." or "..") && p.Length <= 128 && !p.Any(char.IsControl));
     }
-    private static bool ValidWebPath(string? value) => value is { Length: >= 1 and <= 256 } && value[0] == '/' && !value.Contains('\') && !value.Contains("..", StringComparison.Ordinal);
+    private static bool ValidWebPath(string? value) => value is { Length: >= 1 and <= 256 } && value[0] == '/' && !value.Contains('\\') && !value.Contains("..", StringComparison.Ordinal);
     private static bool ValidRedirectTarget(string? value) => value is { Length: >= 1 and <= 2048 } &&
         (value[0] == '/' || Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https");
 }
