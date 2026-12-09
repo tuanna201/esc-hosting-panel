@@ -32,6 +32,13 @@ public sealed class MariaDbJobQueue(string connectionString)
             throw new AuthorizationRevokedException();
         return EnqueueCoreAsync(request, null, token, null, trustedExternalWebsite: true);
     }
+    public Task<QueueSiteResult> EnqueuePartnerWebsiteAsync(QueueSiteRequest request, CancellationToken token = default)
+    {
+        if (request is null || !request.ActorId.StartsWith("partner:", StringComparison.Ordinal) || request.ActorId.Length > 128 ||
+            request.Platform != "windows" || request.SubscriptionId is null || request.SubscriptionId == Guid.Empty)
+            throw new AuthorizationRevokedException();
+        return EnqueueCoreAsync(request, null, token, null, trustedExternalWebsite: true);
+    }
     private async Task<QueueSiteResult> EnqueueCoreAsync(QueueSiteRequest request, Guid? authenticatedAccountId, CancellationToken cancellationToken, Guid? websiteSession = null, bool trustedExternalWebsite = false)
     {
         ArgumentNullException.ThrowIfNull(request);
