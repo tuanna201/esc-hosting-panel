@@ -830,6 +830,14 @@ if (experimentalAuth)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/retention/preflight", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        var preflight=await websiteRetention!.PreflightAsync(session.AccountId,session.SessionId,tenantId,siteId,token);
+        return preflight is null?Results.NotFound():Results.Ok(preflight);
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/retention", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);
