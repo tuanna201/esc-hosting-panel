@@ -122,11 +122,13 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeDatabases = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY";
             var executeBackup = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY";
             var executeRestore = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY";
+            var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
+            var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
             var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
             var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
-            if (remoteUri is not null && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || claimWithoutExecution))
+            if (remoteUri is not null && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetention || executeExport || claimWithoutExecution))
                 throw new InvalidOperationException("Remote QA permits telemetry only.");
             if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
@@ -166,6 +168,16 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var restore = await client.RunRestoreOperationOnceAsync(privateRoot!, token);
                         logger.LogInformation("Lab restore result: {Result}", restore);
+                    }
+                    if (executeRetention)
+                    {
+                        var cleanup = await client.RunRetentionCleanupOnceAsync(token);
+                        logger.LogInformation("Lab retention cleanup result: {Result}", cleanup);
+                    }
+                    if (executeExport)
+                    {
+                        var export = await client.RunBackupExportOnceAsync(token);
+                        logger.LogInformation("Lab backup export result: {Result}", export);
                     }
                     if (executeAcmeStaging)
                     {
