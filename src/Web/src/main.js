@@ -562,7 +562,7 @@ createApp({
     }else if(action==='deploy'){
      const r=await fetch(base+'/jobs',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json','Idempotency-Key':crypto.randomUUID()},body:JSON.stringify({commitSha:githubCommit.value.trim()||null}),cache:'no-store'});
      if(!r.ok){const d=await r.json().catch(()=>null);throw Error(d?.code||'HTTP '+r.status);}githubCommit.value='';
-    else if(action?.startsWith('retry:')){
+    }else if(action?.startsWith('retry:')){
      const jobId=action.slice(6);
      const r=await fetch(base+'/jobs/'+encodeURIComponent(jobId)+'/retry',{method:'POST',headers:authHeaders(),cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);
     }
