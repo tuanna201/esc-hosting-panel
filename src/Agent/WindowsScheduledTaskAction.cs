@@ -43,12 +43,12 @@ internal static class WindowsScheduledTaskAction
     [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)]
     private static extern int NetUserSetInfo(string? servername, string username, int level, ref USER_INFO_1008 buf, out uint parm_err);
 
-    internal static void Apply(Guid siteId, string primaryHostname, string privateRoot, string documentRoot,
+    internal static void Apply(Guid siteId, string primaryHostname, int port, string privateRoot, string documentRoot,
         string runtimeKind, string? runtimeVersion, IReadOnlyList<TaskDefinition> tasks)
     {
         if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SCHEDULED_TASKS") != "DISPOSABLE_VM_ONLY")
             throw new InvalidOperationException("Scheduled Task lab gate is disabled.");
-        if (siteId == Guid.Empty || tasks is null || tasks.Count > 100) throw new ArgumentException("Invalid scheduled task plan.");
+        if (siteId == Guid.Empty || port is < 1 or > 65535 || tasks is null || tasks.Count > 100) throw new ArgumentException("Invalid scheduled task plan.");
 
         var siteName = IisPoolCreateStep.PoolName(siteId);
         var siteRoot = Path.Combine(Path.GetFullPath(privateRoot), siteName);
@@ -66,7 +66,7 @@ internal static class WindowsScheduledTaskAction
         service.Connect();
         dynamic root = service.GetFolder("\");
         dynamic folder;
-        try { folder = root.GetFolder("ESC Hosting Panel"); }
+        try { folder = root.GetFolder("\\ESC Hosting Panel"); }
         catch { folder = root.CreateFolder("ESC Hosting Panel", null); }
 
         var prefix = "ESC-" + siteId.ToString("N")[..12] + "-";
@@ -90,7 +90,7 @@ internal static class WindowsScheduledTaskAction
             definition.Principal.RunLevel = 0; // LUA
 
             AddTrigger(definition, task);
-            AddAction(definition, task, primaryHostname, contentRoot, runtimeKind, runtimeVersion);
+            AddAction(definition, task, primaryHostname, port, contentRoot, runtimeKind, runtimeVersion);
             folder.RegisterTaskDefinition(taskName, definition, 6, Environment.MachineName + "\" + user, password, 1);
         }
 
@@ -141,7 +141,7 @@ internal static class WindowsScheduledTaskAction
         }
     }
 
-    private static void AddAction(dynamic definition, TaskDefinition task, string hostname, string contentRoot, string runtimeKind, string? runtimeVersion)
+    private static void AddAction(dynamic definition, TaskDefinition task, string hostname, int port, string contentRoot, string runtimeKind, string? runtimeVersion)
     {
         dynamic action = definition.Actions.Create(0); // exec
         action.WorkingDirectory = contentRoot;
@@ -152,7 +152,7 @@ internal static class WindowsScheduledTaskAction
             if (!ValidHttpPath(task.ActionValue)) throw new ArgumentException("Invalid HTTP task path.");
             action.Path = curl;
             action.Arguments = "--fail --silent --show-error --max-time 30 --header " + Quote("Host: " + hostname) + " " +
-                Quote("http://127.0.0.1" + task.ActionValue);
+                Quote("http://127.0.0.1:" + port + task.ActionValue);
             return;
         }
 
@@ -231,6 +231,14 @@ internal static class WindowsScheduledTaskAction
         {
             protectedBytes = ProtectedData.Protect(clear, entropy, DataProtectionScope.LocalMachine);
             File.WriteAllBytes(path, protectedBytes);
+            var security = new FileSecurity();
+            security.SetAccessRuleProtection(true, false);
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            security.SetOwner(admins);
+            security.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, AccessControlType.Allow));
+            File.SetAccessControl(path, security);
         }
         finally
         {
