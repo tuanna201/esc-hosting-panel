@@ -351,7 +351,7 @@ WHERE w.site_id=@site AND w.tenant_id=@tenant FOR UPDATE";
         (value.StartsWith("ssh-ed25519 ", StringComparison.Ordinal) || value.StartsWith("ecdsa-sha2-nistp256 ", StringComparison.Ordinal) || value.StartsWith("ssh-rsa ", StringComparison.Ordinal)) &&
         !value.Any(c => c is '\r' or '\n' or '\0');
     private static bool ValidAction(string kind, string? value) => kind == "httpGet"
-        ? value is { Length: >= 1 and <= 512 } && value[0] == '/' && !value.Contains("..", StringComparison.Ordinal)
+        ? value is { Length: >= 1 and <= 512 } && value[0] == '/' && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.')
         : ValidRelativePath(value) && value!.EndsWith(".php", StringComparison.OrdinalIgnoreCase);
     private static bool ValidSchedule(string kind, string? value)
     {
