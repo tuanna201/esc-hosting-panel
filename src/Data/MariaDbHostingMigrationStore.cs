@@ -155,7 +155,7 @@ ORDER BY updated_utc,migration_id LIMIT 1 FOR UPDATE SKIP LOCKED";
         if(jobState is "queued" or "leased")return false;
         if(jobState!="succeeded")return await FailAsync(conn,tx,migrationId,"target-provisioning-failed",token);
 
-        int maxDb,dbQuota;
+        int maxDb=0,dbQuota=0;
         var quotaAvailable=false;
         await using(var quota=conn.CreateCommand())
         {
@@ -207,7 +207,7 @@ WHERE m.migration_id=@migration AND s.consumed_utc IS NULL";
 
     private static async Task<bool> QueueRestoreAsync(MySqlConnection conn,MySqlTransaction tx,Guid migrationId,Guid actor,Guid targetSiteId,CancellationToken token)
     {
-        Guid sourceBackup;DateTime retention;string provider,prefix;string? endpoint,region,bucket;ulong total;string manifest;
+        Guid sourceBackup=Guid.Empty;DateTime retention;string provider,prefix;string? endpoint,region,bucket;ulong total;string manifest;
         var sourceAvailable=false;
         await using(var src=conn.CreateCommand())
         {
