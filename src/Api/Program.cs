@@ -52,6 +52,7 @@ MariaDbMemberIntegrationStore? memberIntegration = null;
 MariaDbPartnerApiStore? partnerApi = null;
 MariaDbFsrmQuotaStore? fsrmQuotas = null;
 MariaDbHostingMigrationStore? hostingMigrations = null;
+MariaDbWebsiteRetentionStore? websiteRetention = null;
 MariaDbGithubDeploymentStore? githubDeployments = null;
 byte[]? memberWebhookKey = null;
 if (experimentalAuth)
@@ -187,6 +188,7 @@ if (experimentalAuth)
     partnerApi = new MariaDbPartnerApiStore(db);
     fsrmQuotas = new MariaDbFsrmQuotaStore(db);
     hostingMigrations = new MariaDbHostingMigrationStore(db);
+    websiteRetention = new MariaDbWebsiteRetentionStore(db);
     githubDeployments = new MariaDbGithubDeploymentStore(db);
     if (config["ESC_PANEL_MIGRATION_COORDINATOR"] == "1")
     {
@@ -827,6 +829,33 @@ if (experimentalAuth)
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/retention", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        var retention=await websiteRetention!.GetAsync(session.AccountId,session.SessionId,tenantId,siteId,token);
+        return retention is null?Results.NotFound():Results.Ok(retention);
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/retention/{action}", async (string tenantId, Guid siteId, string action, RetentionConfirmation request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        try
+        {
+            var state=await websiteRetention!.RequestAsync(session.AccountId,session.SessionId,tenantId,siteId,action,request.Confirmation??"",token);
+            return state switch
+            {
+                "forbidden" => Results.StatusCode(StatusCodes.Status403Forbidden),
+                "not-found" => Results.NotFound(),
+                "conflict" => Results.Conflict(new {code="retention_state_conflict"}),
+                "invalid-confirmation" => Results.BadRequest(new {code="confirmation_mismatch"}),
+                _ => Results.Accepted(value:new {state,execution="manual_review_only",purgeExecutorEnabled=false})
+            };
+        }
+        catch(ArgumentException){return Results.BadRequest();}
     });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/operations", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
@@ -1927,3 +1956,5 @@ public record WebsiteOperationRequest(string? Kind);
 public record DomainReserveRequest(string? Hostname, string? Kind);
 public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port, Guid? SubscriptionId);
 public partial class Program;
+
+internal sealed record RetentionConfirmation(string? Confirmation);
