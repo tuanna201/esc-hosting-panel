@@ -53,6 +53,7 @@ MariaDbPartnerApiStore? partnerApi = null;
 MariaDbFsrmQuotaStore? fsrmQuotas = null;
 MariaDbHostingMigrationStore? hostingMigrations = null;
 MariaDbWebsiteRetentionStore? websiteRetention = null;
+MariaDbRetentionVerificationLeases? retentionVerificationLeases = null;
 MariaDbGithubDeploymentStore? githubDeployments = null;
 byte[]? memberWebhookKey = null;
 if (experimentalAuth)
@@ -189,6 +190,7 @@ if (experimentalAuth)
     fsrmQuotas = new MariaDbFsrmQuotaStore(db);
     hostingMigrations = new MariaDbHostingMigrationStore(db);
     websiteRetention = new MariaDbWebsiteRetentionStore(db);
+    retentionVerificationLeases = new MariaDbRetentionVerificationLeases(db);
     githubDeployments = new MariaDbGithubDeploymentStore(db);
     if (config["ESC_PANEL_MIGRATION_COORDINATOR"] == "1")
     {
@@ -1704,6 +1706,23 @@ if (agentMtls)
         return await fileOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, resultBytes, request.ErrorCode, token)
             ? Results.NoContent() : Results.Conflict();
     });
+    // Non-destructive artifact proof only. No IIS reconstruction or purge endpoint is exposed.
+    app.MapPost("/agent/v1/retention-verifications/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);
+        if(identity is null)return Results.Unauthorized();
+        if(config["ESC_PANEL_LAB_RETENTION_VERIFY"]!="DISPOSABLE_VM_ONLY")return Results.NoContent();
+        var lease=await retentionVerificationLeases!.TryClaimAuthenticatedAsync(identity,token);
+        return lease is null?Results.NoContent():Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/retention-verifications/{verificationId:guid}/complete", async (Guid verificationId, RetentionVerificationCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);
+        if(identity is null)return Results.Unauthorized();
+        if(config["ESC_PANEL_LAB_RETENTION_VERIFY"]!="DISPOSABLE_VM_ONLY")return Results.Conflict();
+        return await retentionVerificationLeases!.CompleteAuthenticatedAsync(identity,verificationId,request.LeaseToken,request.Verified,request.EvidenceSha256,token)
+            ?Results.NoContent():Results.Conflict();
+    });
     app.MapPost("/agent/v1/website-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
@@ -1966,3 +1985,5 @@ public record SiteCreateRequest(string? ServerId, string? Platform, string? Name
 public partial class Program;
 
 internal sealed record RetentionConfirmation(string? Confirmation);
+
+internal sealed record RetentionVerificationCompletion(Guid LeaseToken,bool Verified,string? EvidenceSha256);
