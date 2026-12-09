@@ -20,12 +20,26 @@ public sealed class MariaDbRetentionVerificationLeases(string connectionString)
         await using var db=new MySqlConnection(connectionString);await db.OpenAsync(ct);
         await using var tx=await db.BeginTransactionAsync(ct);
         if(!await MariaDbAgentStore.LockIdentityAsync(db,tx,identity.ServerId,identity.CertificateSha256,ct))return null;
+        // Expired claims are quarantined for review, never automatically replayed.
+        await using(var expired=db.CreateCommand())
+        {
+            expired.Transaction=tx;
+            expired.CommandText=@"UPDATE website_retention_verifications v JOIN hosting_websites w ON w.site_id=v.site_id
+SET v.state='needsAttention',v.error_code='lease_expired',v.finished_utc=UTC_TIMESTAMP(6),
+v.lease_token=NULL,v.lease_until_utc=NULL
+WHERE w.server_id=@server AND v.state='leased' AND v.lease_until_utc<=UTC_TIMESTAMP(6)";
+            expired.Parameters.AddWithValue("@server",identity.ServerId);
+            await expired.ExecuteNonQueryAsync(ct);
+        }
+        await tx.CommitAsync(ct);
+        await using var claimTx=await db.BeginTransactionAsync(ct);
+        if(!await MariaDbAgentStore.LockIdentityAsync(db,claimTx,identity.ServerId,identity.CertificateSha256,ct))return null;
         Guid verificationId,siteId,backupId;
         string manifest,storageProvider,storagePrefix;
         string? storageEndpoint,storageRegion,storageBucket;
         await using(var cmd=db.CreateCommand())
         {
-            cmd.Transaction=tx;
+            cmd.Transaction=claimTx;
             cmd.CommandText=@"SELECT v.verification_id,v.site_id,v.backup_id,b.manifest_sha256,
 b.storage_provider,b.storage_endpoint,b.storage_region,b.storage_bucket,b.storage_prefix
 FROM website_retention_verifications v
@@ -56,7 +70,7 @@ ORDER BY v.created_utc,v.verification_id LIMIT 1 FOR UPDATE SKIP LOCKED";
         var artifacts=new List<RetentionVerificationArtifact>();
         await using(var cmd=db.CreateCommand())
         {
-            cmd.Transaction=tx;
+            cmd.Transaction=claimTx;
             cmd.CommandText=@"SELECT item_id,item_kind,size_bytes,sha256,storage_key
 FROM hosting_backup_items WHERE backup_id=@backup ORDER BY item_kind,item_id";
             cmd.Parameters.AddWithValue("@backup",backupId.ToString("D"));
@@ -75,7 +89,7 @@ FROM hosting_backup_items WHERE backup_id=@backup ORDER BY item_kind,item_id";
         var lease=Guid.NewGuid();
         await using(var cmd=db.CreateCommand())
         {
-            cmd.Transaction=tx;
+            cmd.Transaction=claimTx;
             cmd.CommandText=@"UPDATE website_retention_verifications SET state='leased',
 lease_token=@token,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 2 MINUTE)
 WHERE verification_id=@id AND state='queued'";
@@ -86,15 +100,53 @@ WHERE verification_id=@id AND state='queued'";
         DateTime expires;
         await using(var cmd=db.CreateCommand())
         {
+            cmd.Transaction=claimTx;
+            cmd.CommandText="SELECT lease_until_utc FROM website_retention_verifications WHERE verification_id=@id";
+            cmd.Parameters.AddWithValue("@id",verificationId.ToString("D"));
+            expires=DateTime.SpecifyKind((DateTime)(await cmd.ExecuteScalarAsync(ct)??throw new InvalidOperationException("Lease missing")),DateTimeKind.Utc);
+        }
+        await Audit(db,claimTx,identity.ServerId,"website.retention.verify.claim",verificationId,ct);
+        await claimTx.CommitAsync(ct);
+        return new(verificationId,lease,siteId,backupId,manifest,expires,
+            storageProvider,storageEndpoint,storageRegion,storageBucket,storagePrefix,artifacts);
+    }
+
+    // A renewal cannot revive an expired token or outlive the backup's retention.
+    public async Task<DateTime?> RenewAuthenticatedAsync(AgentIdentity identity,Guid verificationId,Guid lease,CancellationToken ct=default)
+    {
+        if(identity.Platform!="windows" || string.IsNullOrWhiteSpace(identity.CertificateSha256) ||
+            verificationId==Guid.Empty || lease==Guid.Empty)return null;
+        await using var db=new MySqlConnection(connectionString);await db.OpenAsync(ct);
+        await using var tx=await db.BeginTransactionAsync(ct);
+        if(!await MariaDbAgentStore.LockIdentityAsync(db,tx,identity.ServerId,identity.CertificateSha256,ct))return null;
+        await using(var cmd=db.CreateCommand())
+        {
+            cmd.Transaction=tx;
+            cmd.CommandText=@"UPDATE website_retention_verifications v
+JOIN hosting_websites w ON w.site_id=v.site_id
+JOIN website_retention r ON r.site_id=w.site_id
+JOIN hosting_backup_sets b ON b.backup_id=v.backup_id AND b.site_id=w.site_id
+SET v.lease_until_utc=LEAST(DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 2 MINUTE),b.retention_until_utc,DATE_ADD(v.created_utc,INTERVAL 24 HOUR))
+WHERE v.verification_id=@id AND w.server_id=@server AND w.deprovisioned_utc IS NOT NULL
+AND r.state='reactivation_requested' AND b.state='ready'
+AND b.retention_until_utc>DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 SECOND)
+AND v.created_utc>DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 24 HOUR)
+AND v.state='leased' AND v.lease_token=@lease AND v.lease_until_utc>UTC_TIMESTAMP(6)";
+            cmd.Parameters.AddWithValue("@id",verificationId.ToString("D"));
+            cmd.Parameters.AddWithValue("@server",identity.ServerId);
+            cmd.Parameters.AddWithValue("@lease",lease.ToString("D"));
+            if(await cmd.ExecuteNonQueryAsync(ct)!=1)return null;
+        }
+        DateTime expires;
+        await using(var cmd=db.CreateCommand())
+        {
             cmd.Transaction=tx;
             cmd.CommandText="SELECT lease_until_utc FROM website_retention_verifications WHERE verification_id=@id";
             cmd.Parameters.AddWithValue("@id",verificationId.ToString("D"));
             expires=DateTime.SpecifyKind((DateTime)(await cmd.ExecuteScalarAsync(ct)??throw new InvalidOperationException("Lease missing")),DateTimeKind.Utc);
         }
-        await Audit(db,tx,identity.ServerId,"website.retention.verify.claim",verificationId,ct);
         await tx.CommitAsync(ct);
-        return new(verificationId,lease,siteId,backupId,manifest,expires,
-            storageProvider,storageEndpoint,storageRegion,storageBucket,storagePrefix,artifacts);
+        return expires;
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity,Guid verificationId,Guid lease,
