@@ -1715,6 +1715,15 @@ if (agentMtls)
         var lease=await retentionVerificationLeases!.TryClaimAuthenticatedAsync(identity,token);
         return lease is null?Results.NoContent():Results.Ok(lease);
     });
+    app.MapPost("/agent/v1/retention-verifications/{verificationId:guid}/renew", async (Guid verificationId, RetentionVerificationRenewal request, HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);
+        if(identity is null)return Results.Unauthorized();
+        if(config["ESC_PANEL_LAB_RETENTION_VERIFY"]!="DISPOSABLE_VM_ONLY")return Results.Conflict();
+        var expires=await retentionVerificationLeases!.RenewAuthenticatedAsync(identity,verificationId,request.LeaseToken,token);
+        context.Response.Headers.CacheControl="no-store";
+        return expires is null?Results.Conflict():Results.Ok(new { expiresUtc=expires.Value });
+    });
     app.MapPost("/agent/v1/retention-verifications/{verificationId:guid}/complete", async (Guid verificationId, RetentionVerificationCompletion request, HttpContext context, CancellationToken token) =>
     {
         var identity=await FindAgent(context,token);
@@ -1987,3 +1996,5 @@ public partial class Program;
 internal sealed record RetentionConfirmation(string? Confirmation);
 
 internal sealed record RetentionVerificationCompletion(Guid LeaseToken,bool Verified,string? EvidenceSha256);
+
+internal sealed record RetentionVerificationRenewal(Guid LeaseToken);
