@@ -25,6 +25,7 @@ MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
 SessionTokenService? tokens = null;
+MariaDbSessionStore? sessions = null;
 if (experimentalAuth)
 {
     var db = config["ESC_PANEL_DATABASE"];
@@ -35,6 +36,7 @@ if (experimentalAuth)
     tokens = new SessionTokenService(key, "esc-panel-alpha", "esc-panel-alpha");
     CryptographicOperations.ZeroMemory(key);
     accounts = new MariaDbAccountStore(db);
+    sessions = new MariaDbSessionStore(db);
     principals = new MariaDbPrincipalStore(db);
     audit = new MariaDbAuditStore(db);
     telemetry = new MariaDbTelemetryStore(db);
@@ -101,12 +103,14 @@ if (experimentalAuth)
     {
         var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
         await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, account?.Id.ToString("D") ?? "anonymous", "auth.login", null, account is null ? "denied" : "success", Guid.NewGuid()), token);
-        return account is null ? Results.Unauthorized() : Results.Ok(new { accessToken = tokens!.Issue(account.Id, TimeSpan.FromMinutes(10)), expiresIn = 600 });
+        if (account is null) return Results.Unauthorized();
+        var issued = tokens!.IssueSession(account.Id, TimeSpan.FromMinutes(10));
+        if (!await sessions!.CreateAsync(account.Id, issued.SessionId, issued.ExpiresUtc, token)) return Results.Unauthorized();
+        return Results.Ok(new { accessToken = issued.AccessToken, expiresIn = 600 });
     }).RequireRateLimiting("local-login");
     app.MapPost("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) { await LogDecision("anonymous", "jobs.access", "denied", token); return Results.Unauthorized(); }
         var principal = await principals!.LoadAsync(id.Value, token);
         if (principal is null) { await LogDecision(id.Value.ToString("D"), "jobs.access", "denied", token); return Results.Unauthorized(); }
@@ -123,8 +127,7 @@ if (experimentalAuth)
     });
     app.MapGet("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) { await LogDecision("anonymous", "jobs.access", "denied", token); return Results.Unauthorized(); }
         var principal = await principals!.LoadAsync(id.Value, token);
         if (principal is null) { await LogDecision(id.Value.ToString("D"), "jobs.access", "denied", token); return Results.Unauthorized(); }
@@ -134,8 +137,7 @@ if (experimentalAuth)
     });
     app.MapGet("/api/v1/tenants/{tenantId}/jobs/{jobId:guid}", async (string tenantId, Guid jobId, HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) { await LogDecision("anonymous", "job.read", "denied", token); return Results.Unauthorized(); }
         var principal = await principals!.LoadAsync(id.Value, token);
         if (principal is null) { await LogDecision(id.Value.ToString("D"), "job.read", "denied", token); return Results.Unauthorized(); }
@@ -150,8 +152,7 @@ if (experimentalAuth)
     });
     app.MapGet("/api/v1/tenants/{tenantId}/servers/{serverId}/metrics", async (string tenantId, string serverId, HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) { await LogDecision("anonymous", "telemetry.read", "denied", token); return Results.Unauthorized(); }
         var principal = await principals!.LoadAsync(id.Value, token);
         if (principal is null) { await LogDecision(id.Value.ToString("D"), "telemetry.read", "denied", token); return Results.Unauthorized(); }
@@ -162,10 +163,17 @@ if (experimentalAuth)
             return result is null ? Results.NotFound() : Results.Ok(result);
         } catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapPost("/api/v1/auth/logout", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        await sessions!.RevokeAsync(session.AccountId, session.SessionId, token);
+        await LogDecision(session.AccountId.ToString("D"), "auth.logout", "success", token);
+        return Results.NoContent();
+    });
     app.MapGet("/api/v1/auth/me", async (HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) return Results.Unauthorized();
         var principal = await principals!.LoadAsync(id.Value, token);
         return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds });
@@ -200,6 +208,12 @@ if (agentMtls)
 if (agentMtls && config["ESC_PANEL_LAB_STDIN_SHUTDOWN"] == "1")
     _ = Task.Run(async () => { await Console.In.ReadLineAsync(); app.Lifetime.StopApplication(); });
 app.Run();
+async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token)
+{
+    var authorization = context.Request.Headers.Authorization.ToString();
+    var session = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.ValidateSession(authorization[7..]) : null;
+    return session is not null && await sessions!.IsActiveAsync(session.AccountId, session.SessionId, token) ? session : null;
+}
 async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken token)
 {
     if (!context.Request.IsHttps || context.Connection.LocalPort != 18576) return null;
