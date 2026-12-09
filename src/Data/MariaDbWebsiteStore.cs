@@ -5,6 +5,7 @@ namespace Esc.Panel.Data;
 
 public sealed record WebsiteSummary(Guid SiteId, string SiteName, string ServerId, string Hostname, int Port, string JobState, bool LeaseExpired, DateTime CreatedUtc);
 public sealed record WebsiteServer(string ServerId, bool Enabled);
+public sealed record WebsiteOperation(Guid OperationId, string Kind, string State, DateTime CreatedUtc, bool LeaseExpired);
 public sealed record WebsiteDomain(Guid DomainId, string Hostname, string Kind, string BindingState, DateTime CreatedUtc);
 
 public sealed class MariaDbWebsiteStore(string connectionString)
@@ -126,6 +127,73 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         primary.CommandText = "SELECT hostname FROM hosting_domains WHERE site_id=@site AND domain_kind='primary' FOR UPDATE";
         primary.Parameters.AddWithValue("@site", siteId.ToString("D"));
         return await primary.ExecuteScalarAsync(token) as string;
+    }
+
+    public async Task<IReadOnlyList<WebsiteOperation>?> ListOperationsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
+        if (await LockPrimaryAsync(conn, tx, tenantId, siteId, token) is null) throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT operation_id,operation_kind,state,created_utc,(state='leased' AND (lease_until_utc IS NULL OR lease_until_utc<=UTC_TIMESTAMP(6))) FROM website_operations WHERE site_id=@site ORDER BY created_utc DESC,operation_id DESC LIMIT 100";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        var result = new List<WebsiteOperation>();
+        await using (var r = await cmd.ExecuteReaderAsync(token))
+            while (await r.ReadAsync(token)) result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),DateTime.SpecifyKind(r.GetDateTime(3),DateTimeKind.Utc),r.GetBoolean(4)));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    public async Task<(AccountStateResult Result, Guid OperationId)> QueueOperationAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, string? kind, string key, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty || kind is not ("start" or "stop" or "restart") || !ValidId(key) || key.Length < 8)
+            throw new ArgumentException("Invalid operation.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, Guid.Empty);
+        if (await LockPrimaryAsync(conn, tx, tenantId, siteId, token) is null) return (AccountStateResult.NotFound, Guid.Empty);
+        await using var prior = conn.CreateCommand();
+        prior.Transaction = tx;
+        prior.CommandText = "SELECT operation_id,operation_kind,actor_id FROM website_operations WHERE site_id=@site AND idempotency_key=@key";
+        prior.Parameters.AddWithValue("@site",siteId.ToString("D"));
+        prior.Parameters.AddWithValue("@key",key);
+        await using (var r = await prior.ExecuteReaderAsync(token))
+            if (await r.ReadAsync(token))
+                return r.GetString(1)==kind && r.GetString(2)==accountId.ToString("D")
+                    ? (AccountStateResult.Success,Guid.Parse(r.GetString(0))) : (AccountStateResult.Conflict,Guid.Empty);
+        await using var check = conn.CreateCommand();
+        check.Transaction = tx;
+        check.CommandText = "SELECT j.job_id FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_servers s ON s.server_id=w.server_id JOIN tenant_servers t ON t.server_id=w.server_id AND t.tenant_id=w.tenant_id WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded' AND s.platform='windows' AND s.enabled=1 FOR UPDATE";
+        check.Parameters.AddWithValue("@site",siteId.ToString("D"));
+        check.Parameters.AddWithValue("@tenant",tenantId);
+        if (await check.ExecuteScalarAsync(token) is null) return (AccountStateResult.Conflict,Guid.Empty);
+        var id=Guid.NewGuid();
+        await using var insert=conn.CreateCommand();
+        insert.Transaction=tx;
+        insert.CommandText="INSERT INTO website_operations (operation_id,site_id,actor_id,operation_kind,state,idempotency_key,created_utc) VALUES (@id,@site,@actor,@kind,'queued',@key,UTC_TIMESTAMP(6))";
+        insert.Parameters.AddWithValue("@id",id.ToString("D"));
+        insert.Parameters.AddWithValue("@site",siteId.ToString("D"));
+        insert.Parameters.AddWithValue("@actor",accountId.ToString("D"));
+        insert.Parameters.AddWithValue("@kind",kind);
+        insert.Parameters.AddWithValue("@key",key);
+        try { await insert.ExecuteNonQueryAsync(token); }
+        catch (MySqlException ex) when (ex.Number==1062) { return (AccountStateResult.Conflict,Guid.Empty); }
+        await using var audit=conn.CreateCommand();
+        audit.Transaction=tx;
+        audit.CommandText="INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,UTC_TIMESTAMP(6),@actor,@action,@site,'success',@operation)";
+        audit.Parameters.AddWithValue("@event",Guid.NewGuid().ToString("D"));
+        audit.Parameters.AddWithValue("@actor",accountId.ToString("D"));
+        audit.Parameters.AddWithValue("@action","website."+kind+".requested");
+        audit.Parameters.AddWithValue("@site",siteId.ToString("D"));
+        audit.Parameters.AddWithValue("@operation",id.ToString("D"));
+        await audit.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success,id);
     }
 
     private static bool ValidId(string? value) => value is {Length: > 0 and <= 128} && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
