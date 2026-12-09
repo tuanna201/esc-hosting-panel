@@ -1,3 +1,4 @@
+using Esc.Panel.Api;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 using System.Security.Cryptography.X509Certificates;
 using MySqlConnector;
@@ -35,15 +36,15 @@ MariaDbTotpStore? totp = null;
 TotpSecretProtector? totpProtector = null;
 if (experimentalAuth)
 {
-    var db = config["ESC_PANEL_DATABASE"];
-    var secret = config["ESC_PANEL_JWT_KEY"];
+    var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
+    var secret = PanelSecretSource.Read(config, "ESC_PANEL_JWT_KEY");
     if (string.IsNullOrWhiteSpace(db) || string.IsNullOrWhiteSpace(secret)) throw new InvalidOperationException("Experimental authentication requires database and JWT key configuration.");
     byte[] key;
     try { key = Convert.FromBase64String(secret); } catch (FormatException) { throw new InvalidOperationException("Invalid JWT key encoding."); }
     tokens = new SessionTokenService(key, "esc-panel-alpha", "esc-panel-alpha");
     try
     {
-        var mfaKeyConfig = config["ESC_PANEL_MFA_KEY"];
+        var mfaKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_MFA_KEY");
         if (!string.IsNullOrWhiteSpace(mfaKeyConfig))
         {
             byte[] mfaKey;
@@ -78,13 +79,13 @@ MariaDbJobLeases? leases = null;
 if (agentMtls)
 {
     if (!experimentalAuth) throw new InvalidOperationException("Local agent test requires experimental authentication configuration.");
-    var db = config["ESC_PANEL_DATABASE"]!;
+    var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE")!;
     var database = new MySqlConnectionStringBuilder(db);
     var labPort = config["ESC_PANEL_LAB_TEST_PORT"] == "23317" ? 23317u : 23316u;
     if (database.Server != "127.0.0.1" || database.Port != labPort || database.Database != "esc_panel_test") throw new InvalidOperationException("Agent mTLS is limited to the disposable local test database.");
     var rootPath = config["ESC_PANEL_AGENT_CA"] ?? throw new InvalidOperationException("Missing agent test CA.");
     var serverPath = config["ESC_PANEL_TLS_PFX"] ?? throw new InvalidOperationException("Missing local TLS certificate.");
-    var serverPassword = config["ESC_PANEL_TLS_PFX_PASSWORD"] ?? throw new InvalidOperationException("Missing local TLS certificate password.");
+    var serverPassword = PanelSecretSource.Read(config, "ESC_PANEL_TLS_PFX_PASSWORD") ?? throw new InvalidOperationException("Missing local TLS certificate password.");
     var rootCert = X509CertificateLoader.LoadCertificateFromFile(rootPath);
     var serverCert = X509CertificateLoader.LoadPkcs12FromFile(serverPath, serverPassword, X509KeyStorageFlags.UserKeySet);
     builder.Services.AddSingleton(new LabCertificates(rootCert, serverCert));
@@ -102,7 +103,7 @@ if (agentMtls)
 var app = builder.Build();
 if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
-var expected = config["ESC_PANEL_DEV_KEY"];
+var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
 app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
