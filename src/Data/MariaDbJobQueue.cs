@@ -14,6 +14,7 @@ public sealed class IdempotencyConflictException() : Exception("Idempotency key 
 public sealed class SubscriptionUnavailableException() : Exception("Hosting subscription is unavailable.");
 public sealed class SubscriptionQuotaExceededException() : Exception("Hosting subscription quota is exceeded.");
 public sealed class SubscriptionServerConflictException() : Exception("Hosting subscription is already bound to another Windows server.");
+public sealed class SubscriptionStorageMigrationRequiredException() : Exception("Hosting subscription contains legacy storage that must be migrated before new allocations.");
 public sealed class MariaDbJobQueue(string connectionString)
 {
     internal Task<QueueSiteResult> EnqueueSiteAsync(QueueSiteRequest request, CancellationToken cancellationToken = default) => EnqueueCoreAsync(request, null, cancellationToken);
@@ -228,6 +229,10 @@ public sealed class MariaDbJobQueue(string connectionString)
             return;
         }
         if(!string.Equals((string)current,serverId,StringComparison.Ordinal))throw new SubscriptionServerConflictException();
+        await using var legacy=conn.CreateCommand();legacy.Transaction=tx;
+        legacy.CommandText="SELECT COUNT(*) FROM hosting_websites WHERE subscription_id=@subscription AND storage_layout_version<>2";
+        legacy.Parameters.AddWithValue("@subscription",subscriptionId.ToString("D"));
+        if(Convert.ToInt64(await legacy.ExecuteScalarAsync(token))!=0)throw new SubscriptionStorageMigrationRequiredException();
     }
 
     private static async Task EnsureServerAssignedAsync(MySqlConnection connection, MySqlTransaction transaction, QueueSiteRequest request, CancellationToken token)
