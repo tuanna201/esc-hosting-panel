@@ -408,7 +408,7 @@ if (experimentalAuth)
         if (authorization.Result != AccountStateResult.Success) return Results.NotFound();
         var info = new FileInfo(file);
         if (authorization.Size is null || checked((ulong)info.Length) != authorization.Size.Value) return Results.Conflict();
-        return Results.File(file, "application/zip", "esc-backup-" + backupId.ToString("N") + ".escbackup.zip", enableRangeProcessing: true);
+        return Results.File(file, "application/zip", "esc-backup-" + backupId.ToString("N") + ".escbackup.zip", enableRangeProcessing: false);
     });
     app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/restore", async (string tenantId, Guid siteId, Guid backupId, BackupRestoreRequest request, HttpContext context, CancellationToken token) =>
     {
