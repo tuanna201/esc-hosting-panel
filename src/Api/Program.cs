@@ -493,14 +493,14 @@ if (agentMtls)
     {
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
-        try { return await telemetry!.PutAsync(identity.ServerId, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
+        try { return await telemetry!.PutAuthenticatedAsync(identity, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
     app.MapPost("/agent/v1/jobs/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
-        var lease = await leases!.TryClaimAsync(identity.ServerId, identity.Platform, token);
+        var lease = await leases!.TryClaimAuthenticatedAsync(identity, token);
         return lease is null ? Results.NoContent() : Results.Ok(lease);
     });
     app.MapPost("/agent/v1/jobs/{jobId:guid}/complete", async (Guid jobId, AgentCompletion request, HttpContext context, CancellationToken token) =>
@@ -509,7 +509,7 @@ if (agentMtls)
         if (identity is null) return Results.Unauthorized();
         // Success is only enabled for an explicit local, disposable-VM lab.
         if (request.VerifiedSuccess && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
-        return await leases!.CompleteAsync(identity.ServerId, jobId, request.LeaseToken, request.VerifiedSuccess, token)
+        return await leases!.CompleteAuthenticatedAsync(identity, jobId, request.LeaseToken, request.VerifiedSuccess, token)
             ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
 }
@@ -527,7 +527,14 @@ async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken toke
     if (!context.Request.IsHttps || context.Connection.LocalPort != 18576) return null;
     var cert = await context.Connection.GetClientCertificateAsync(token);
     if (cert is null) return null;
-    var identity = await agents!.FindByCertificateAsync(Convert.ToHexString(SHA256.HashData(cert.RawData)), token);
+    var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
+    var root = app.Services.GetRequiredService<LabCertificates>().Root;
+    if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow))
+    {
+        await LogDecision("anonymous", "agent.auth", "denied", token);
+        return null;
+    }
+    var identity = await agents!.FindByCertificateAsync(pin, token);
     if (identity is null) await LogDecision("anonymous", "agent.auth", "denied", token);
     return identity;
 }
