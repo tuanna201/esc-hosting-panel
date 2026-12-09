@@ -163,6 +163,30 @@ WHERE w.tenant_id=@tenant AND w.site_id=@site FOR UPDATE";
             update.Parameters.AddWithValue("@actor",actor.ToString("D"));
             if(await update.ExecuteNonQueryAsync(ct)!=1)throw new InvalidOperationException("Retention state update failed.");
         }
+        if(action=="reactivate")
+        {
+            // A request is not permission to restore. Queue backup verification only
+            // when a complete, unexpired files-backup metadata candidate exists.
+            await using var proof=db.CreateCommand();
+            proof.Transaction=tx;
+            proof.CommandText=@"INSERT INTO website_retention_verifications
+(verification_id,site_id,backup_id,state,requested_by,created_utc)
+SELECT @verification,@site,b.backup_id,'queued',@actor,UTC_TIMESTAMP(6)
+FROM hosting_backup_sets b
+WHERE b.site_id=@site AND b.state='ready' AND b.retention_until_utc>UTC_TIMESTAMP(6)
+AND b.manifest_sha256 IS NOT NULL AND CHAR_LENGTH(b.manifest_sha256)=64
+AND EXISTS(SELECT 1 FROM hosting_backup_items i WHERE i.backup_id=b.backup_id
+    AND i.item_kind='files' AND i.state='succeeded' AND i.sha256 IS NOT NULL
+    AND i.storage_key IS NOT NULL AND i.size_bytes IS NOT NULL)
+AND NOT EXISTS(SELECT 1 FROM hosting_backup_items i WHERE i.backup_id=b.backup_id
+    AND (i.state<>'succeeded' OR i.sha256 IS NULL OR i.storage_key IS NULL OR i.size_bytes IS NULL))
+ORDER BY b.created_utc DESC,b.backup_id DESC LIMIT 1";
+            proof.Parameters.AddWithValue("@verification",Guid.NewGuid().ToString("D"));
+            proof.Parameters.AddWithValue("@site",site.ToString("D"));
+            proof.Parameters.AddWithValue("@actor",actor.ToString("D"));
+            try { await proof.ExecuteNonQueryAsync(ct); }
+            catch(MySqlException ex) when(ex.Number==1062) { return "conflict"; }
+        }
         if(action=="cancel-purge")
         {
             // Cancellation invalidates any unstarted execution plan within the same transaction.
