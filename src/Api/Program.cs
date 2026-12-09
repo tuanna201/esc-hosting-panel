@@ -30,6 +30,7 @@ MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
 MariaDbWebsiteStore? websites = null;
+MariaDbServerRuntimeStore? serverRuntimes = null;
 MariaDbAutomaticSslStore? automaticSsl = null;
 MariaDbJobRecoveryStore? recovery = null;
 SessionTokenService? tokens = null;
@@ -74,6 +75,7 @@ if (experimentalAuth)
     telemetry = new MariaDbTelemetryStore(db);
     jobs = new MariaDbJobQueue(db);
     websites = new MariaDbWebsiteStore(db);
+    serverRuntimes = new MariaDbServerRuntimeStore(db);
     automaticSsl = new MariaDbAutomaticSslStore(db);
     if (config["ESC_PANEL_SSL_RENEWAL_SCHEDULER"] == "1")
     {
@@ -543,6 +545,27 @@ if (experimentalAuth)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    app.MapGet("/api/v1/admin/servers/{serverId}/runtimes", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await serverRuntimes!.ListAsync(session.AccountId, session.SessionId, serverId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/runtimes", async (string serverId, ServerRuntimeRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return ServerStateResponse(await serverRuntimes!.UpsertAsync(session.AccountId, session.SessionId, serverId, request.Kind, request.Version, request.Enabled, token));
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/admin/servers", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -798,6 +821,7 @@ public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 serv
     public X509Certificate2 Root => root;
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
+public record ServerRuntimeRequest(string? Kind, string? Version, bool Enabled);
 public record ServerCertificateRequest(string? CertificateBase64);
 public record WindowsServerCreateRequest(string? ServerId);
 public record TenantCreateRequest(string? TenantId, string? DisplayName);
