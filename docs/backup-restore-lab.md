@@ -293,8 +293,9 @@ first requests a random 256-bit download ticket. The ticket:
 - is consumed on first download;
 - authorizes only the exact site/backup/export.
 
-The browser then downloads through the normal file response with HTTP range
-support, so the entire backup does not have to reside in browser memory.
+The browser then downloads through a direct streaming file response, so the
+entire backup does not have to reside in browser memory. Range/resume is
+intentionally disabled because the ticket is consumed by the first request.
 
 ## Additional QA checks
 
@@ -314,4 +315,5 @@ support, so the entire backup does not have to reside in browser memory.
 - Export Agent failure moves the export operation to `needsAttention`
   immediately instead of waiting for lease expiry.
 - Download ticket cannot be reused and expires after five minutes.
-- Browser download supports range requests for a large export.
+- Large browser download streams directly without buffering the whole export
+  in browser memory; a consumed ticket cannot be reused for resume/range.
