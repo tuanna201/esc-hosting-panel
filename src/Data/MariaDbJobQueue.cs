@@ -4,13 +4,15 @@ using System.Text.Json;
 using Esc.Panel.Core;
 using MySqlConnector;
 namespace Esc.Panel.Data;
-public sealed record QueueSiteRequest(string TenantId, string ActorId, string ServerId, string Platform, string IdempotencyKey, SiteRequest Site);
+public sealed record QueueSiteRequest(string TenantId, string ActorId, string ServerId, string Platform, string IdempotencyKey, SiteRequest Site, Guid? SubscriptionId = null);
 public sealed record QueueSiteResult(Guid JobId, bool Existing, string State);
 public sealed record JobSummary(Guid JobId, string ServerId, string Platform, int SchemaVersion, string SiteName, string Hostname, int Port, string State, DateTime CreatedUtc, bool LeaseExpired);
 public sealed class AuthorizationRevokedException() : Exception("Account is not authorized for this tenant.");
 public sealed class ServerNotAssignedException() : Exception("Server is unavailable for this tenant.");
 public sealed class WebsiteConflictException() : Exception("Website name or hostname already reserved.");
 public sealed class IdempotencyConflictException() : Exception("Idempotency key is already used for a different request.");
+public sealed class SubscriptionUnavailableException() : Exception("Hosting subscription is unavailable.");
+public sealed class SubscriptionQuotaExceededException() : Exception("Hosting subscription quota is exceeded.");
 public sealed class MariaDbJobQueue(string connectionString)
 {
     internal Task<QueueSiteResult> EnqueueSiteAsync(QueueSiteRequest request, CancellationToken cancellationToken = default) => EnqueueCoreAsync(request, null, cancellationToken);
@@ -27,9 +29,9 @@ public sealed class MariaDbJobQueue(string connectionString)
     private async Task<QueueSiteResult> EnqueueCoreAsync(QueueSiteRequest request, Guid? authenticatedAccountId, CancellationToken cancellationToken, Guid? websiteSession = null)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (!ValidId(request.TenantId, 128) || !ValidId(request.ActorId, 128) || !ValidId(request.ServerId, 128) || request.Platform is not ("windows" or "linux") || !ValidId(request.IdempotencyKey, 128) || request.IdempotencyKey.Length < 8 || request.Site is null || SiteValidator.Validate(request.Site).Count != 0)
+        if (!ValidId(request.TenantId, 128) || !ValidId(request.ActorId, 128) || !ValidId(request.ServerId, 128) || request.Platform != "windows" || !ValidId(request.IdempotencyKey, 128) || request.IdempotencyKey.Length < 8 || request.Site is null || SiteValidator.Validate(request.Site).Count != 0)
             throw new ArgumentException("Invalid provisioning request.", nameof(request));
-        var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { request.ActorId, request.ServerId, request.Platform, request.Site.Name, request.Site.Hostname, request.Site.Port }))));
+        var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { request.ActorId, request.ServerId, request.Platform, request.SubscriptionId, request.Site.Name, request.Site.Hostname, request.Site.Port }))));
         var jobId = Guid.NewGuid();
         await using var connection = new MySqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -39,11 +41,20 @@ public sealed class MariaDbJobQueue(string connectionString)
             if (authenticatedAccountId is { } accountId) await EnsureAuthorizedAsync(connection, transaction, accountId, request.TenantId, cancellationToken);
             if (websiteSession is { } sid) await EnsureSessionAsync(connection, transaction, authenticatedAccountId!.Value, sid, cancellationToken);
             await EnsureServerAssignedAsync(connection, transaction, request, cancellationToken);
+            HostingQuota? quota = null;
+            if (websiteSession.HasValue)
+            {
+                if (request.SubscriptionId is null || request.SubscriptionId == Guid.Empty) throw new SubscriptionUnavailableException();
+                quota = await MariaDbHostingQuota.LockSubscriptionAsync(connection, transaction, request.TenantId, request.SubscriptionId.Value, cancellationToken);
+                if (quota is null) throw new SubscriptionUnavailableException();
+                if (!await MariaDbHostingQuota.CanAddWebsiteAsync(connection, transaction, quota, cancellationToken)) throw new SubscriptionQuotaExceededException();
+            }
             await using var job = connection.CreateCommand();
             job.Transaction = transaction;
-            job.CommandText = "INSERT INTO provisioning_jobs (job_id,tenant_id,actor_id,server_id,platform,schema_version,idempotency_key,request_hash,site_name,hostname,port,state,created_utc) VALUES (@id,@tenant,@actor,@server,@platform,1,@key,@hash,@name,@host,@port,'queued',@created)";
+            job.CommandText = "INSERT INTO provisioning_jobs (job_id,tenant_id,subscription_id,actor_id,server_id,platform,schema_version,idempotency_key,request_hash,site_name,hostname,port,state,created_utc) VALUES (@id,@tenant,@subscription,@actor,@server,@platform,1,@key,@hash,@name,@host,@port,'queued',@created)";
             job.Parameters.AddWithValue("@id", jobId.ToString("D"));
             job.Parameters.AddWithValue("@tenant", request.TenantId);
+            job.Parameters.AddWithValue("@subscription",(object?)request.SubscriptionId?.ToString("D")??DBNull.Value);
             job.Parameters.AddWithValue("@actor", request.ActorId);
             job.Parameters.AddWithValue("@server", request.ServerId);
             job.Parameters.AddWithValue("@platform", request.Platform);
@@ -54,7 +65,7 @@ public sealed class MariaDbJobQueue(string connectionString)
             job.Parameters.AddWithValue("@port", request.Site.Port);
             job.Parameters.AddWithValue("@created", DateTime.UtcNow);
             await job.ExecuteNonQueryAsync(cancellationToken);
-            if (websiteSession.HasValue) await ReserveWebsiteAsync(connection, transaction, request, jobId, cancellationToken);
+            if (websiteSession.HasValue) await ReserveWebsiteAsync(connection, transaction, request, jobId, quota!, cancellationToken);
             await using var audit = connection.CreateCommand();
             audit.Transaction = transaction;
             audit.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,@time,@actor,'site.create.requested',@target,'success',@correlation)";
@@ -135,7 +146,7 @@ public sealed class MariaDbJobQueue(string connectionString)
         if (await cmd.ExecuteScalarAsync(token) is null) throw new AuthorizationRevokedException();
     }
 
-    private static async Task ReserveWebsiteAsync(MySqlConnection conn, MySqlTransaction tx, QueueSiteRequest request, Guid jobId, CancellationToken token)
+    private static async Task ReserveWebsiteAsync(MySqlConnection conn, MySqlTransaction tx, QueueSiteRequest request, Guid jobId, HostingQuota quota, CancellationToken token)
     {
         // The job and desired website/domain are committed together. Do not treat
         // any legacy or new queued job as evidence of an actual IIS binding.
@@ -146,17 +157,20 @@ public sealed class MariaDbJobQueue(string connectionString)
         if (await tenant.ExecuteScalarAsync(token) is null) throw new AuthorizationRevokedException();
         await using var site = conn.CreateCommand();
         site.Transaction = tx;
-        site.CommandText = "INSERT INTO hosting_websites (site_id,tenant_id,server_id,site_name,create_job_id,created_utc) VALUES (@id,@tenant,@server,@name,@job,UTC_TIMESTAMP(6))";
+        site.CommandText = "INSERT INTO hosting_websites (site_id,tenant_id,subscription_id,server_id,site_name,create_job_id,created_utc) VALUES (@id,@tenant,@subscription,@server,@name,@job,UTC_TIMESTAMP(6))";
         site.Parameters.AddWithValue("@id", jobId.ToString("D"));
         site.Parameters.AddWithValue("@job", jobId.ToString("D"));
         site.Parameters.AddWithValue("@tenant", request.TenantId);
+        site.Parameters.AddWithValue("@subscription", quota.SubscriptionId.ToString("D"));
         site.Parameters.AddWithValue("@server", request.ServerId);
         site.Parameters.AddWithValue("@name", request.Site.Name);
         await site.ExecuteNonQueryAsync(token);
         await using var settings = conn.CreateCommand();
         settings.Transaction = tx;
-        settings.CommandText = "INSERT INTO website_hosting_settings (site_id,document_root,runtime_kind,runtime_version,cpu_limit_percent,private_memory_mb,updated_utc) VALUES (@site,'.','static',NULL,0,0,UTC_TIMESTAMP(6))";
+        settings.CommandText = "INSERT INTO website_hosting_settings (site_id,document_root,runtime_kind,runtime_version,cpu_limit_percent,private_memory_mb,updated_utc) VALUES (@site,'.','static',NULL,@cpu,@memory,UTC_TIMESTAMP(6))";
         settings.Parameters.AddWithValue("@site", jobId.ToString("D"));
+        settings.Parameters.AddWithValue("@cpu",quota.CpuLimitPercent);
+        settings.Parameters.AddWithValue("@memory",quota.PrivateMemoryMb);
         await settings.ExecuteNonQueryAsync(token);
         await using var domain = conn.CreateCommand();
         domain.Transaction = tx;
