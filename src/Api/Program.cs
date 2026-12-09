@@ -26,6 +26,8 @@ MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
 SessionTokenService? tokens = null;
 MariaDbSessionStore? sessions = null;
+MariaDbTotpStore? totp = null;
+TotpSecretProtector? totpProtector = null;
 if (experimentalAuth)
 {
     var db = config["ESC_PANEL_DATABASE"];
@@ -34,7 +36,25 @@ if (experimentalAuth)
     byte[] key;
     try { key = Convert.FromBase64String(secret); } catch (FormatException) { throw new InvalidOperationException("Invalid JWT key encoding."); }
     tokens = new SessionTokenService(key, "esc-panel-alpha", "esc-panel-alpha");
-    CryptographicOperations.ZeroMemory(key);
+    try
+    {
+        var mfaKeyConfig = config["ESC_PANEL_MFA_KEY"];
+        if (!string.IsNullOrWhiteSpace(mfaKeyConfig))
+        {
+            byte[] mfaKey;
+            try { mfaKey = Convert.FromBase64String(mfaKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid MFA key encoding."); }
+            try
+            {
+                if (CryptographicOperations.FixedTimeEquals(key, mfaKey))
+                    throw new InvalidOperationException("MFA key must be distinct from JWT key.");
+                totpProtector = new TotpSecretProtector(mfaKey, 1);
+            }
+            finally { CryptographicOperations.ZeroMemory(mfaKey); }
+        }
+        totp = new MariaDbTotpStore(db, totpProtector);
+    }
+    finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
     sessions = new MariaDbSessionStore(db);
     principals = new MariaDbPrincipalStore(db);
@@ -70,6 +90,7 @@ if (agentMtls)
     });
 }
 var app = builder.Build();
+if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
 var expected = config["ESC_PANEL_DEV_KEY"];
 app.Use(async (context, next) =>
@@ -99,15 +120,55 @@ app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, 
 });
 if (experimentalAuth)
 {
-    app.MapPost("/api/v1/auth/login", async (LoginRequest request, CancellationToken token) =>
+    app.MapPost("/api/v1/auth/login", async (LoginRequest request, HttpContext context, CancellationToken token) =>
     {
+        context.Response.Headers.CacheControl = "no-store";
         var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
-        await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, account?.Id.ToString("D") ?? "anonymous", "auth.login", null, account is null ? "denied" : "success", Guid.NewGuid()), token);
-        if (account is null) return Results.Unauthorized();
+        if (account is null)
+        {
+            await LogDecision("anonymous", "auth.login", "denied", token);
+            return Results.Unauthorized();
+        }
         var issued = tokens!.IssueSession(account.Id, TimeSpan.FromMinutes(10));
-        if (!await sessions!.CreateAsync(account.Id, issued.SessionId, issued.ExpiresUtc, token)) return Results.Unauthorized();
+        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token))
+        {
+            await LogDecision(account.Id.ToString("D"), "auth.login", "denied", token);
+            return Results.Unauthorized();
+        }
+        await LogDecision(account.Id.ToString("D"), "auth.login", "success", token);
         return Results.Ok(new { accessToken = issued.AccessToken, expiresIn = 600 });
     }).RequireRateLimiting("local-login");
+    // Enrollment is explicitly opt-in and restricted to the existing local lab boundary.
+    if (totpProtector is not null)
+    {
+        app.MapPost("/api/v1/auth/mfa/begin", async (MfaEnrollmentRequest request, HttpContext context, CancellationToken token) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            var session = await ActiveSession(context, token);
+            if (session is null) return Results.Unauthorized();
+            var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
+            if (account is null || account.Id != session.AccountId) return Results.Unauthorized();
+            var secret = await totp!.BeginAsync(account.Id, session.SessionId, token);
+            if (secret is null) return Results.Conflict();
+            await LogDecision(account.Id.ToString("D"), "auth.mfa.begin", "success", token);
+            return Results.Ok(new { secret, issuer = "ESC Hosting Panel", account = account.Username, algorithm = "SHA1", digits = 6, period = 30 });
+        }).RequireRateLimiting("local-login");
+        app.MapPost("/api/v1/auth/mfa/confirm", async (MfaEnrollmentRequest request, HttpContext context, CancellationToken token) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            var session = await ActiveSession(context, token);
+            if (session is null) return Results.Unauthorized();
+            var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
+            if (account is null || account.Id != session.AccountId) return Results.Unauthorized();
+            if (!await totp!.ConfirmAsync(account.Id, session.SessionId, request.TotpCode, token))
+            {
+                await LogDecision(account.Id.ToString("D"), "auth.mfa.confirm", "denied", token);
+                return Results.BadRequest();
+            }
+            await LogDecision(account.Id.ToString("D"), "auth.mfa.confirm", "success", token);
+            return Results.NoContent();
+        }).RequireRateLimiting("local-login");
+    }
     app.MapPost("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
     {
         var id = (await ActiveSession(context, token))?.AccountId;
@@ -246,6 +307,7 @@ public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 serv
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
-public record LoginRequest(string? Username, string? Password);
+public record LoginRequest(string? Username, string? Password, string? TotpCode = null);
+public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
 public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port);
 public partial class Program;
