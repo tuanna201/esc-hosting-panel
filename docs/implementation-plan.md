@@ -3,6 +3,7 @@
 Approved scope: 19 Windows modules; no Linux hosting. Baseline is Alpha 0.1.0. This document describes proposed work, not implemented functionality.
 
 ## Delivery rules
+- Batch full functional, integration and VM acceptance tests at the end of each development stage rather than after every small change. Keep essential security checks, review and existing CI intact. Resolve blocking defects before progressing or releasing; never deploy unverified changes to production.
 - v0.2 security is a release gate: HTTPS, safe account bootstrap, MFA, revocable sessions, RBAC, agent enrollment/rotation/revocation, durable job reconciliation, protected audit and secret storage. Retain existing loopback and lab guards until production equivalents are tested.
 - Use central API (.NET), Vue 3, MariaDB control-plane metadata, Windows Worker Service and IIS/NTFS. Agents authenticate with mTLS; no direct control DB access. Customer databases separate from control database.
 - Develop in feature branches; require review, unit/integration/VM tests, negative tenant tests, safe migration and rollback documentation. No untrusted customer code on control plane or privileged agent.
@@ -12,7 +13,7 @@ Approved scope: 19 Windows modules; no Linux hosting. Baseline is Alpha 0.1.0. T
 
 ### WIN-01 — Website, domain, subdomain (v0.3)
 - Scope: IIS lifecycle, aliases, binding ownership, document roots and DNS integration contract.
-- Dependencies: SEC foundation; WIN-07.
+- Dependencies: SEC foundation; WIN-07 initial registry only (v0.2).
 - Acceptance: Create/update/suspend/delete test sites; reject duplicate bindings and cross-tenant access; reconcile interrupted jobs.
 
 ### WIN-02 — Automatic SSL (v0.3)
