@@ -52,6 +52,7 @@ MariaDbMemberIntegrationStore? memberIntegration = null;
 MariaDbPartnerApiStore? partnerApi = null;
 MariaDbFsrmQuotaStore? fsrmQuotas = null;
 MariaDbHostingMigrationStore? hostingMigrations = null;
+MariaDbGithubDeploymentStore? githubDeployments = null;
 byte[]? memberWebhookKey = null;
 if (experimentalAuth)
 {
@@ -187,6 +188,7 @@ if (experimentalAuth)
     partnerApi = new MariaDbPartnerApiStore(db);
     fsrmQuotas = new MariaDbFsrmQuotaStore(db);
     hostingMigrations = new MariaDbHostingMigrationStore(db);
+    githubDeployments = new MariaDbGithubDeploymentStore(db);
     if (config["ESC_PANEL_MIGRATION_COORDINATOR"] == "1")
     {
         builder.Services.AddSingleton(hostingMigrations);
@@ -374,6 +376,36 @@ if (experimentalAuth)
             return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/github-deployment", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{var result=await githubDeployments!.GetAsync(session.AccountId,session.SessionId,tenantId,siteId,token);return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/github-deployment", async (string tenantId, Guid siteId, GithubDeploymentRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();context.Response.Headers.CacheControl="no-store";
+        try
+        {
+            var result=await githubDeployments!.ConfigureAsync(session.AccountId,session.SessionId,tenantId,siteId,request.Owner,request.Repository,request.Branch,request.Enabled,request.RotateTrigger,token);
+            return result.Result==AccountStateResult.Success?Results.Ok(new{config=result.Configured!.Config,triggerToken=result.Configured.TriggerToken}):Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+        catch(MySqlException ex) when(ex.Number==1062){return Results.Conflict(new{code="github_trigger_conflict"});}
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/github-deployment/jobs", async (string tenantId, Guid siteId, GithubDeployRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var key=context.Request.Headers["Idempotency-Key"].ToString();
+        try
+        {
+            var result=await githubDeployments!.QueueManualAsync(session.AccountId,session.SessionId,tenantId,siteId,request.CommitSha,key,token);
+            return Results.Json(new{jobId=result.JobId,state=result.State,existing=result.Existing},statusCode:result.Existing?StatusCodes.Status200OK:StatusCodes.Status202Accepted);
+        }
+        catch(UnauthorizedAccessException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+        catch(GithubDeployConflictException){return Results.Conflict(new{code="github_deploy_conflict"});}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/subscriptions", async (string tenantId, HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
@@ -1380,6 +1412,19 @@ if (agentMtls)
         try { return await telemetry!.PutAuthenticatedAsync(identity, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapPost("/agent/v1/github-deployments/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if(config["ESC_PANEL_LAB_GITHUB_DEPLOY"]!="DISPOSABLE_VM_ONLY")return Results.NotFound();
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        var lease=await githubDeployments!.TryClaimAuthenticatedAsync(identity,token);
+        return lease is null?Results.NoContent():Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/github-deployments/{jobId:guid}/complete", async (Guid jobId, AgentGithubDeployCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if(config["ESC_PANEL_LAB_GITHUB_DEPLOY"]!="DISPOSABLE_VM_ONLY")return Results.NotFound();
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        return await githubDeployments!.CompleteAuthenticatedAsync(identity,jobId,request.LeaseToken,request.Success,request.CommitSha,request.ErrorCode,token)?Results.NoContent():Results.Conflict();
+    });
     app.MapGet("/agent/v1/fsrm/quotas", async (HttpContext context, CancellationToken token) =>
     {
         var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
@@ -1635,6 +1680,23 @@ if (agentMtls)
             ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
 }
+if (experimentalAuth && githubDeployments is not null)
+{
+    app.MapPost("/api/v1/github/deploy/{siteId:guid}", async (Guid siteId, GithubDeployRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var authorization=context.Request.Headers.Authorization.ToString();
+        var trigger=authorization.StartsWith("Bearer escg_",StringComparison.Ordinal)?authorization[7..]:null;
+        var idempotency=context.Request.Headers["Idempotency-Key"].ToString();
+        try
+        {
+            var result=await githubDeployments.QueueExternalAsync(siteId,trigger,request.CommitSha,idempotency,token);
+            if(result is null)return Results.Unauthorized();
+            return Results.Json(new{jobId=result.JobId,state=result.State,existing=result.Existing},statusCode:result.Existing?StatusCodes.Status200OK:StatusCodes.Status202Accepted);
+        }
+        catch(GithubDeployConflictException){return Results.Conflict(new{code="github_deploy_conflict"});}
+    }).RequireRateLimiting("partner-api");
+}
+
 if (experimentalAuth && partnerApi is not null)
 {
     app.MapGet("/partner/v1/me", async (HttpContext context, CancellationToken token) =>
@@ -1823,6 +1885,9 @@ public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record AgentGithubDeployCompletion(Guid LeaseToken,bool Success,string? CommitSha,string? ErrorCode);
+public record GithubDeploymentRequest(string? Owner,string? Repository,string? Branch,bool Enabled,bool RotateTrigger);
+public record GithubDeployRequest(string? CommitSha);
 public record HostingMigrationRequest(string? SourceTenantId,Guid SourceSiteId,Guid SourceBackupId,Guid TargetSubscriptionId,string? TargetServerId,string? TargetSiteName,string? TargetHostname,int TargetPort=80);
 public record PartnerApiClientCreateRequest(string? TenantId,string? Name,IReadOnlyList<string>? Scopes,DateTime? ExpiresUtc);
 public record PartnerApiClientStateRequest(bool Enabled);
