@@ -2,7 +2,7 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
-public sealed record WindowsServerSummary(string ServerId, bool Enabled, bool CertificateAssigned);
+public sealed record WindowsServerSummary(string ServerId, bool Enabled, bool CertificateAssigned, DateTime? LastSeenUtc, string AgentStatus);
 public sealed class MariaDbWindowsServerStore(string connectionString)
 {
     // A registry entry is not an enrolled agent. New entries start disabled.
@@ -16,13 +16,13 @@ public sealed class MariaDbWindowsServerStore(string connectionString)
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = tenantId is null
-            ? "SELECT server_id,enabled,agent_cert_sha256 IS NOT NULL FROM hosting_servers WHERE platform='windows' ORDER BY server_id LIMIT 200"
-            : "SELECT s.server_id,s.enabled,s.agent_cert_sha256 IS NOT NULL FROM hosting_servers s JOIN tenant_servers t ON t.server_id=s.server_id WHERE s.platform='windows' AND t.tenant_id=@tenant ORDER BY s.server_id LIMIT 200";
+            ? "SELECT s.server_id,s.enabled,s.agent_cert_sha256 IS NOT NULL,t.received_utc,CASE WHEN s.enabled=0 THEN 'disabled' WHEN s.agent_cert_sha256 IS NULL THEN 'unenrolled' WHEN t.received_utc IS NULL THEN 'neverSeen' WHEN t.received_utc >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 120 SECOND) THEN 'online' ELSE 'offline' END FROM hosting_servers s LEFT JOIN server_telemetry t ON t.server_id=s.server_id WHERE s.platform='windows' ORDER BY s.server_id LIMIT 200"
+            : "SELECT s.server_id,s.enabled,s.agent_cert_sha256 IS NOT NULL,t.received_utc,CASE WHEN s.enabled=0 THEN 'disabled' WHEN s.agent_cert_sha256 IS NULL THEN 'unenrolled' WHEN t.received_utc IS NULL THEN 'neverSeen' WHEN t.received_utc >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 120 SECOND) THEN 'online' ELSE 'offline' END FROM hosting_servers s JOIN tenant_servers a ON a.server_id=s.server_id LEFT JOIN server_telemetry t ON t.server_id=s.server_id WHERE s.platform='windows' AND a.tenant_id=@tenant ORDER BY s.server_id LIMIT 200";
         if (tenantId is not null) cmd.Parameters.AddWithValue("@tenant", tenantId);
         var result = new List<WindowsServerSummary>();
         await using (var rows = await cmd.ExecuteReaderAsync(token))
             while (await rows.ReadAsync(token))
-                result.Add(new(rows.GetString(0), rows.GetBoolean(1), rows.GetBoolean(2)));
+                result.Add(new(rows.GetString(0), rows.GetBoolean(1), rows.GetBoolean(2), rows.IsDBNull(3) ? null : DateTime.SpecifyKind(rows.GetDateTime(3), DateTimeKind.Utc), rows.GetString(4)));
         await tx.CommitAsync(token);
         return result;
     }
@@ -133,6 +133,11 @@ public sealed class MariaDbWindowsServerStore(string connectionString)
         catch (MySqlException ex) when (ex.Number == 1062) { return AccountStateResult.Conflict; }
         if (changeCertificate || !enabled)
         {
+            await using var telemetry = conn.CreateCommand();
+            telemetry.Transaction = tx;
+            telemetry.CommandText = "DELETE FROM server_telemetry WHERE server_id=@server";
+            telemetry.Parameters.AddWithValue("@server", serverId);
+            await telemetry.ExecuteNonQueryAsync(token);
             // A leased job might already have modified IIS. Never automatically
             // retry it after identity changes; require reconciliation.
             await using var jobs = conn.CreateCommand();
