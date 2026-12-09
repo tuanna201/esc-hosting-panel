@@ -1,0 +1,128 @@
+using System.Security.Cryptography.X509Certificates;
+using Esc.Panel.Agent;
+using System.Text.Json;
+using Esc.Panel.Core;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Web.Administration;
+
+// This manual SQL test creates resources and deliberately never drops them automatically.
+if (args.Length == 1 && args[0] == "--sql-vm-smoke")
+{
+    if (Environment.GetEnvironmentVariable("ESC_SQL_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY") { Console.Error.WriteLine("Disposable VM acknowledgement required."); return 64; }
+    var connection = Environment.GetEnvironmentVariable("ESC_SQL_LAB_CONNECTION");
+    var password = Environment.GetEnvironmentVariable("ESC_SQL_LAB_LOGIN_PASSWORD");
+    if (string.IsNullOrWhiteSpace(connection) || string.IsNullOrEmpty(password)) { Console.Error.WriteLine("Lab connection and test login password required."); return 64; }
+    using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+    if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator)) { Console.Error.WriteLine("Administrator on disposable VM required."); return 64; }
+    var id = Guid.NewGuid();
+    var result = await SqlServerLabProvisioner.CreateAsync(id, connection, password, true);
+    Console.WriteLine(JsonSerializer.Serialize(new { jobId = id, outcome = result.Outcome.ToString(), result.Stage, result.DatabaseName, result.LoginName }));
+    return result.Outcome == SqlLabOutcome.Created ? 0 : 2;
+}
+// Explicitly gated disposable-VM-only test. Never used by the service or API.
+if (args.Length == 1 && args[0] == "--iis-vm-smoke")
+{
+    if (Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY") { Console.Error.WriteLine("Disposable VM acknowledgement required."); return 64; }
+    var root = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
+    if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root)) { Console.Error.WriteLine("A presecured absolute lab root is required."); return 64; }
+    var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+    var principal = new System.Security.Principal.WindowsPrincipal(identity);
+    if (!principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator)) { Console.Error.WriteLine("An administrator account on the disposable VM is required."); return 64; }
+    var id = Guid.NewGuid();
+    try {
+        var plan = WindowsSitePlan.Create(id, root, "esc-" + id.ToString("N") + ".invalid", 49377);
+        var result = await ProvisioningWorkflow.VerifyAndRemoveAsync(plan);
+        Console.WriteLine(JsonSerializer.Serialize(new { jobId = id, result = result.Outcome.ToString(), failedStep = result.FailedStep, failedCompensations = result.FailedCompensations }));
+        return result.Outcome == ProvisioningOutcome.VerifiedAndRemoved ? 0 : 2;
+    } catch (Exception) { Console.Error.WriteLine("Lab test failed; inspect IIS and the dedicated root for job " + id.ToString("D")); return 2; }
+}
+// Explicit local test mode: it cannot execute IIS and marks claimed jobs as needing attention.
+if (args.Length == 1 && args[0] == "--lab-check")
+{
+    if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ENABLE") != "1") { Console.Error.WriteLine("Local lab mode is disabled."); return 64; }
+    var certPath = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX");
+    var certPassword = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX_PASSWORD");
+    var caPath = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
+    if (string.IsNullOrEmpty(certPath) || string.IsNullOrEmpty(certPassword) || string.IsNullOrEmpty(caPath)) { Console.Error.WriteLine("Laboratory certificates are not configured."); return 64; }
+    try {
+        using var cert = X509CertificateLoader.LoadPkcs12FromFile(certPath, certPassword, X509KeyStorageFlags.UserKeySet);
+        using var root = X509CertificateLoader.LoadCertificateFromFile(caPath);
+        using var client = new LocalLabAgentClient(cert, root);
+        Console.WriteLine(await client.CheckOnceAsync());
+        return 0;
+    }
+    catch (Exception) { Console.Error.WriteLine("Local agent test failed; inspect the test environment."); return 1; }
+}
+// A local, read-only diagnostic command. It is not exposed over the network.
+if (args.Length == 1 && args[0] == "--inventory")
+{
+    var host = await HostMetrics.CollectAsync(CancellationToken.None);
+    var services = WindowsServiceStatus.Collect();
+    try
+    {
+        using var manager = new ServerManager();
+        var sites = manager.Sites.Select(site => new {
+            site.Name, site.Id, State = site.State.ToString(),
+            ApplicationPool = site.Applications["/"]?.ApplicationPoolName,
+            Bindings = site.Bindings.Select(binding => new { binding.Protocol, binding.BindingInformation }).ToArray()
+        }).ToArray();
+        Console.WriteLine(JsonSerializer.Serialize(new { host, services, iis = new { status = "ok", sites } }));
+        return 0;
+    }
+    catch (Exception)
+    {
+        // Do not include machine paths or stack traces in diagnostic output.
+        Console.WriteLine(JsonSerializer.Serialize(new { host, services, iis = new { status = "unavailable", sites = Array.Empty<object>() } }));
+        return 2;
+    }
+}
+if (args.Length != 0)
+{
+    Console.Error.WriteLine("Usage: Agent [--inventory | --lab-check | --iis-vm-smoke | --sql-vm-smoke]");
+    return 64;
+}
+var builder = Host.CreateApplicationBuilder(args);
+builder.Logging.ClearProviders();
+builder.Logging.AddConsole();
+builder.Services.AddWindowsService(options => options.ServiceName = "ESCPanelAgentLab");
+builder.Services.AddHostedService<Worker>();
+var serviceHost = builder.Build();
+if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") == "1" && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_STDIN_SHUTDOWN") == "1")
+    _ = Task.Run(async () => { await Console.In.ReadLineAsync(); serviceHost.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication(); });
+await serviceHost.RunAsync();
+return 0;
+sealed class Worker(ILogger<Worker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken token)
+    {
+        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") != "1")
+        {
+            logger.LogWarning("Agent polling is disabled; no IIS operations are enabled.");
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, token); } catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            return;
+        }
+        var path = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX");
+        var password = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX_PASSWORD");
+        var ca = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(ca)) { logger.LogError("Lab certificates are missing. Polling is disabled."); return; }
+        try
+        {
+            using var cert = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.UserKeySet);
+            using var root = X509CertificateLoader.LoadCertificateFromFile(ca);
+            using var client = new LocalLabAgentClient(cert, root);
+            var executeIis = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
+            var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
+            if (executeIis && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
+                throw new InvalidOperationException("Private lab root required.");
+            while (!token.IsCancellationRequested)
+            {
+                try { await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()), token); var result = executeIis ? await client.ProvisionOnceAsync(privateRoot!, token) : await client.CheckOnceAsync(token); logger.LogInformation("Lab agent result: {Result}", result); }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                catch (Exception) { logger.LogWarning("Local lab polling failed; retrying later. Claimed jobs are never automatically replayed."); }
+                await Task.Delay(TimeSpan.FromSeconds(10), token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception) { logger.LogError("Lab agent could not initialize; polling is disabled."); }
+    }
+}

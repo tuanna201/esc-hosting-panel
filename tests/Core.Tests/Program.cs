@@ -1,0 +1,151 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.AspNetCore.Identity;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Esc.Panel.Data;
+using Esc.Panel.Core;
+var tests = new (string Name, SiteRequest Input, bool Valid)[] {
+ ("normal", new("demo", "www.example.com", 80), true),
+ ("minimum port", new("a", "a.b", 1), true),
+ ("maximum port", new("a", "a.b", 65535), true),
+ ("port zero", new("a", "a.b", 0), false),
+ ("port too large", new("a", "a.b", 65536), false),
+ ("path traversal name", new("../demo", "a.b", 80), false),
+ ("newline name", new("demo\n", "a.b", 80), false),
+ ("underscore host", new("demo", "bad_name.example", 80), false),
+ ("hyphen start", new("demo", "-bad.example", 80), false),
+ ("empty DNS label", new("demo", "a..example", 80), false),
+ ("oversized DNS label", new("demo", new string('a',64)+".example", 80), false),
+ ("null values", new(null, null, 80), false)
+};
+var failed = 0;
+foreach (var test in tests) { var valid = SiteValidator.Validate(test.Input).Count == 0; if (valid != test.Valid) { failed++; Console.Error.WriteLine($"FAIL {test.Name}"); } else Console.WriteLine($"PASS {test.Name}"); }
+var cpuTests = new (string Name, long[] T, double? Expected)[] {
+ ("cpu idle", [0,0,0,100,100,0], 0), ("cpu busy", [0,0,0,0,100,0], 100),
+ ("cpu mixed", [0,0,0,25,60,40], 75), ("cpu zero interval", [1,1,1,1,1,1], null),
+ ("cpu invalid idle", [0,0,0,101,100,0], null), ("cpu counter reset", [5,5,5,4,6,6], null)
+};
+foreach (var test in cpuTests) { var t = test.T; var actual = HostMetrics.CalculateCpuPercent(t[0],t[1],t[2],t[3],t[4],t[5]); if (actual != test.Expected) { failed++; Console.Error.WriteLine($"FAIL {test.Name}"); } else Console.WriteLine($"PASS {test.Name}"); }
+var assigned = new HashSet<string>(StringComparer.Ordinal) { "tenant-a" };
+var admin = new AccessPrincipal("admin", PanelRole.Admin, new HashSet<string>());
+var reseller = new AccessPrincipal("reseller", PanelRole.Reseller, assigned);
+var customer = new AccessPrincipal("customer", PanelRole.Customer, assigned);
+var aclTests = new (string Name, AccessPrincipal? Principal, PanelPermission Permission, string? Tenant, bool Expected)[] {
+ ("admin server management", admin, PanelPermission.ServerManage, null, true),
+ ("reseller assigned tenant", reseller, PanelPermission.TenantManage, "tenant-a", true),
+ ("case mismatch denied", new AccessPrincipal("customer", PanelRole.Customer, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "tenant-a" }), PanelPermission.SiteRead, "TENANT-A", false),
+ ("reseller other tenant denied", reseller, PanelPermission.TenantManage, "tenant-b", false),
+ ("reseller server denied", reseller, PanelPermission.ServerManage, "tenant-a", false),
+ ("customer site allowed", customer, PanelPermission.SiteManage, "tenant-a", true),
+ ("customer tenant management denied", customer, PanelPermission.TenantManage, "tenant-a", false),
+ ("customer audit denied", customer, PanelPermission.AuditRead, "tenant-a", false),
+ ("missing tenant denied", customer, PanelPermission.SiteRead, null, false),
+ ("unknown permission denied", admin, (PanelPermission)999, null, false),
+ ("anonymous denied", null, PanelPermission.SiteRead, "tenant-a", false)
+};
+foreach (var test in aclTests) { if (AccessControl.CanAccess(test.Principal, test.Permission, test.Tenant) != test.Expected) { failed++; Console.Error.WriteLine($"FAIL {test.Name}"); } else Console.WriteLine($"PASS {test.Name}"); }
+var store = new MariaDbAuditStore("Server=127.0.0.1;Database=unused;User ID=unused;Password=unused");
+var validEvent = new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, "actor", "site.create", "site-a", "success", Guid.NewGuid());
+var invalidEvents = new[] { validEvent with { EventId = Guid.Empty }, validEvent with { ActorId = "" }, validEvent with { Action = "bad\nvalue" }, validEvent with { Outcome = "other" }, validEvent with { TargetId = new string('a', 129) } };
+foreach (var item in invalidEvents) { try { await store.AppendAsync(item); failed++; Console.Error.WriteLine("FAIL audit rejects invalid input"); } catch (ArgumentException) { Console.WriteLine("PASS audit rejects invalid input"); } }
+using var rootKey = RSA.Create(2048);
+var rootReq = new CertificateRequest("CN=ESC test root", rootKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+rootReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+rootReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+using var root = rootReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(7));
+using var leafKey = RSA.Create(2048);
+var leafReq = new CertificateRequest("CN=test agent", leafKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+leafReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+leafReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") }, true));
+using var leaf = leafReq.Create(root, DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(1), RandomNumberGenerator.GetBytes(16));
+var pin = Convert.ToHexString(SHA256.HashData(leaf.RawData));
+using var otherKey = RSA.Create(2048);
+var otherReq = new CertificateRequest("CN=Other root", otherKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+otherReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+otherReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
+using var otherRoot = otherReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(7));
+using var noEkuKey = RSA.Create(2048);
+var noEkuReq = new CertificateRequest("CN=no EKU", noEkuKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+using var noEku = noEkuReq.Create(root, DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddDays(1), RandomNumberGenerator.GetBytes(16));
+var noEkuPin = Convert.ToHexString(SHA256.HashData(noEku.RawData));
+var certificateTests = new (string Name, bool Actual, bool Expected)[] {
+ ("certificate valid", AgentCertificateValidator.Validate(leaf, root, pin, DateTimeOffset.UtcNow), true),
+ ("leaf is not CA", AgentCertificateValidator.Validate(leaf, leaf, pin, DateTimeOffset.UtcNow), false),
+ ("certificate wrong root", AgentCertificateValidator.Validate(leaf, otherRoot, pin, DateTimeOffset.UtcNow), false),
+ ("certificate no client EKU", AgentCertificateValidator.Validate(noEku, root, noEkuPin, DateTimeOffset.UtcNow), false),
+ ("certificate bad pin", AgentCertificateValidator.Validate(leaf, root, new string('0', 64), DateTimeOffset.UtcNow), false),
+ ("certificate bad hex", AgentCertificateValidator.Validate(leaf, root, "nothex", DateTimeOffset.UtcNow), false),
+ ("certificate missing", AgentCertificateValidator.Validate(null, root, pin, DateTimeOffset.UtcNow), false),
+ ("certificate expired", AgentCertificateValidator.Validate(leaf, root, pin, DateTimeOffset.UtcNow.AddDays(2)), false)
+};
+foreach (var test in certificateTests) { if (test.Actual != test.Expected) { failed++; Console.Error.WriteLine($"FAIL {test.Name}"); } else Console.WriteLine($"PASS {test.Name}"); }
+var credentials = new PasswordCredentials();
+var passwordHash = credentials.Hash("test-password-long-enough");
+var secondHash = credentials.Hash("test-password-long-enough");
+var passwordChecks = new (string Name, bool Passed)[] {
+ ("password verifies", credentials.Verify(passwordHash, "test-password-long-enough") != PasswordVerificationResult.Failed),
+ ("password rejects wrong", credentials.Verify(passwordHash, "incorrect-password") == PasswordVerificationResult.Failed),
+ ("password salts differ", passwordHash != secondHash),
+ ("password malformed hash rejected", credentials.Verify("not-a-hash", "test-password-long-enough") == PasswordVerificationResult.Failed),
+ ("password null rejected", credentials.Verify(null, "test-password-long-enough") == PasswordVerificationResult.Failed)
+};
+foreach (var check in passwordChecks) { if (!check.Passed) { failed++; Console.Error.WriteLine($"FAIL {check.Name}"); } else Console.WriteLine($"PASS {check.Name}"); }
+try { credentials.Hash("short"); failed++; Console.Error.WriteLine("FAIL short password"); } catch (ArgumentException) { Console.WriteLine("PASS short password"); }
+var signingKey = RandomNumberGenerator.GetBytes(32);
+var tokenService = new SessionTokenService(signingKey, "esc-test", "esc-panel");
+var tokenAccount = Guid.NewGuid();
+var sessionToken = tokenService.Issue(tokenAccount, TimeSpan.FromMinutes(5));
+var expiredToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken("esc-test", "esc-panel", new[] { new Claim("sub", tokenAccount.ToString("D")) }, DateTime.UtcNow.AddMinutes(-2), DateTime.UtcNow.AddMinutes(-1), new SigningCredentials(new SymmetricSecurityKey(signingKey), SecurityAlgorithms.HmacSha256)));
+var tokenChecks = new (string Name, bool Passed)[] {
+ ("token validates", tokenService.Validate(sessionToken) == tokenAccount),
+ ("token expired rejected", tokenService.Validate(expiredToken) is null),
+ ("token wrong issuer rejected", new SessionTokenService(signingKey, "other", "esc-panel").Validate(sessionToken) is null),
+ ("token wrong audience rejected", new SessionTokenService(signingKey, "esc-test", "other").Validate(sessionToken) is null),
+ ("token wrong key rejected", new SessionTokenService(RandomNumberGenerator.GetBytes(32), "esc-test", "esc-panel").Validate(sessionToken) is null),
+ ("token malformed rejected", tokenService.Validate("not.a.jwt") is null),
+ ("token missing rejected", tokenService.Validate(null) is null)
+};
+foreach (var check in tokenChecks) { if (!check.Passed) { failed++; Console.Error.WriteLine($"FAIL {check.Name}"); } else Console.WriteLine($"PASS {check.Name}"); }
+try { tokenService.Issue(tokenAccount, TimeSpan.FromHours(1)); failed++; Console.Error.WriteLine("FAIL long session rejected"); } catch (ArgumentException) { Console.WriteLine("PASS long session rejected"); }
+var trace = new List<string>();
+var rolledBack = await ProvisioningWorkflow.ExecuteAsync([new FakeProvisioningStep("pool", trace), new FakeProvisioningStep("acl", trace), new FakeProvisioningStep("site", trace, "clean-fail")]);
+if (rolledBack.Outcome != ProvisioningOutcome.RolledBack || string.Join(",", trace) != "apply:pool,apply:acl,apply:site,undo:acl,undo:pool") { failed++; Console.Error.WriteLine("FAIL rollback order"); } else Console.WriteLine("PASS rollback order");
+trace.Clear();
+var ambiguous = await ProvisioningWorkflow.ExecuteAsync([new FakeProvisioningStep("pool", trace), new FakeProvisioningStep("site", trace, "unknown-fail")]);
+if (ambiguous.Outcome != ProvisioningOutcome.NeedsAttention || !trace.Contains("undo:pool")) { failed++; Console.Error.WriteLine("FAIL ambiguous operation"); } else Console.WriteLine("PASS ambiguous operation");
+trace.Clear();
+var undoFailure = await ProvisioningWorkflow.ExecuteAsync([new FakeProvisioningStep("pool", trace, undoFails:true), new FakeProvisioningStep("site", trace, "clean-fail")]);
+if (undoFailure.Outcome != ProvisioningOutcome.NeedsAttention || !undoFailure.FailedCompensations.Contains("pool")) { failed++; Console.Error.WriteLine("FAIL failed compensation"); } else Console.WriteLine("PASS failed compensation");
+trace.Clear();
+var completed = await ProvisioningWorkflow.ExecuteAsync([new FakeProvisioningStep("pool", trace), new FakeProvisioningStep("site", trace)]);
+if (completed.Outcome != ProvisioningOutcome.Completed || trace.Any(x => x.StartsWith("undo:"))) { failed++; Console.Error.WriteLine("FAIL successful workflow"); } else Console.WriteLine("PASS successful workflow");
+trace.Clear();
+var journaled = await ProvisioningWorkflow.ExecuteJournaledAsync([new FakeProvisioningStep("pool", trace)], new FakeJournal(trace));
+if (journaled.Outcome != ProvisioningOutcome.Completed || string.Join(",", trace) != "journal:FakeProvisioningStep:starting,apply:pool,journal:FakeProvisioningStep:applied,journal:workflow:completed") { failed++; Console.Error.WriteLine("FAIL journal order"); } else Console.WriteLine("PASS journal order");
+trace.Clear();
+var failedBefore = await ProvisioningWorkflow.ExecuteJournaledAsync([new FakeProvisioningStep("pool", trace)], new FakeJournal(trace, "starting"));
+if (failedBefore.Outcome != ProvisioningOutcome.NeedsAttention || trace.Contains("apply:pool")) { failed++; Console.Error.WriteLine("FAIL journal preflight failure"); } else Console.WriteLine("PASS journal preflight failure");
+trace.Clear();
+var failedAfter = await ProvisioningWorkflow.ExecuteJournaledAsync([new FakeProvisioningStep("pool", trace)], new FakeJournal(trace, "applied"));
+if (failedAfter.Outcome != ProvisioningOutcome.NeedsAttention || !trace.Contains("undo:pool")) { failed++; Console.Error.WriteLine("FAIL journal failure compensation"); } else Console.WriteLine("PASS journal failure compensation");
+trace.Clear();
+var uncertainJournal = await ProvisioningWorkflow.ExecuteJournaledAsync([new FakeProvisioningStep("pool", trace), new FakeProvisioningStep("site", trace, "unknown-fail")], new FakeJournal(trace));
+if (uncertainJournal.Outcome != ProvisioningOutcome.NeedsAttention || trace.Contains("undo:pool") || !uncertainJournal.FailedCompensations.Contains("unknown-step-state")) { failed++; Console.Error.WriteLine("FAIL uncertain step preserves dependencies"); } else Console.WriteLine("PASS uncertain step preserves dependencies");
+var sqlPlan = SqlServerPlans.Create(Guid.Parse("11111111-2222-3333-4444-555555555555"));
+if (sqlPlan.DatabaseName != "escd_11111111222233334444555555555555" || sqlPlan.LoginName != "escu_11111111222233334444555555555555" || !sqlPlan.CreateLoginSql.Contains("@password") || sqlPlan.CreateUserSql.Contains("db_owner")) { failed++; Console.Error.WriteLine("FAIL SQL provisioning plan"); } else Console.WriteLine("PASS SQL provisioning plan");
+try { SqlServerPlans.Create(Guid.Empty); failed++; Console.Error.WriteLine("FAIL empty SQL job ID"); } catch (ArgumentException) { Console.WriteLine("PASS empty SQL job ID"); }
+var bindingChecks = new (string Binding, int Port, string Host, bool Conflict)[] {
+ ("*:80:example.com", 80, "EXAMPLE.com", true), ("*:80:", 80, "example.com", true),
+ ("[::1]:80:example.com", 80, "example.com", true), ("*:80:other.com", 80, "example.com", false),
+ ("*:443:example.com", 80, "example.com", false), ("malformed", 80, "example.com", true),
+ ("*:80:*.example.com", 80, "test.example.com", true), ("*:80:example.com.", 80, "example.com", true),
+ ("*:80:tést.example", 80, "test.example", true), ("*:443:*.example.com", 80, "test.example.com", false)
+};
+foreach (var check in bindingChecks) { if (IisBindingRules.Conflicts(check.Binding, check.Port, check.Host) != check.Conflict) { failed++; Console.Error.WriteLine("FAIL IIS binding conflict"); } else Console.WriteLine("PASS IIS binding conflict"); }
+foreach (var check in new[] { ("net.tcp", "808:*", false), ("net.pipe", "*", false), ("net.msmq", "localhost", false), ("msmq.formatname", "localhost", false), ("unknown", "808:*", true), ("https", "*:80:", true), ("http", "malformed", true) }) { if (IisBindingRules.Conflicts(check.Item1, check.Item2, 80, "example.com") != check.Item3) { failed++; Console.Error.WriteLine("FAIL IIS protocol conflict"); } else Console.WriteLine("PASS IIS protocol conflict"); }
+trace.Clear();
+var verified = await ProvisioningWorkflow.VerifyAndRemoveAsync([new FakeProvisioningStep("pool", trace), new FakeProvisioningStep("site", trace)]);
+if (verified.Outcome != ProvisioningOutcome.VerifiedAndRemoved || string.Join(",", trace) != "apply:pool,apply:site,undo:site,undo:pool") { failed++; Console.Error.WriteLine("FAIL verification cleanup"); } else Console.WriteLine("PASS verification cleanup");
+return failed == 0 ? 0 : 1;

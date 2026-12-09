@@ -1,0 +1,90 @@
+import { createApp, ref, watch } from 'vue';
+import './style.css';
+
+const messages = {
+  vi: { subtitle:'Bản thử nghiệm · Chỉ chạy cục bộ', health:'Trạng thái API', key:'Khóa thử nghiệm', metrics:'Tài nguyên máy API', load:'Đọc CPU, RAM, ổ đĩa và dịch vụ', memory:'RAM khả dụng / tổng', disk:'Ổ đĩa khả dụng / tổng', login:'Đăng nhập thử nghiệm', username:'Tên đăng nhập', password:'Mật khẩu', signin:'Đăng nhập', signout:'Đăng xuất', session:'Phiên hiện tại', jobs:'Công việc website', tenant:'Tenant', server:'Máy chủ', platform:'Nền tảng', name:'Tên website', host:'Tên miền', port:'Cổng', check:'Kiểm tra dữ liệu', enqueue:'Đưa vào hàng đợi', refresh:'Đọc danh sách', warning:'Công việc đang chờ không có nghĩa website đã được tạo. Agent chưa thực thi IIS.', failure:'Không thực hiện được yêu cầu', noJobs:'Chưa có công việc.',agentMetrics:'Tài nguyên agent',loadAgent:'Đọc tài nguyên agent',received:'Nhận lúc',expired:'Lease hết hạn — cần kiểm tra' },
+  en: { subtitle:'Alpha · Local use only', health:'API status', key:'Development key', metrics:'API host resources', load:'Read CPU, RAM, disks and services', memory:'Available / total RAM', disk:'Available / total disk', login:'Experimental sign in', username:'Username', password:'Password', signin:'Sign in', signout:'Sign out', session:'Current session', jobs:'Website jobs', tenant:'Tenant', server:'Server', platform:'Platform', name:'Site name', host:'Hostname', port:'Port', check:'Validate input', enqueue:'Queue job', refresh:'Load jobs', warning:'A queued job does not mean a website was created. IIS execution is not enabled.', failure:'Request failed', noJobs:'No jobs yet.',agentMetrics:'Agent resources',loadAgent:'Read agent resources',received:'Received at',expired:'Lease expired — review required' }
+};
+createApp({
+ setup() {
+  const lang=ref('vi'), status=ref('…'), devKey=ref(''), metrics=ref(null), services=ref([]), metricsError=ref('');
+  const username=ref(''), password=ref(''), token=ref(''), principal=ref(null), authError=ref(''), signingIn=ref(false);
+  const tenant=ref(''), server=ref(''), platform=ref('windows'), name=ref(''), hostname=ref(''), port=ref(80), jobs=ref(null), result=ref(''), serverMetrics=ref(null);
+  let idempotencyKey = null, jobsGeneration = 0, metricsGeneration = 0, authGeneration = 0, resultGeneration = 0;
+  watch([tenant, server, platform, name, hostname, port], () => { idempotencyKey = null; resultGeneration++; }, { flush:'sync' });
+  watch(tenant, () => { jobsGeneration++; jobs.value=null; result.value=''; }, { flush:'sync' });
+  watch([tenant, server], () => { metricsGeneration++; serverMetrics.value=null; }, { flush:'sync' });
+  const authHeaders = () => ({ Authorization:`Bearer ${token.value}` });
+  const gib = n => (n/1073741824).toFixed(2)+' GiB';
+  fetch('/api/v1/health').then(r => { if(!r.ok) throw Error(); return r.json(); }).then(x => status.value=x.status).catch(() => status.value='offline');
+  async function loadMetrics() {
+   metricsError.value=''; metrics.value=null; services.value=[];
+   try {
+    const headers={'X-ESC-Dev-Key':devKey.value};
+    const [a,b]=await Promise.all([fetch('/api/v1/metrics/host',{headers}),fetch('/api/v1/metrics/services',{headers})]);
+    if(!a.ok || !b.ok) throw Error('HTTP '+(!a.ok?a.status:b.status));
+    metrics.value=await a.json(); services.value=await b.json();
+   } catch(e) { metricsError.value=e.message; }
+  }
+  async function signIn() {
+   if (signingIn.value) return;
+   const generation=++authGeneration;
+   signingIn.value=true; authError.value=''; token.value=''; principal.value=null;
+   try {
+    const response=await fetch('/api/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:username.value,password:password.value})});
+    if(!response.ok) throw Error('HTTP '+response.status);
+    const accessToken=(await response.json()).accessToken;
+    const me=await fetch('/api/v1/auth/me',{headers:{Authorization:`Bearer ${accessToken}`}});
+    if(!me.ok) throw Error('HTTP '+me.status);
+    const user=await me.json();
+    if(generation!==authGeneration) return;
+    token.value=accessToken; principal.value=user; tenant.value=user.tenants[0] || '';
+   } catch(e) { if(generation===authGeneration) { token.value=''; principal.value=null; authError.value=e.message; } }
+   finally { if(generation===authGeneration) { password.value=''; signingIn.value=false; } }
+  }
+  function signOut() { authGeneration++; resultGeneration++; signingIn.value=false; jobsGeneration++; metricsGeneration++; token.value=''; principal.value=null; jobs.value=null; result.value=''; serverMetrics.value=null; idempotencyKey=null; }
+  async function validate() {
+   try {
+    const r=await fetch('/api/v1/validate/site',{method:'POST',headers:{'Content-Type':'application/json','X-ESC-Dev-Key':devKey.value},body:JSON.stringify({name:name.value,hostname:hostname.value,port:Number(port.value)})});
+    result.value=r.status===401?'HTTP 401':JSON.stringify(await r.json(),null,2);
+   } catch { result.value=messages[lang.value].failure; }
+  }
+  async function loadJobs() {
+   result.value=''; jobs.value=null;
+   const generation=++jobsGeneration, requestedTenant=tenant.value, requestedToken=token.value;
+   try {
+    const r=await fetch('/api/v1/tenants/'+encodeURIComponent(requestedTenant)+'/jobs',{headers:authHeaders()});
+    if(!r.ok)throw Error('HTTP '+r.status);
+    const data=await r.json();
+    if(generation===jobsGeneration && tenant.value===requestedTenant && token.value===requestedToken) jobs.value=data;
+   } catch(e){ if(generation===jobsGeneration && token.value===requestedToken){jobs.value=null;result.value=e.message;} }
+  }
+  async function loadServerMetrics() {
+   result.value=''; serverMetrics.value=null;
+   const generation=++metricsGeneration, requestedTenant=tenant.value, requestedServer=server.value, requestedToken=token.value;
+   try {
+    const r=await fetch('/api/v1/tenants/'+encodeURIComponent(requestedTenant)+'/servers/'+encodeURIComponent(requestedServer)+'/metrics',{headers:authHeaders()});
+    if(!r.ok)throw Error('HTTP '+r.status);
+    const data=await r.json();
+    if(generation===metricsGeneration && tenant.value===requestedTenant && server.value===requestedServer && token.value===requestedToken) serverMetrics.value=data;
+   } catch(e){ if(generation===metricsGeneration && token.value===requestedToken) result.value=e.message; }
+  }
+  async function enqueue() {
+   result.value='';
+   const generation=++resultGeneration, requestedTenant=tenant.value, requestedToken=token.value;
+   try {
+    idempotencyKey ||= crypto.randomUUID();
+    const r=await fetch('/api/v1/tenants/'+encodeURIComponent(tenant.value)+'/jobs',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json','Idempotency-Key':idempotencyKey},body:JSON.stringify({serverId:server.value,platform:platform.value,name:name.value,hostname:hostname.value,port:Number(port.value)})});
+    if(!r.ok)throw Error('HTTP '+r.status);
+    const data=await r.json();
+    if(generation===resultGeneration && tenant.value===requestedTenant && token.value===requestedToken) result.value=JSON.stringify(data,null,2);
+   } catch(e){if(generation===resultGeneration && tenant.value===requestedTenant && token.value===requestedToken) result.value=e.message;}
+  }
+  return {lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
+ },
+ template:`<main><header><div class="brand"><span class="brand-mark" aria-hidden="true">ESC</span><div><h1>ESC Hosting Panel</h1><p>{{messages[lang].subtitle}}</p></div></div><button class="language" type="button" @click="lang=lang==='vi'?'en':'vi'">{{lang==='vi'?'English':'Tiếng Việt'}}</button></header>
+ <section><h2>{{messages[lang].health}}</h2><p class="status" :class="status==='ok' ? 'status-ok' : (status==='offline' ? 'status-offline' : 'status-pending')" role="status"><span class="status-dot" aria-hidden="true"></span>{{status}}</p><label>{{messages[lang].key}}<input type="password" v-model="devKey" autocomplete="off"></label></section>
+ <section><h2>{{messages[lang].metrics}}</h2><button type="button" @click="loadMetrics">{{messages[lang].load}}</button><p v-if="metricsError" role="alert">{{metricsError}}</p><div v-if="metrics"><p>{{metrics.machineName}} · {{metrics.collectedAtUtc}}</p><p v-if="metrics.cpuPercent !== null">CPU: {{metrics.cpuPercent}}%</p><p v-if="metrics.memory">{{messages[lang].memory}}: {{gib(metrics.memory.availableBytes)}} / {{gib(metrics.memory.totalBytes)}}</p><p v-for="service in services" :key="service.name">{{service.name}}: {{service.state}}</p><p v-for="disk in metrics.disks" :key="disk.name">{{disk.name}} — {{messages[lang].disk}}: {{gib(disk.availableBytes)}} / {{gib(disk.totalBytes)}}</p></div></section>
+ <section><h2>{{messages[lang].login}}</h2><form v-if="!principal" @submit.prevent="signIn"><label>{{messages[lang].username}}<input v-model="username" autocomplete="username" required></label><label>{{messages[lang].password}}<input type="password" v-model="password" autocomplete="current-password" required></label><button :disabled="signingIn">{{messages[lang].signin}}</button></form><div v-else><p>{{messages[lang].session}}: {{principal.id}} · {{principal.role}}</p><button type="button" @click="signOut">{{messages[lang].signout}}</button></div><p v-if="authError" role="alert">{{authError}}</p></section>
+ <section><h2>{{messages[lang].jobs}}</h2><p class="notice">{{messages[lang].warning}}</p><div class="fields"><label>{{messages[lang].tenant}}<input v-model="tenant"></label><label>{{messages[lang].server}}<input v-model="server"></label><label>{{messages[lang].platform}}<select v-model="platform"><option value="windows">Windows</option><option value="linux">Linux</option></select></label><label>{{messages[lang].name}}<input v-model="name"></label><label>{{messages[lang].host}}<input v-model="hostname"></label><label>{{messages[lang].port}}<input type="number" min="1" max="65535" v-model.number="port"></label></div><div class="actions"><button type="button" @click="validate">{{messages[lang].check}}</button><button type="button" :disabled="!token" @click="enqueue">{{messages[lang].enqueue}}</button><button type="button" :disabled="!token" @click="loadJobs">{{messages[lang].refresh}}</button><button v-if="principal && principal.role==='Admin'" type="button" @click="loadServerMetrics">{{messages[lang].loadAgent}}</button></div><div v-if="serverMetrics"><h3>{{messages[lang].agentMetrics}}</h3><p>{{messages[lang].received}}: {{serverMetrics.receivedUtc}}</p><p>{{serverMetrics.snapshot.host.machineName}}</p><p v-if="serverMetrics.snapshot.host.cpuPercent !== null">CPU: {{serverMetrics.snapshot.host.cpuPercent}}%</p><p v-if="serverMetrics.snapshot.host.memory">{{messages[lang].memory}}: {{gib(serverMetrics.snapshot.host.memory.availableBytes)}} / {{gib(serverMetrics.snapshot.host.memory.totalBytes)}}</p><p v-for="service in serverMetrics.snapshot.services" :key="service.name">{{service.name}}: {{service.state}}</p><p v-for="disk in serverMetrics.snapshot.host.disks" :key="disk.name">{{disk.name}} — {{messages[lang].disk}}: {{gib(disk.availableBytes)}} / {{gib(disk.totalBytes)}}</p></div><pre v-if="result" aria-live="polite">{{result}}</pre><p v-if="jobs && jobs.length===0">{{messages[lang].noJobs}}</p><ul v-if="jobs"><li v-for="job in jobs" :key="job.jobId">{{job.siteName}} · {{job.hostname}} · {{job.serverId}} · {{job.leaseExpired ? messages[lang].expired : job.state}}</li></ul></section></main>`
+}).mount('#app');

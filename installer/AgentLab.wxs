@@ -1,0 +1,26 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ESC Hosting Panel Agent Lab" Manufacturer="ESC" Version="0.1.0" UpgradeCode="B634F0EB-6D1F-4FC1-90CC-67B712C616A3" Scope="perMachine">
+    <Property Id="ESCLAB" Value="0" Secure="yes" />
+    <Launch Condition="Installed OR (ESCLAB = 1 AND MsiNTProductType &lt;&gt; 1)" Message="This alpha package is for a disposable Windows Server VM only; set ESCLAB=1 explicitly." />
+    <Property Id="ESCLABSERVICEEXISTS" Secure="yes"><RegistrySearch Id="ExistingLabService" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ESCPanelAgentLab" Name="Type" Type="raw" /></Property>
+    <Launch Condition="Installed OR NOT ESCLABSERVICEEXISTS" Message="A service named ESCPanelAgentLab already exists. Inspect it manually before installing." />
+    <MajorUpgrade DowngradeErrorMessage="A newer lab agent is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="ESCROOT" Name="ESC">
+        <Directory Id="LABROOT" Name="HostingPanelLab">
+          <Directory Id="INSTALLFOLDER" Name="Agent">
+            <Component Id="LabAgentService" Guid="*">
+              <File Id="LabAgentExe" Name="Agent.exe" Source="!(bindpath.agent)Agent.exe" KeyPath="yes" />
+              <ServiceInstall Id="LabAgentInstall" Name="ESCPanelAgentLab" DisplayName="ESC Hosting Panel Agent (Lab)" Type="ownProcess" Start="demand" ErrorControl="normal" Account="NT AUTHORITY\LocalService" />
+              <ServiceControl Id="LabAgentControl" Name="ESCPanelAgentLab" Stop="both" Remove="uninstall" Wait="yes" />
+            </Component>
+            <Files Include="!(bindpath.agent)**">
+              <Exclude Files="!(bindpath.agent)Agent.exe" />
+            </Files>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+  </Package>
+</Wix>

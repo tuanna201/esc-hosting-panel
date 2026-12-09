@@ -1,0 +1,49 @@
+using System.Text.Json;
+using Esc.Panel.Core;
+using MySqlConnector;
+namespace Esc.Panel.Data;
+public sealed record ServerTelemetry(DateTime ReceivedUtc, AgentTelemetry Snapshot);
+public sealed class MariaDbTelemetryStore(string connectionString)
+{
+    public async Task<bool> PutAsync(string serverId, AgentTelemetry snapshot, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (!ValidId(serverId) || !Valid(snapshot)) throw new ArgumentException("Invalid telemetry.");
+        var json=JsonSerializer.Serialize(snapshot, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        if (json.Length > 32768) throw new ArgumentException("Telemetry is too large.");
+        await using var conn = new MySqlConnection(connectionString); await conn.OpenAsync(token);
+        await using var command = conn.CreateCommand();
+        command.CommandText = "INSERT INTO server_telemetry (server_id,received_utc,snapshot_json) SELECT server_id,UTC_TIMESTAMP(6),@json FROM hosting_servers WHERE server_id=@server AND enabled=1 ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc), snapshot_json=VALUES(snapshot_json)";
+        command.Parameters.AddWithValue("@server", serverId); command.Parameters.AddWithValue("@json", json);
+        return await command.ExecuteNonQueryAsync(token) > 0;
+    }
+    public async Task<ServerTelemetry?> GetForTenantAsync(string tenantId, string serverId, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || !ValidId(serverId)) throw new ArgumentException("Invalid identifier.");
+        await using var conn = new MySqlConnection(connectionString); await conn.OpenAsync(token);
+        await using var command=conn.CreateCommand();
+        command.CommandText="SELECT telemetry.received_utc,telemetry.snapshot_json FROM server_telemetry telemetry JOIN hosting_servers s ON s.server_id=telemetry.server_id AND s.enabled=1 JOIN tenant_servers t ON t.server_id=s.server_id WHERE t.tenant_id=@tenant AND s.server_id=@server";
+        command.Parameters.AddWithValue("@tenant",tenantId); command.Parameters.AddWithValue("@server",serverId);
+        await using var rows=await command.ExecuteReaderAsync(token);
+        if(!await rows.ReadAsync(token)) return null;
+        var snapshot=JsonSerializer.Deserialize<AgentTelemetry>(rows.GetString(1),new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new InvalidOperationException("Invalid stored telemetry.");
+        return new(DateTime.SpecifyKind(rows.GetDateTime(0),DateTimeKind.Utc),snapshot);
+    }
+    private static bool ValidId(string? value) => value is { Length: >0 and <=128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+    private static bool Valid(AgentTelemetry telemetry)
+    {
+        if (telemetry.Host is null || telemetry.Services is null || telemetry.Services.Count != 2) return false;
+        var allowedStates = new HashSet<string>(StringComparer.Ordinal) { "running", "stopped", "startPending", "stopPending", "continuePending", "pausePending", "paused", "notInstalled", "accessDenied", "unavailable", "unknown", "unsupported" };
+        var serviceNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var service in telemetry.Services)
+            if (service is null || service.Name is not ("W3SVC" or "WAS") || !serviceNames.Add(service.Name) || !allowedStates.Contains(service.State)) return false;
+        var value = telemetry.Host;
+        if (string.IsNullOrWhiteSpace(value.MachineName) || value.MachineName.Length>128 || value.MachineName.Any(char.IsControl) || value.Disks is null || value.Disks.Count>32) return false;
+        if (value.CpuPercent is { } cpu && (double.IsNaN(cpu) || double.IsInfinity(cpu) || cpu<0 || cpu>100)) return false;
+        if (value.Memory is { } memory && (memory.TotalBytes==0 || memory.AvailableBytes>memory.TotalBytes)) return false;
+        var names=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var disk in value.Disks)
+            if (disk is null || string.IsNullOrWhiteSpace(disk.Name) || disk.Name.Length>128 || disk.Name.Any(char.IsControl) || !names.Add(disk.Name) || disk.TotalBytes<=0 || disk.AvailableBytes<0 || disk.AvailableBytes>disk.TotalBytes) return false;
+        return true;
+    }
+}
