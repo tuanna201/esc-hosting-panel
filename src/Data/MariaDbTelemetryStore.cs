@@ -26,6 +26,22 @@ public sealed class MariaDbTelemetryStore(string connectionString)
         command.CommandText = "INSERT INTO server_telemetry (server_id,received_utc,snapshot_json) SELECT server_id,UTC_TIMESTAMP(6),@json FROM hosting_servers WHERE server_id=@server AND enabled=1 ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc), snapshot_json=VALUES(snapshot_json)";
         command.Parameters.AddWithValue("@server", serverId); command.Parameters.AddWithValue("@json", json);
         var written = await command.ExecuteNonQueryAsync(token) > 0;
+        if(written && pin is not null)
+        {
+            await using var history=conn.CreateCommand();
+            history.Transaction=tx;
+            history.CommandText=@"INSERT INTO server_telemetry_history(server_id,bucket_utc,received_utc,snapshot_json)
+SELECT server_id,CAST(DATE_FORMAT(received_utc,'%Y-%m-%d %H:%i:00') AS DATETIME),received_utc,snapshot_json
+FROM server_telemetry WHERE server_id=@server
+ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc),snapshot_json=VALUES(snapshot_json)";
+            history.Parameters.AddWithValue("@server",serverId);
+            await history.ExecuteNonQueryAsync(token);
+            await using var cleanup=conn.CreateCommand();
+            cleanup.Transaction=tx;
+            cleanup.CommandText="DELETE FROM server_telemetry_history WHERE server_id=@server AND bucket_utc<DATE_SUB(UTC_TIMESTAMP(),INTERVAL 7 DAY) LIMIT 500";
+            cleanup.Parameters.AddWithValue("@server",serverId);
+            await cleanup.ExecuteNonQueryAsync(token);
+        }
         await tx.CommitAsync(token);
         return written;
     }
