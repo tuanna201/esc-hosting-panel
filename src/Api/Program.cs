@@ -30,6 +30,7 @@ MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
 MariaDbWebsiteStore? websites = null;
+MariaDbAutomaticSslStore? automaticSsl = null;
 MariaDbJobRecoveryStore? recovery = null;
 SessionTokenService? tokens = null;
 MariaDbSessionStore? sessions = null;
@@ -73,6 +74,12 @@ if (experimentalAuth)
     telemetry = new MariaDbTelemetryStore(db);
     jobs = new MariaDbJobQueue(db);
     websites = new MariaDbWebsiteStore(db);
+    automaticSsl = new MariaDbAutomaticSslStore(db);
+    if (config["ESC_PANEL_SSL_RENEWAL_SCHEDULER"] == "1")
+    {
+        builder.Services.AddSingleton(automaticSsl);
+        builder.Services.AddHostedService<SslRenewalScheduler>();
+    }
     recovery = new MariaDbJobRecoveryStore(db);
 }
 var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
@@ -220,6 +227,37 @@ if (experimentalAuth)
             return Results.Ok(new { recoveryCodes });
         }).RequireRateLimiting("local-login");
     }
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await automaticSsl!.GetAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl", async (string tenantId, Guid siteId, AutomaticSslRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await automaticSsl!.SetAutomaticAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Enabled, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { enabled = request.Enabled, orderId = result.OrderId }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/settings", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -770,6 +808,7 @@ public record AccountRoleRequest(string? Role);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record AutomaticSslRequest(bool Enabled);
 public record WebsiteHostingSettingsRequest(string? DocumentRoot, string? RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb);
 public record WebsiteOperationRequest(string? Kind);
 public record DomainReserveRequest(string? Hostname, string? Kind);
