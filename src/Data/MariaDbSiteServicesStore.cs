@@ -133,6 +133,8 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         upsert.Parameters.AddWithValue("@enabled", enabled);
         try { await upsert.ExecuteNonQueryAsync(token); }
         catch (MySqlException ex) when (ex.Number == 1062) { return (AccountStateResult.Conflict, Guid.Empty); }
+        if (protocol == "sftp" && !await QueueSiteSyncAsync(conn, tx, accountId, siteId, "syncTransfer", token))
+            return (AccountStateResult.Conflict, Guid.Empty);
         await AuditAsync(conn, tx, accountId, "transfer." + protocol + ".update", siteId.ToString("D"), id, token);
         await tx.CommitAsync(token);
         return (AccountStateResult.Success, id);
