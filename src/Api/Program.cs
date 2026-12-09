@@ -103,6 +103,7 @@ if (remoteAgentLab)
 MariaDbAgentStore? agents = null;
 MariaDbJobLeases? leases = null;
 MariaDbWebsiteOperationLeases? websiteOperationLeases = null;
+MariaDbFileOperationLeases? fileOperationLeases = null;
 if (agentMtls)
 {
     if (!experimentalAuth) throw new InvalidOperationException("Local agent test requires experimental authentication configuration.");
@@ -119,6 +120,7 @@ if (agentMtls)
     agents = new MariaDbAgentStore(db);
     leases = new MariaDbJobLeases(db);
     websiteOperationLeases = new MariaDbWebsiteOperationLeases(db);
+    fileOperationLeases = new MariaDbFileOperationLeases(db);
     builder.WebHost.ConfigureKestrel(options => {
         options.Listen(IPAddress.Loopback, 18575);
         options.Listen(agentBind, 18576, listen => listen.UseHttps(https => {
@@ -920,6 +922,30 @@ if (agentMtls)
         return await automaticSsl!.FailAuthenticatedAsync(identity, orderId, request.LeaseToken, request.ErrorCode ?? "acme-failed", token)
             ? Results.Ok(new { state = "failed" }) : Results.Conflict();
     });
+    app.MapPost("/agent/v1/file-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await fileOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(new {
+            lease.OperationId, lease.LeaseToken, lease.SiteId, lease.Kind, lease.RelativePath, lease.DestinationPath,
+            contentBase64 = lease.ContentPayload is null ? null : Convert.ToBase64String(lease.ContentPayload),
+            lease.DocumentRoot, lease.ExpiresUtc
+        });
+    });
+    app.MapPost("/agent/v1/file-operations/{operationId:guid}/complete", async (Guid operationId, AgentFileCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        byte[]? resultBytes = null;
+        if (!string.IsNullOrEmpty(request.ResultBase64))
+        {
+            try { resultBytes = Convert.FromBase64String(request.ResultBase64); }
+            catch (FormatException) { return Results.BadRequest(); }
+        }
+        return await fileOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, resultBytes, request.ErrorCode, token)
+            ? Results.NoContent() : Results.Conflict();
+    });
     app.MapPost("/agent/v1/website-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
@@ -1000,6 +1026,7 @@ public record TenantMembershipRequest(bool? Assigned);
 public record AccountStateRequest(bool? Enabled);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
+public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultBase64, string? ErrorCode);
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
