@@ -29,7 +29,11 @@ JOIN website_databases d ON d.database_id=o.database_id AND d.server_id=@server
 JOIN server_database_catalog c ON c.server_id=d.server_id AND c.engine=d.engine AND c.enabled=1
 JOIN hosting_websites w ON w.site_id=d.site_id AND w.server_id=d.server_id
 JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
+LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
+LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
 WHERE o.operation_kind='create' AND o.state='queued' AND d.state='queued'
+AND (w.subscription_id IS NULL OR (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6)
+ AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=w.server_id))
 ORDER BY o.created_utc,o.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server",identity.ServerId);
