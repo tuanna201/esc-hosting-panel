@@ -1282,6 +1282,14 @@ if (agentMtls)
         var lease = await backupAutomation!.TryClaimExportAuthenticatedAsync(identity, token);
         return lease is null ? Results.NoContent() : Results.Ok(lease);
     });
+    app.MapPost("/agent/v1/backup-exports/{exportId:guid}/fail", async (Guid exportId, AgentExportFailure request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_EXPORT"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await backupAutomation!.FailExportAuthenticatedAsync(identity, request.OperationId, request.LeaseToken, exportId, request.ErrorCode ?? "export-failed", token)
+            ? Results.NoContent() : Results.Conflict();
+    });
     app.MapPut("/agent/v1/backup-exports/{exportId:guid}/upload", async (Guid exportId, Guid operationId, Guid leaseToken, HttpContext context, CancellationToken token) =>
     {
         if (config["ESC_PANEL_LAB_EXPORT"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
@@ -1462,6 +1470,7 @@ public record TenantMembershipRequest(bool? Assigned);
 public record AccountStateRequest(bool? Enabled);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
+public record AgentExportFailure(Guid OperationId, Guid LeaseToken, string? ErrorCode);
 public record AgentRetentionCompletion(Guid LeaseToken, bool Success, string? ErrorCode);
 public record AgentRestoreCompletion(Guid LeaseToken, bool Success, string? ErrorCode);
 public record AgentBackupItemResult(Guid ItemId, string? Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string? Sha256, string? StorageKey, string? State, string? ErrorCode);
