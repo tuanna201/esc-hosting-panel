@@ -20,14 +20,14 @@ internal static class AcmeStagingIssuer
         AcmeContext acme;
         if (savedPem is null)
         {
-            acme = new AcmeContext(WellKnownServers.LetsEncryptStagingV2);
+            acme = new AcmeContext(new Uri("https://acme-staging-v02.api.letsencrypt.org/directory"));
             token.ThrowIfCancellationRequested();
             await acme.NewAccount(new[] { "mailto:" + accountEmail }, true);
             AcmeAccountKeyStore.SaveNew(protectedAccountKeyFile, acme.AccountKey.ToPem());
         }
         else
         {
-            acme = new AcmeContext(WellKnownServers.LetsEncryptStagingV2, KeyFactory.FromPem(savedPem));
+            acme = new AcmeContext(new Uri("https://acme-staging-v02.api.letsencrypt.org/directory"), KeyFactory.FromPem(savedPem));
             token.ThrowIfCancellationRequested();
             await acme.Account();
         }
