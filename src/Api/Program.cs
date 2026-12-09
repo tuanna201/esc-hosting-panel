@@ -297,6 +297,12 @@ app.Use(async (context,next) =>
         context.Response.StatusCode=StatusCodes.Status409Conflict;
         await context.Response.WriteAsJsonAsync(new { code="subscription_quota_exceeded" });
     }
+    catch (SubscriptionStorageMigrationRequiredException)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode=StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code="subscription_storage_migration_required" });
+    }
 });
 app.UseDefaultFiles();
 app.UseStaticFiles();
