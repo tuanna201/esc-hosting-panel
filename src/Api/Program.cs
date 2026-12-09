@@ -1575,5 +1575,5 @@ public record AutomaticSslRequest(bool Enabled);
 public record WebsiteHostingSettingsRequest(string? DocumentRoot, string? RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb);
 public record WebsiteOperationRequest(string? Kind);
 public record DomainReserveRequest(string? Hostname, string? Kind);
-public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port;
+public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port, Guid? SubscriptionId);
 public partial class Program;
