@@ -94,6 +94,19 @@ public sealed class MariaDbJobQueue(string connectionString)
         while (await reader.ReadAsync(cancellationToken)) jobs.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), reader.GetString(4), reader.GetString(5), reader.GetInt32(6), reader.GetString(7), DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc), reader.GetBoolean(9)));
         return jobs;
     }
+    public async Task<JobSummary?> GetAsync(string tenantId, Guid jobId, CancellationToken cancellationToken = default)
+    {
+        if (!ValidId(tenantId, 128) || jobId == Guid.Empty) throw new ArgumentException("Invalid job lookup.");
+        await using var connection = new MySqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT job_id,server_id,platform,schema_version,site_name,hostname,port,state,created_utc,CASE WHEN state='leased' AND (lease_until_utc IS NULL OR lease_until_utc <= UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END AS lease_expired FROM provisioning_jobs WHERE tenant_id=@tenant AND job_id=@job LIMIT 1";
+        command.Parameters.AddWithValue("@tenant", tenantId);
+        command.Parameters.AddWithValue("@job", jobId.ToString("D"));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), reader.GetString(4), reader.GetString(5), reader.GetInt32(6), reader.GetString(7), DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc), reader.GetBoolean(9));
+    }
     private static async Task EnsureAuthorizedAsync(MySqlConnection connection, MySqlTransaction transaction, Guid accountId, string tenantId, CancellationToken token)
     {
         await using var account = connection.CreateCommand(); account.Transaction = transaction;

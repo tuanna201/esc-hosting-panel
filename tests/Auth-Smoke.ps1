@@ -44,6 +44,12 @@ try {
  $created=Invoke-RestMethod -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody
  $again=Invoke-RestMethod -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody
  if(-not $created.jobId -or $created.existing -or -not $again.existing -or $again.jobId -ne $created.jobId -or $created.state -ne 'queued'){throw 'Job idempotency failed'}
+ $detail=Invoke-RestMethod -Uri "$base/api/v1/tenants/tenant-a/jobs/$($created.jobId)" -Headers $headers
+ if($detail.jobId -ne $created.jobId -or $detail.siteName -ne 'httpdemo' -or $detail.hostname -ne 'http.example.com' -or $detail.state -ne 'queued'){throw 'Job detail lookup failed'}
+ try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-a/jobs/$([Guid]::NewGuid())" -Headers $headers | Out-Null; throw 'Missing job unexpectedly returned' }
+ catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404){throw} }
+ try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-b/jobs/$($created.jobId)" -Headers $headers | Out-Null; throw 'Cross-tenant job detail allowed' }
+ catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 403){throw} }
  try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-b","platform":"windows","name":"httpdemo","hostname":"http.example.com","port":80}' | Out-Null; throw 'Conflicting key accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 409){throw} }
  $postHeaders['Idempotency-Key']='http-test-987654'

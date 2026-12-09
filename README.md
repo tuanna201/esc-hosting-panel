@@ -38,6 +38,7 @@ Từ `src/Web`, chạy `npm ci` rồi `npm run dev` và mở URL localhost đư�
 
 - `GET /api/v1/health` là kiểm tra sức khỏe không xác thực trên loopback.
 - `POST /api/v1/validate/site`, `GET /api/v1/metrics/host` và `GET /api/v1/metrics/services` yêu cầu header `X-ESC-Dev-Key`. Metrics này là CPU/RAM/ổ đĩa và trạng thái W3SVC/WAS của máy chạy API. Dashboard agent lab dùng endpoint và quyền admin riêng; chưa có kết nối từ xa.
+- `GET /api/v1/tenants/{tenantId}/jobs/{jobId}` đọc trạng thái một job cụ thể (kèm `leaseExpired`) và vẫn kiểm tra JWT cùng quyền `SiteRead` của tenant; trả `404` nếu job không thuộc tenant hoặc không tồn tại.
 - Đăng nhập/JWT mặc định tắt. Chỉ trong VM cô lập, chuẩn bị database test, tài khoản và gán server/tenant, đặt `ESC_PANEL_EXPERIMENTAL_AUTH=1`, `ESC_PANEL_DATABASE` và `ESC_PANEL_JWT_KEY` (base64 của ít nhất 32 byte ngẫu nhiên). `POST /api/v1/auth/login` trả JWT 10 phút; `GET /api/v1/auth/me` và `GET /api/v1/tenants/{tenantId}/jobs` dùng Bearer token. Vai trò và tenant được đọc lại từ DB mỗi lần gọi. Giới hạn 5 lần đăng nhập/phút theo tiến trình không thay thế bảo vệ brute-force phân tán.
 - `POST /api/v1/tenants/{tenantId}/jobs` cần Bearer token, header `Idempotency-Key` và JSON như `{"serverId":"server-a","platform":"windows","name":"demo","hostname":"demo.example.com","port":80}`. API kiểm tra tenant và server được gán, ghi job và audit cùng giao dịch. HTTP 202 nghĩa là **đã xếp hàng**, không phải đã tạo website.
 

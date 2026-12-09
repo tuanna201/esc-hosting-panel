@@ -132,6 +132,22 @@ if (experimentalAuth)
         try { var result = await jobs!.GetRecentAsync(tenantId, token); await LogDecision(principal.SubjectId, "jobs.read", "success", token); return Results.Ok(result); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/tenants/{tenantId}/jobs/{jobId:guid}", async (string tenantId, Guid jobId, HttpContext context, CancellationToken token) =>
+    {
+        var authorization = context.Request.Headers.Authorization.ToString();
+        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        if (id is null) { await LogDecision("anonymous", "job.read", "denied", token); return Results.Unauthorized(); }
+        var principal = await principals!.LoadAsync(id.Value, token);
+        if (principal is null) { await LogDecision(id.Value.ToString("D"), "job.read", "denied", token); return Results.Unauthorized(); }
+        if (!AccessControl.CanAccess(principal, PanelPermission.SiteRead, tenantId)) { await LogDecision(principal.SubjectId, "job.read", "denied", token); return Results.StatusCode(StatusCodes.Status403Forbidden); }
+        try
+        {
+            var result = await jobs!.GetAsync(tenantId, jobId, token);
+            await LogDecision(principal.SubjectId, "job.read", result is null ? "not_found" : "success", token);
+            return result is null ? Results.NotFound() : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/servers/{serverId}/metrics", async (string tenantId, string serverId, HttpContext context, CancellationToken token) =>
     {
         var authorization = context.Request.Headers.Authorization.ToString();
