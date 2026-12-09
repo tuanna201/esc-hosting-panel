@@ -167,6 +167,40 @@ public sealed class LocalLabAgentClient : IDisposable
         }
         finally { journal?.Dispose(); }
     }
+    internal async Task<LabAgentResult> VerifyRetainedBackupOnceAsync(CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_REACTIVATE")!="DISPOSABLE_VM_ONLY" ||
+           Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP")!="DISPOSABLE_VM_ONLY")
+            throw new InvalidOperationException("Disposable VM verification gates are required.");
+        using var response=await http.PostAsync("/agent/v1/retention-verifications/claim",null,cancellationToken);
+        if(response.StatusCode==HttpStatusCode.NoContent)return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease=await response.Content.ReadFromJsonAsync<LabRetentionVerificationLease>(cancellationToken)
+          ??throw new InvalidOperationException("Retention verification lease missing.");
+        if(lease.VerificationId==Guid.Empty||lease.LeaseToken==Guid.Empty||lease.SiteId==Guid.Empty||
+           lease.BackupId==Guid.Empty||lease.ExpiresUtc.ToUniversalTime()<=DateTime.UtcNow.AddSeconds(20)||
+           lease.Artifacts is null||lease.Artifacts.Count is <1 or >101)
+            throw new InvalidOperationException("Invalid retention verification lease.");
+        bool success=false;string? evidence=null;
+        try
+        {
+            var storage=new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,
+                lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix);
+            evidence=await RetentionBackupArtifactVerification.VerifyAsync(
+                lease.VerificationId,lease.SiteId,lease.BackupId,lease.BackupManifestSha256,
+                storage,lease.Artifacts.Select(a=>new RetentionBackupArtifactVerification.Artifact(
+                    a.ItemId,a.Kind,a.SizeBytes,a.Sha256,a.StorageKey)).ToArray(),cancellationToken);
+            success=true;
+        }
+        catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+        catch{success=false;}
+        using var completion=await http.PostAsJsonAsync(
+          $"/agent/v1/retention-verifications/{lease.VerificationId:D}/complete",
+          new {leaseToken=lease.LeaseToken,verified=success,evidenceSha256=evidence},cancellationToken);
+        completion.EnsureSuccessStatusCode();
+        return success?LabAgentResult.Succeeded:LabAgentResult.NeedsAttention;
+    }
     internal async Task<LabAgentResult> RunWebsiteOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
@@ -534,6 +568,11 @@ public sealed class LocalLabAgentClient : IDisposable
     private sealed record LabUsageSite(Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string DocumentRoot);
     private sealed record LabFsrmQuota(Guid SubscriptionId,int DiskQuotaMb,string QuotaState);
     private sealed record LabFsrmReport(Guid SubscriptionId,int ConfiguredQuotaMb,bool HardLimit,string Status,string? ErrorCode,DateTime ReportedUtc);
+    private sealed record LabRetentionVerificationArtifact(Guid ItemId,string Kind,ulong SizeBytes,string Sha256,string StorageKey);
+    private sealed record LabRetentionVerificationLease(Guid VerificationId,Guid LeaseToken,Guid SiteId,
+        Guid BackupId,string BackupManifestSha256,DateTime ExpiresUtc,string StorageProvider,
+        string? StorageEndpoint,string? StorageRegion,string? StorageBucket,string StoragePrefix,
+        IReadOnlyList<LabRetentionVerificationArtifact> Artifacts);
     private sealed record LabRetentionCleanupLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, DateTime ExpiresUtc);
     private sealed record LabBackupExportItem(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string Sha256, string StorageKey);
     private sealed record LabBackupExportLease(Guid OperationId, Guid LeaseToken, Guid ExportId, Guid BackupId, Guid SiteId, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupExportItem> Items, DateTime ExpiresUtc);
