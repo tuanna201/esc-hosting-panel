@@ -1,7 +1,7 @@
 using Esc.Panel.Core;
 using MySqlConnector;
 namespace Esc.Panel.Data;
-public sealed record JobLease(Guid JobId, Guid LeaseToken, string TenantId, string ServerId, string Platform, SiteRequest Site, DateTime ExpiresUtc);
+public sealed record JobLease(Guid JobId, Guid LeaseToken, string TenantId, string ServerId, string Platform, Guid? SubscriptionId, int? DiskQuotaMb, SiteRequest Site, DateTime ExpiresUtc);
 // This internal queue layer has no agent transport; caller must authenticate and bind server identity via mTLS.
 public sealed class MariaDbJobLeases(string connectionString)
 {
@@ -20,21 +20,21 @@ public sealed class MariaDbJobLeases(string connectionString)
         if (pin is not null && !await MariaDbAgentStore.LockIdentityAsync(conn, tx, serverId, pin, token)) return null;
         await using var select = conn.CreateCommand();
         select.Transaction = tx;
-        select.CommandText = @"SELECT j.job_id,j.tenant_id,j.site_name,j.hostname,j.port
+        select.CommandText = @"SELECT j.job_id,j.tenant_id,j.subscription_id,p.disk_quota_mb,j.site_name,j.hostname,j.port
 FROM provisioning_jobs j
 JOIN hosting_servers s ON s.server_id=j.server_id AND s.platform='windows' AND s.enabled=1
 JOIN tenant_servers ts ON ts.tenant_id=j.tenant_id AND ts.server_id=j.server_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=j.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
 WHERE j.server_id=@server AND j.platform='windows' AND j.schema_version=1 AND j.state='queued'
-AND (j.subscription_id IS NULL OR (sub.status='active' AND sub.starts_utc<=UTC_TIMESTAMP(6)
- AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1))
+AND (j.subscription_id IS NULL OR (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6)
+ AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=j.server_id))
 ORDER BY j.created_utc,j.job_id LIMIT 1 FOR UPDATE SKIP LOCKED";
         select.Parameters.AddWithValue("@server", serverId); select.Parameters.AddWithValue("@platform", platform);
-        Guid jobId; string tenant, name, hostname; int port;
+        Guid jobId; Guid? subscriptionId; int? diskQuotaMb; string tenant, name, hostname; int port;
         await using (var reader = await select.ExecuteReaderAsync(token)) {
             if (!await reader.ReadAsync(token)) return null;
-            jobId = reader.GetGuid(0); tenant = reader.GetString(1); name = reader.GetString(2); hostname = reader.GetString(3); port = reader.GetInt32(4);
+            jobId = reader.GetGuid(0); tenant = reader.GetString(1); subscriptionId = reader.IsDBNull(2) ? null : Guid.Parse(reader.GetString(2)); diskQuotaMb = reader.IsDBNull(3) ? null : checked((int)reader.GetUInt32(3)); name = reader.GetString(4); hostname = reader.GetString(5); port = reader.GetInt32(6);
         }
         var lease = Guid.NewGuid();
         await using var update = conn.CreateCommand();
@@ -47,7 +47,7 @@ ORDER BY j.created_utc,j.job_id LIMIT 1 FOR UPDATE SKIP LOCKED";
         expiry.Transaction = tx; expiry.CommandText = "SELECT lease_until_utc FROM provisioning_jobs WHERE job_id=@id"; expiry.Parameters.AddWithValue("@id", jobId.ToString("D"));
         var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing lease expiry.")), DateTimeKind.Utc);
         await tx.CommitAsync(token);
-        return new(jobId, lease, tenant, serverId, platform, new SiteRequest(name, hostname, port), expires);
+        return new(jobId, lease, tenant, serverId, platform, subscriptionId, diskQuotaMb, new SiteRequest(name, hostname, port), expires);
     }
     public Task<bool> CompleteAsync(string serverId, Guid jobId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)
         => CompleteCoreAsync(serverId, jobId, leaseToken, verifiedSuccess, null, token);
@@ -68,8 +68,8 @@ ORDER BY j.created_utc,j.job_id LIMIT 1 FOR UPDATE SKIP LOCKED";
         {
             state.Transaction=tx;
             state.CommandText=@"SELECT CASE WHEN j.subscription_id IS NULL THEN 1
-WHEN sub.status='active' AND sub.starts_utc<=UTC_TIMESTAMP(6)
- AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 THEN 1 ELSE 0 END
+WHEN sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6)
+ AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=j.server_id THEN 1 ELSE 0 END
 FROM provisioning_jobs j
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=j.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
