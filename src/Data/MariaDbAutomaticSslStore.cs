@@ -55,23 +55,30 @@ public sealed class MariaDbAutomaticSslStore(string connectionString)
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, null);
 
-        string? hostname;
+        string? hostname = null;
+        var port = 0;
         await using (var site = conn.CreateCommand())
         {
             site.Transaction = tx;
-            site.CommandText = @"SELECT d.hostname
+            site.CommandText = @"SELECT d.hostname,j.port
 FROM hosting_websites w
 JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id
 JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
 JOIN hosting_servers s ON s.server_id=w.server_id AND s.platform='windows' AND s.enabled=1
 JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
-WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded' AND j.port=80
+WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded'
 FOR UPDATE";
             site.Parameters.AddWithValue("@site", siteId.ToString("D"));
             site.Parameters.AddWithValue("@tenant", tenantId);
-            hostname = await site.ExecuteScalarAsync(token) as string;
+            await using var reader = await site.ExecuteReaderAsync(token);
+            if (await reader.ReadAsync(token))
+            {
+                hostname = reader.GetString(0);
+                port = reader.GetInt32(1);
+            }
         }
         if (hostname is null) return (AccountStateResult.NotFound, null);
+        if (enabled && port != 80) return (AccountStateResult.Conflict, null);
 
         await using var policy = conn.CreateCommand();
         policy.Transaction = tx;
