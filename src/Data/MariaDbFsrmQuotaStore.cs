@@ -16,6 +16,7 @@ public sealed class MariaDbFsrmQuotaStore(string connectionString)
         cmd.CommandText=@"SELECT s.subscription_id,p.disk_quota_mb,s.quota_state
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
 WHERE s.server_id=@server AND s.status<>'cancelled'
+AND NOT EXISTS (SELECT 1 FROM hosting_websites w WHERE w.subscription_id=s.subscription_id AND w.storage_layout_version<>2)
 ORDER BY s.subscription_id LIMIT 1000";
         cmd.Parameters.AddWithValue("@server",identity.ServerId);
         var result=new List<AgentFsrmQuota>();await using var r=await cmd.ExecuteReaderAsync(token);
