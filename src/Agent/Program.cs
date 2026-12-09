@@ -40,12 +40,10 @@ if (args.Length == 1 && args[0] == "--iis-vm-smoke")
 if (args.Length == 1 && args[0] == "--lab-check")
 {
     if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ENABLE") != "1") { Console.Error.WriteLine("Local lab mode is disabled."); return 64; }
-    var certPath = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX");
-    var certPassword = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX_PASSWORD");
     var caPath = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
-    if (string.IsNullOrEmpty(certPath) || string.IsNullOrEmpty(certPassword) || string.IsNullOrEmpty(caPath)) { Console.Error.WriteLine("Laboratory certificates are not configured."); return 64; }
+    if (string.IsNullOrWhiteSpace(caPath)) { Console.Error.WriteLine("Laboratory certificates are not configured."); return 64; }
     try {
-        using var cert = X509CertificateLoader.LoadPkcs12FromFile(certPath, certPassword, X509KeyStorageFlags.UserKeySet);
+        using var cert = AgentCertificateSource.LoadClient();
         using var root = X509CertificateLoader.LoadCertificateFromFile(caPath);
         using var client = new LocalLabAgentClient(cert, root);
         Console.WriteLine(await client.CheckOnceAsync());
@@ -85,6 +83,7 @@ var builder = Host.CreateApplicationBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Services.AddWindowsService(options => options.ServiceName = "ESCPanelAgentLab");
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHostedService<Worker>();
 var serviceHost = builder.Build();
 if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") == "1" && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_STDIN_SHUTDOWN") == "1")
@@ -101,22 +100,21 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             try { await Task.Delay(Timeout.InfiniteTimeSpan, token); } catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             return;
         }
-        var path = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX");
-        var password = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX_PASSWORD");
         var ca = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
-        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(ca)) { logger.LogError("Lab certificates are missing. Polling is disabled."); return; }
+        if (string.IsNullOrWhiteSpace(ca)) { logger.LogError("Lab certificates are missing. Polling is disabled."); return; }
         try
         {
-            using var cert = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.UserKeySet);
+            using var cert = AgentCertificateSource.LoadClient();
             using var root = X509CertificateLoader.LoadCertificateFromFile(ca);
             using var client = new LocalLabAgentClient(cert, root);
             var executeIis = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
             var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
+            var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
             if (executeIis && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
             while (!token.IsCancellationRequested)
             {
-                try { await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()), token); var result = executeIis ? await client.ProvisionOnceAsync(privateRoot!, token) : await client.CheckOnceAsync(token); logger.LogInformation("Lab agent result: {Result}", result); }
+                try { await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()), token); if (executeIis || claimWithoutExecution) { var result = executeIis ? await client.ProvisionOnceAsync(privateRoot!, token) : await client.CheckOnceAsync(token); logger.LogInformation("Lab agent result: {Result}", result); } }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
                 catch (Exception) { logger.LogWarning("Local lab polling failed; retrying later. Claimed jobs are never automatically replayed."); }
                 await Task.Delay(TimeSpan.FromSeconds(10), token);
