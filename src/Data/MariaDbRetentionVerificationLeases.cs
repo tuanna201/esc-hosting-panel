@@ -2,8 +2,11 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
+public sealed record RetentionVerificationArtifact(Guid ItemId,string Kind,ulong SizeBytes,string Sha256,string StorageKey);
 public sealed record RetentionVerificationLease(Guid VerificationId,Guid LeaseToken,Guid SiteId,
-    Guid BackupId,string BackupManifestSha256,DateTime ExpiresUtc);
+    Guid BackupId,string BackupManifestSha256,DateTime ExpiresUtc,string StorageProvider,
+    string? StorageEndpoint,string? StorageRegion,string? StorageBucket,string StoragePrefix,
+    IReadOnlyList<RetentionVerificationArtifact> Artifacts);
 
 /// <summary>
 /// mTLS-authenticated short lived proof lease. Verifications never authorize
@@ -18,11 +21,13 @@ public sealed class MariaDbRetentionVerificationLeases(string connectionString)
         await using var tx=await db.BeginTransactionAsync(ct);
         if(!await MariaDbAgentStore.LockIdentityAsync(db,tx,identity.ServerId,identity.CertificateSha256,ct))return null;
         Guid verificationId,siteId,backupId;
-        string manifest;
+        string manifest,storageProvider,storagePrefix;
+        string? storageEndpoint,storageRegion,storageBucket;
         await using(var cmd=db.CreateCommand())
         {
             cmd.Transaction=tx;
-            cmd.CommandText=@"SELECT v.verification_id,v.site_id,v.backup_id,b.manifest_sha256
+            cmd.CommandText=@"SELECT v.verification_id,v.site_id,v.backup_id,b.manifest_sha256,
+b.storage_provider,b.storage_endpoint,b.storage_region,b.storage_bucket,b.storage_prefix
 FROM website_retention_verifications v
 JOIN hosting_websites w ON w.site_id=v.site_id AND w.server_id=@server AND w.deprovisioned_utc IS NOT NULL
 JOIN website_retention r ON r.site_id=w.site_id AND r.state='reactivation_requested'
@@ -42,7 +47,31 @@ ORDER BY v.created_utc,v.verification_id LIMIT 1 FOR UPDATE SKIP LOCKED";
             siteId=Guid.Parse(reader.GetString(1));
             backupId=Guid.Parse(reader.GetString(2));
             manifest=reader.GetString(3);
+            storageProvider=reader.GetString(4);
+            storageEndpoint=reader.IsDBNull(5)?null:reader.GetString(5);
+            storageRegion=reader.IsDBNull(6)?null:reader.GetString(6);
+            storageBucket=reader.IsDBNull(7)?null:reader.GetString(7);
+            storagePrefix=reader.GetString(8);
         }
+        var artifacts=new List<RetentionVerificationArtifact>();
+        await using(var cmd=db.CreateCommand())
+        {
+            cmd.Transaction=tx;
+            cmd.CommandText=@"SELECT item_id,item_kind,size_bytes,sha256,storage_key
+FROM hosting_backup_items WHERE backup_id=@backup ORDER BY item_kind,item_id";
+            cmd.Parameters.AddWithValue("@backup",backupId.ToString("D"));
+            await using var reader=await cmd.ExecuteReaderAsync(ct);
+            while(await reader.ReadAsync(ct))
+            {
+                if(reader.IsDBNull(2)||reader.IsDBNull(3)||reader.IsDBNull(4))
+                    return null;
+                artifacts.Add(new(Guid.Parse(reader.GetString(0)),reader.GetString(1),
+                    reader.GetUInt64(2),reader.GetString(3),reader.GetString(4)));
+            }
+        }
+        if(artifacts.Count is <1 or >101 || !artifacts.Any(x=>x.Kind=="files") ||
+            artifacts.Any(x=>x.Sha256.Length!=64 || !x.Sha256.All(Uri.IsHexDigit)))
+            return null;
         var lease=Guid.NewGuid();
         await using(var cmd=db.CreateCommand())
         {
@@ -64,7 +93,8 @@ WHERE verification_id=@id AND state='queued'";
         }
         await Audit(db,tx,identity.ServerId,"website.retention.verify.claim",verificationId,ct);
         await tx.CommitAsync(ct);
-        return new(verificationId,lease,siteId,backupId,manifest,expires);
+        return new(verificationId,lease,siteId,backupId,manifest,expires,
+            storageProvider,storageEndpoint,storageRegion,storageBucket,storagePrefix,artifacts);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity,Guid verificationId,Guid lease,
