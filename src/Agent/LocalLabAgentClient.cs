@@ -110,7 +110,7 @@ public sealed class LocalLabAgentClient : IDisposable
         response.EnsureSuccessStatusCode();
         var lease = await response.Content.ReadFromJsonAsync<LabWebsiteOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing website operation.");
         var valid = lease.OperationId != Guid.Empty && lease.LeaseToken != Guid.Empty && lease.SiteId != Guid.Empty &&
-            lease.Kind is "start" or "stop" or "restart" or "applySettings" && lease.Hostnames is { Count: > 0 and <= 201 } &&
+            lease.Kind is "start" or "stop" or "restart" or "applySettings" or "applyWebRules" && lease.Hostnames is { Count: > 0 and <= 201 } &&
             !string.IsNullOrWhiteSpace(lease.PrimaryHostname) && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(20);
         var success = false;
         LocalJobJournal? journal = null;
@@ -122,6 +122,9 @@ public sealed class LocalLabAgentClient : IDisposable
                 await journal.RecordAsync("website-operation", "starting-" + lease.Kind, cancellationToken);
                 if (lease.Kind == "applySettings")
                     IisHostingSettingsAction.Apply(lease.SiteId, privateRoot, lease.Hostnames, lease.Port, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion, lease.CpuLimitPercent, lease.PrivateMemoryMb);
+                else if (lease.Kind == "applyWebRules")
+                    IisWebRulesAction.Apply(lease.SiteId, privateRoot, lease.DocumentRoot,
+                        lease.HttpRules.Select(r => new IisWebRulesAction.Rule(r.RuleId, r.Kind, r.SourcePath, r.TargetValue, r.StatusCode)).ToArray());
                 else
                     IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, privateRoot, lease.DocumentRoot);
                 await journal.RecordAsync("website-operation", "verified", cancellationToken);
@@ -225,7 +228,8 @@ public sealed class LocalLabAgentClient : IDisposable
 
     private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
     private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
-    private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc);
+    private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
+    private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules);
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
     private static bool PrivateIpv4(IPAddress ip)
     {
