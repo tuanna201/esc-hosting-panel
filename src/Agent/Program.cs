@@ -117,12 +117,17 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             using var client = new LocalLabAgentClient(cert, root, remoteUri);
             var executeIis = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
             var executeWebsiteOps = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY";
+            var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
+            var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
+            var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
             var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
-            if (remoteUri is not null && (executeIis || executeWebsiteOps || claimWithoutExecution))
+            if (remoteUri is not null && (executeIis || executeWebsiteOps || executeAcmeStaging || claimWithoutExecution))
                 throw new InvalidOperationException("Remote QA permits telemetry only.");
-            if ((executeIis || executeWebsiteOps) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
+            if ((executeIis || executeWebsiteOps || executeAcmeStaging) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
+            if (executeAcmeStaging && (string.IsNullOrWhiteSpace(acmeEmail) || string.IsNullOrWhiteSpace(acmeKeyFile) || !Path.IsPathFullyQualified(acmeKeyFile)))
+                throw new InvalidOperationException("ACME staging email and protected account key path are required.");
             while (!token.IsCancellationRequested)
             {
                 try
@@ -137,6 +142,11 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var operation = await client.RunWebsiteOperationOnceAsync(privateRoot!, token);
                         logger.LogInformation("Lab website operation result: {Result}", operation);
+                    }
+                    if (executeAcmeStaging)
+                    {
+                        var ssl = await client.RunAcmeStagingOnceAsync(privateRoot!, acmeEmail!, acmeKeyFile!, token);
+                        logger.LogInformation("ACME staging result: {Result}", ssl);
                     }
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
