@@ -112,3 +112,60 @@ backups until their individual storage retention is independently satisfied.
     resource ownership and cleanup policies before adding real executor paths.
 
 **No live IIS deployment or integration-test success is asserted here.**
+
+## Verification lease implementation (migration 038)
+
+Migration `038_retention_verification_lease.sql` creates
+`website_retention_verifications`. A tenant-authenticated reactivation
+request inserts a queued verification ONLY when a ready, unexpired backup set
+contains complete files-item metadata. The action still does not recreate IIS.
+
+The API exposes mTLS-only, disposable-VM-gated routes:
+`POST /agent/v1/retention-verifications/claim` and
+`POST /agent/v1/retention-verifications/{verificationId}/complete`.
+The claim binds backup/site/server identity, all artifact IDs, digests and
+storage references, and a 2-minute token expiry. Completion requires the
+same live lease, active request and server identity. Expired lease completion
+is rejected, not retried blindly. Verified evidence is persisted but does
+**not** authorize an IIS cutover. Failed verification is `needsAttention`.
+
+Opt-in Agent polling requires
+`ESC_AGENT_LAB_RETENTION_VERIFY=DISPOSABLE_VM_ONLY` and the existing
+`ESC_AGENT_LAB_BACKUP=DISPOSABLE_VM_ONLY`,
+`ESC_AGENT_LAB_REACTIVATE=DISPOSABLE_VM_ONLY` lab gates.
+Control plane must independently set
+`ESC_PANEL_LAB_RETENTION_VERIFY=DISPOSABLE_VM_ONLY`.
+
+`RetentionBackupArtifactVerification` downloads/materializes the
+backup-set manifest and each backup artifact to a dedicated,
+pre-created proof-cache parent, checks full-file size/SHA-256,
+and validates ZIP members against the embedded file SHA-256 manifest.
+It does not restore application data, contact IIS, drop SQL databases,
+or delete backups. Proof cache contents intentionally remain for
+manual inspection; implement safe cleanup after audit evidence is
+persisted and validated, before production.
+
+**Open blockers:** per-file retained-snapshot comparison and independently
+trusted approval binding; lease refresh for large artifacts; robust recovery
+of expired/abandoned verification claims; full lease/run cancellation;
+cross-service quiescence including SSL, deployments and migration; signed
+attestation/non-replay; domain/binding ownership; Windows Server smoke tests.
+Do not expose a reactivation cutover command until these are solved.
+
+## Build and Windows test evidence
+
+On 2026-12-09 GitHub Actions runs for
+`development/v0.3-windows-hosting` on `windows-2022` and
+`windows-2025` reported failure **before any job steps were recorded**.
+For example run
+`48342227783` returned failed jobs with empty `steps` arrays
+and empty runner name; job log download returned `BlobNotFound`.
+This does not establish that compiler/test assertions failed; it also
+does not establish a successful build. The current execution environment
+has Linux but no `dotnet` tool and no access to a connected Windows
+Server. Windows IIS integration tests were **not executed**.
+
+Before considering release, an operator with Actions access must inspect
+runner provisioning/billing/organization policy, rerun the workflow,
+read step logs, execute `tests/Run-All.ps1` on disposable Windows VMs,
+and capture the results. Do not enable customer-hosting production gates.
