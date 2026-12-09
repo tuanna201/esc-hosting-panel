@@ -68,7 +68,7 @@ JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id
 JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
 JOIN hosting_servers s ON s.server_id=w.server_id AND s.platform='windows' AND s.enabled=1
 JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
-WHERE w.site_id=@site AND w.tenant_id=@tenant AND j.state='succeeded'
+WHERE w.site_id=@site AND w.tenant_id=@tenant AND w.deprovisioned_utc IS NULL AND j.state='succeeded'
 FOR UPDATE";
             site.Parameters.AddWithValue("@site", siteId.ToString("D"));
             site.Parameters.AddWithValue("@tenant", tenantId);
