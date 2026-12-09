@@ -4,8 +4,8 @@ namespace Esc.Panel.Data;
 
 public sealed record BackupSummary(Guid BackupId,string Scope,string State,DateTime CreatedUtc,DateTime RetentionUntilUtc,ulong? TotalSizeBytes,string? ManifestSha256);
 public sealed record BackupItemSummary(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string State,ulong? SizeBytes,string? Sha256,string? ErrorCode);
-public sealed record BackupDatabaseLease(Guid DatabaseId,string Engine,string DatabaseName);
-public sealed record BackupOperationLease(Guid OperationId,Guid LeaseToken,Guid BackupId,Guid SiteId,string Scope,string DocumentRoot,IReadOnlyList<BackupDatabaseLease> Databases,DateTime ExpiresUtc);
+public sealed record BackupArtifactLease(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string? DatabaseName);
+public sealed record BackupOperationLease(Guid OperationId,Guid LeaseToken,Guid BackupId,Guid SiteId,string Scope,string DocumentRoot,IReadOnlyList<BackupArtifactLease> Items,DateTime ExpiresUtc);
 public sealed record BackupItemResult(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,ulong SizeBytes,string Sha256,string StorageKey,string State,string? ErrorCode);
 
 public sealed class MariaDbBackupStore(string connectionString)
@@ -59,9 +59,12 @@ JOIN hosting_websites w ON w.site_id=b.site_id AND w.server_id=@server
 JOIN website_hosting_settings s ON s.site_id=w.site_id
 WHERE o.operation_kind='create' AND o.state='queued'
 ORDER BY o.created_utc,o.operation_id LIMIT 1 FOR UPDATE SKIP LOCKED";select.Parameters.AddWithValue("@server",identity.ServerId);await using var r=await select.ExecuteReaderAsync(token);if(!await r.ReadAsync(token))return null;opId=Guid.Parse(r.GetString(0));backupId=Guid.Parse(r.GetString(1));siteId=Guid.Parse(r.GetString(2));scope=r.GetString(3);documentRoot=r.GetString(4);}
-        var databases=new List<BackupDatabaseLease>();await using(var db=conn.CreateCommand()){db.Transaction=tx;db.CommandText=@"SELECT i.database_id,i.engine,d.database_name FROM hosting_backup_items i JOIN website_databases d ON d.database_id=i.database_id WHERE i.backup_id=@backup AND i.item_kind='database' ORDER BY i.item_id";db.Parameters.AddWithValue("@backup",backupId.ToString("D"));await using var r=await db.ExecuteReaderAsync(token);while(await r.ReadAsync(token))databases.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2)));}
+        var items=new List<BackupArtifactLease>();await using(var itemCmd=conn.CreateCommand()){itemCmd.Transaction=tx;itemCmd.CommandText=@"SELECT i.item_id,i.item_kind,i.database_id,i.engine,d.database_name
+FROM hosting_backup_items i
+LEFT JOIN website_databases d ON d.database_id=i.database_id
+WHERE i.backup_id=@backup ORDER BY i.item_kind,i.item_id";itemCmd.Parameters.AddWithValue("@backup",backupId.ToString("D"));await using var r=await itemCmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))items.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.IsDBNull(2)?null:Guid.Parse(r.GetString(2)),r.IsDBNull(3)?null:r.GetString(3),r.IsDBNull(4)?null:r.GetString(4)));}
         var lease=Guid.NewGuid();await using(var update=conn.CreateCommand()){update.Transaction=tx;update.CommandText=@"UPDATE hosting_backup_operations o JOIN hosting_backup_sets b ON b.backup_id=o.backup_id SET o.state='leased',o.lease_token=@lease,o.lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 MINUTE),b.state='running' WHERE o.operation_id=@op AND o.state='queued' AND b.state='queued'";update.Parameters.AddWithValue("@lease",lease.ToString("D"));update.Parameters.AddWithValue("@op",opId.ToString("D"));if(await update.ExecuteNonQueryAsync(token)!=1)return null;}
-        await using var expiry=conn.CreateCommand();expiry.Transaction=tx;expiry.CommandText="SELECT lease_until_utc FROM hosting_backup_operations WHERE operation_id=@op";expiry.Parameters.AddWithValue("@op",opId.ToString("D"));var expires=DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token)??throw new InvalidOperationException("Missing backup lease expiry.")),DateTimeKind.Utc);await tx.CommitAsync(token);return new(opId,lease,backupId,siteId,scope,documentRoot,databases,expires);
+        await using var expiry=conn.CreateCommand();expiry.Transaction=tx;expiry.CommandText="SELECT lease_until_utc FROM hosting_backup_operations WHERE operation_id=@op";expiry.Parameters.AddWithValue("@op",opId.ToString("D"));var expires=DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token)??throw new InvalidOperationException("Missing backup lease expiry.")),DateTimeKind.Utc);await tx.CommitAsync(token);return new(opId,lease,backupId,siteId,scope,documentRoot,items,expires);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity,Guid operationId,Guid leaseToken,IReadOnlyList<BackupItemResult> items,ulong totalSize,string manifestSha256,bool success,string? errorCode,CancellationToken token=default)
