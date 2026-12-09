@@ -1,9 +1,11 @@
+using Esc.Panel.Core;
 using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
 public sealed record WebsiteSummary(Guid SiteId, string SiteName, string ServerId, string Hostname, int Port, string JobState, bool LeaseExpired, DateTime CreatedUtc);
 public sealed record WebsiteServer(string ServerId, bool Enabled);
+public sealed record WebsiteDomain(Guid DomainId, string Hostname, string Kind, string BindingState, DateTime CreatedUtc);
 
 public sealed class MariaDbWebsiteStore(string connectionString)
 {
@@ -42,6 +44,88 @@ public sealed class MariaDbWebsiteStore(string connectionString)
             while (await reader.ReadAsync(token)) result.Add(new(reader.GetString(0),reader.GetBoolean(1)));
         await tx.CommitAsync(token);
         return result;
+    }
+
+    public async Task<IReadOnlyList<WebsiteDomain>?> ListDomainsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
+        if (await LockPrimaryAsync(conn, tx, tenantId, siteId, token) is null) throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT domain_id,hostname,domain_kind,created_utc FROM hosting_domains WHERE site_id=@site ORDER BY domain_kind='primary' DESC,hostname LIMIT 201";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        var result = new List<WebsiteDomain>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+            {
+                var kind = reader.GetString(2);
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), kind, kind == "primary" ? "seeWebsiteJob" : "pending", DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc)));
+            }
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    // Reservations only: no DNS writes, IIS changes, or proof of domain ownership.
+    // Subdomains in this catalog refer to the same website, not isolated sites.
+    public async Task<(AccountStateResult Result, Guid DomainId)> ReserveDomainAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, string? hostname, string? kind, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty || kind is not ("alias" or "subdomain") ||
+            SiteValidator.Validate(new SiteRequest("domain", hostname, 80)).Count != 0)
+            throw new ArgumentException("Invalid domain reservation.");
+        var host = hostname!.ToLowerInvariant();
+        await using var conn = new MySqlConnection(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, Guid.Empty);
+        var primary = await LockPrimaryAsync(conn, tx, tenantId, siteId, token);
+        if (primary is null) return (AccountStateResult.NotFound, Guid.Empty);
+        if (string.Equals(primary, host, StringComparison.OrdinalIgnoreCase) ||
+            (kind == "subdomain" && !host.EndsWith("." + primary.ToLowerInvariant(), StringComparison.Ordinal)))
+            throw new ArgumentException("Invalid hostname for selected website.");
+        await using var count = conn.CreateCommand();
+        count.Transaction = tx;
+        count.CommandText = "SELECT COUNT(*) FROM hosting_domains WHERE site_id=@site";
+        count.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        if (Convert.ToInt64(await count.ExecuteScalarAsync(token)) >= 201) return (AccountStateResult.Conflict, Guid.Empty);
+        var id = Guid.NewGuid();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "INSERT INTO hosting_domains (domain_id,site_id,hostname,domain_kind,created_utc) VALUES (@id,@site,@host,@kind,UTC_TIMESTAMP(6))";
+        cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        cmd.Parameters.AddWithValue("@host", host);
+        cmd.Parameters.AddWithValue("@kind", kind);
+        try { await cmd.ExecuteNonQueryAsync(token); }
+        catch (MySqlException ex) when (ex.Number == 1062) { return (AccountStateResult.Conflict, Guid.Empty); }
+        await using var audit = conn.CreateCommand();
+        audit.Transaction = tx;
+        audit.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,UTC_TIMESTAMP(6),@actor,'domain.reserve',@domain,'success',@site)";
+        audit.Parameters.AddWithValue("@event", Guid.NewGuid().ToString("D"));
+        audit.Parameters.AddWithValue("@actor", accountId.ToString("D"));
+        audit.Parameters.AddWithValue("@domain", id.ToString("D"));
+        audit.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        await audit.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success, id);
+    }
+
+    private static async Task<string?> LockPrimaryAsync(MySqlConnection conn, MySqlTransaction tx, string tenantId, Guid siteId, CancellationToken token)
+    {
+        await using var site = conn.CreateCommand();
+        site.Transaction = tx;
+        site.CommandText = "SELECT site_id FROM hosting_websites WHERE site_id=@site AND tenant_id=@tenant FOR UPDATE";
+        site.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        site.Parameters.AddWithValue("@tenant", tenantId);
+        if (await site.ExecuteScalarAsync(token) is null) return null;
+        await using var primary = conn.CreateCommand();
+        primary.Transaction = tx;
+        primary.CommandText = "SELECT hostname FROM hosting_domains WHERE site_id=@site AND domain_kind='primary' FOR UPDATE";
+        primary.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        return await primary.ExecuteScalarAsync(token) as string;
     }
 
     private static bool ValidId(string? value) => value is {Length: > 0 and <= 128} && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
