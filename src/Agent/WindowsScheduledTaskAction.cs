@@ -67,7 +67,7 @@ internal static class WindowsScheduledTaskAction
         dynamic root = service.GetFolder("\");
         dynamic folder;
         try { folder = root.GetFolder("ESC Hosting Panel"); }
-        catch { folder = root.CreateFolder("ESC Hosting Panel"); }
+        catch { folder = root.CreateFolder("ESC Hosting Panel", null); }
 
         var prefix = "ESC-" + siteId.ToString("N")[..12] + "-";
         var expected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
