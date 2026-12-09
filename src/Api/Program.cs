@@ -144,6 +144,11 @@ if (experimentalAuth)
     websiteDatabases = new MariaDbWebsiteDatabaseStore(db, databaseProtector);
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
+    if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
+    {
+        builder.Services.AddSingleton(backupAutomation);
+        builder.Services.AddHostedService<BackupExportCleanupService>();
+    }
     serverRuntimes = new MariaDbServerRuntimeStore(db);
     automaticSsl = new MariaDbAutomaticSslStore(db);
     if (config["ESC_PANEL_SSL_RENEWAL_SCHEDULER"] == "1")
