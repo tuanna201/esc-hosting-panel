@@ -1,6 +1,6 @@
 # Plesk Windows → ESC Hosting Panel: migration development gate
 
-Scope approved: website, web files, databases, SSL. Email and DNS are excluded.
+Scope approved: website, web files, SQL Server databases, SSL. Email and DNS are excluded.
 This is a staged import design and read-only export inspection, not a working
 Plesk-to-ESC migration or permission to switch production traffic.
 
@@ -31,7 +31,7 @@ archive hash is the starting evidence for later transfer verification.
    verify item checksums after transfer, and map the web root and application
    settings to the target. Reject absolute paths, reparse points, collisions,
    reserved names and unexpected IIS bindings before writing any files.
-3. Map each SQL Server/MySQL database and its application connection settings.
+3. Map each SQL Server database and its application connection settings.
    Stage new databases and credentials on the target; prove database reads and
    writes with a disposable application. Preserve the source databases.
 4. Record SSL certificate metadata and domain ownership. Import a certificate
