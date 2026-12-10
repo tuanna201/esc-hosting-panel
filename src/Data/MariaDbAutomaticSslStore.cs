@@ -183,7 +183,7 @@ FOR UPDATE";
             select.CommandText = @"SELECT o.order_id,o.site_id,w.subscription_id,w.storage_layout_version,o.hostname,o.provider,s.document_root,j.port
 FROM website_ssl_orders o
 JOIN website_ssl_policies p ON p.site_id=o.site_id AND p.mode='automatic'
-JOIN hosting_websites w ON w.site_id=o.site_id AND w.server_id=@server
+JOIN hosting_websites w ON w.site_id=o.site_id AND w.server_id=@server AND w.deprovisioned_utc IS NULL
 JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded' AND j.port=80
 JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
@@ -318,6 +318,8 @@ FROM website_ssl_policies p
 JOIN hosting_websites w ON w.site_id=p.site_id
 JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
 WHERE p.mode='automatic'
+AND w.deprovisioned_utc IS NULL
+AND EXISTS (SELECT 1 FROM provisioning_jobs j WHERE j.job_id=w.create_job_id AND j.state='succeeded' AND j.port=80)
 AND NOT EXISTS (
  SELECT 1 FROM website_ssl_orders a WHERE (a.hostname=d.hostname OR a.site_id=p.site_id) AND a.state IN ('queued','validating','finalizing','installing','needsAttention')
 )

@@ -240,4 +240,11 @@ foreach(var phase in new[]{"validating","finalizing","installing"})
 
 }
 Console.WriteLine("PASS SSL live/expired/missing leases, cross-server/token denial, quarantine, renewal replay denial and completion replay (no ACME or IIS)");
+// A retained/deprovisioned site must never receive a new ACME job or claim an old queued job.
+var retiredOrder=Guid.NewGuid();
+await Sql("INSERT INTO website_ssl_policies(site_id,mode,provider,renew_before_days,updated_utc) VALUES(@site,'automatic','acme-http01',30,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE mode='automatic'; INSERT INTO website_ssl_orders(order_id,site_id,hostname,provider,state,created_utc,updated_utc) VALUES(@id,@site,'retired-ssl.invalid','acme-http01','queued',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@site",target.ToString("D")),("@id",retiredOrder.ToString("D")));
+Assert(await ssl.TryClaimAuthenticatedAsync(identity)is null,"Deprovisioned website SSL order claimed.");
+await Sql("UPDATE website_ssl_orders SET state='cancelled' WHERE order_id=@id",("@id",retiredOrder.ToString("D")));
+Assert(await ssl.ScheduleRenewalsAsync()==0,"Deprovisioned website SSL renewal scheduled.");
+Console.WriteLine("PASS deprovisioned website cannot claim or schedule SSL issuance");
 return 0;
