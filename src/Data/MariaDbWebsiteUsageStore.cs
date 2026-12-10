@@ -10,7 +10,7 @@ public sealed class MariaDbWebsiteUsageStore(string connectionString)
     public async Task<IReadOnlyList<AgentUsageSite>?> ListSitesAuthenticatedAsync(AgentIdentity identity,CancellationToken token=default)
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT w.site_id,w.subscription_id,w.storage_layout_version,s.document_root
 FROM hosting_websites w
@@ -35,7 +35,7 @@ ORDER BY w.site_id LIMIT 200";cmd.Parameters.AddWithValue("@server",identity.Ser
         }
         if(usage.Select(x=>x.SiteId).Distinct().Count()!=usage.Count)return false;
 
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
 
         var touchedSubscriptions=new HashSet<Guid>();

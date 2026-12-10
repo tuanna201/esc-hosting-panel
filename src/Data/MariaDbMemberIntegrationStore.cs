@@ -22,18 +22,18 @@ public sealed class MariaDbMemberIntegrationStore(string connectionString)
 {
     public async Task<IReadOnlyList<MemberProductMapping>?> ListMappingsAsync(Guid accountId,Guid sessionId,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT m.product_id,m.plan_id,p.plan_code,p.display_name,m.enabled,m.updated_utc
 FROM member_product_plan_map m JOIN hosting_service_plans p ON p.plan_id=m.plan_id ORDER BY m.product_id";
         var result=new List<MemberProductMapping>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(r.GetString(0),Guid.Parse(r.GetString(1)),r.GetString(2),r.GetString(3),r.GetBoolean(4),DateTime.SpecifyKind(r.GetDateTime(5),DateTimeKind.Utc)));
-        await tx.CommitAsync(token);return result;
+        await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
     public async Task<AccountStateResult> UpsertMappingAsync(Guid accountId,Guid sessionId,string? productId,Guid planId,bool enabled,CancellationToken token=default)
     {
         if(!ValidId(productId,64)||planId==Guid.Empty)throw new ArgumentException("Invalid member product mapping.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return AccountStateResult.Forbidden;
         await using(var plan=conn.CreateCommand()){plan.Transaction=tx;plan.CommandText="SELECT plan_id FROM hosting_service_plans WHERE plan_id=@plan FOR UPDATE";plan.Parameters.AddWithValue("@plan",planId.ToString("D"));if(await plan.ExecuteScalarAsync(token) is null)return AccountStateResult.NotFound;}
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"INSERT INTO member_product_plan_map(product_id,plan_id,enabled,updated_by,updated_utc)
@@ -47,7 +47,7 @@ ON DUPLICATE KEY UPDATE plan_id=VALUES(plan_id),enabled=VALUES(enabled),updated_
     {
         ValidateSync(request);
         if(requestHash.Length!=32)throw new ArgumentException("Invalid member request hash.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
 
         await using(var existingEvent=conn.CreateCommand())
         {

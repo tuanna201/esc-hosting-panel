@@ -14,7 +14,7 @@ Console.WriteLine("PASS migration apply and idempotent rerun");
 var audit = new MariaDbAuditStore(connectionString);
 var entry = new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, "test-actor", "test.audit", "test-target", "success", Guid.NewGuid());
 await audit.AppendAsync(entry);
-await using var conn = new MySqlConnection(connectionString);
+await using var conn = MariaDbConnections.Create(connectionString);
 await conn.OpenAsync();
 if (Environment.GetEnvironmentVariable("ESC_PANEL_DISPOSABLE_DB") == "1") {
  await using var edit = conn.CreateCommand();
@@ -31,6 +31,17 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_DISPOSABLE_DB") == "1") {
   var rejected = false; try { await migrations.ApplyAsync(migrationPath); } catch (InvalidOperationException) { rejected = true; }
   if (!rejected) throw new Exception("Interrupted migration accepted.");
  } finally { edit.CommandText = "UPDATE schema_migrations SET state='completed' WHERE migration_name='001_audit.sql'"; await edit.ExecuteNonQueryAsync(); }
+ edit.Parameters.Clear();edit.CommandText="SELECT migration_name,execution_checksum FROM schema_migration_variants ORDER BY migration_name LIMIT 1";
+ string variantName,variantHash;
+ await using(var variant=await edit.ExecuteReaderAsync()){if(!await variant.ReadAsync())throw new Exception("Compatible DDL was not tracked.");variantName=variant.GetString(0);variantHash=variant.GetString(1);}
+ try {
+  edit.Parameters.Clear();edit.CommandText="UPDATE schema_migration_variants SET execution_checksum=@bad WHERE migration_name=@name";edit.Parameters.AddWithValue("@bad",new string('0',64));edit.Parameters.AddWithValue("@name",variantName);await edit.ExecuteNonQueryAsync();
+  var rejected=false;try{await migrations.ApplyAsync(migrationPath);}catch(InvalidOperationException){rejected=true;}
+  if(!rejected)throw new Exception("Changed execution variant accepted.");
+ } finally {
+  edit.Parameters.Clear();edit.CommandText="UPDATE schema_migration_variants SET execution_checksum=@hash WHERE migration_name=@name";edit.Parameters.AddWithValue("@hash",variantHash);edit.Parameters.AddWithValue("@name",variantName);await edit.ExecuteNonQueryAsync();
+ }
+ Console.WriteLine("PASS immutable original and execution-variant checksums");
  Console.WriteLine("PASS migration checksum and interrupted-step safeguards");
 }
 await using var read = conn.CreateCommand();

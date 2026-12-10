@@ -6,7 +6,7 @@ public sealed class MariaDbAgentStore(string connectionString)
     public async Task<AgentIdentity?> FindByCertificateAsync(string sha256, CancellationToken token = default)
     {
         if (sha256.Length != 64 || sha256.Any(c => !char.IsAsciiHexDigit(c)) || sha256 != sha256.ToUpperInvariant()) return null;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT server_id, platform FROM hosting_servers WHERE agent_cert_sha256=@pin AND enabled=1 AND platform='windows' AND (agent_cert_not_after_utc IS NULL OR agent_cert_not_after_utc>UTC_TIMESTAMP(6))";

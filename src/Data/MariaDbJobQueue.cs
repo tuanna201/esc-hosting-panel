@@ -50,7 +50,7 @@ public sealed class MariaDbJobQueue(string connectionString)
         if(request.ServerId=="auto"&&!autoSelect)throw new ArgumentException("Automatic placement requires a website subscription.");
         var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { request.ActorId, request.ServerId, request.Platform, request.SubscriptionId, request.Site.Name, request.Site.Hostname, request.Site.Port }))));
         var jobId = Guid.NewGuid();
-        await using var connection = new MySqlConnection(connectionString);
+        await using var connection = MariaDbConnections.Create(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         try
@@ -167,7 +167,7 @@ WHERE j.tenant_id=@tenant AND j.idempotency_key=@key FOR UPDATE";
     public async Task<IReadOnlyList<JobSummary>> GetRecentAsync(string tenantId, CancellationToken cancellationToken = default)
     {
         if (!ValidId(tenantId, 128)) throw new ArgumentException("Invalid tenant ID.", nameof(tenantId));
-        await using var connection = new MySqlConnection(connectionString);
+        await using var connection = MariaDbConnections.Create(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT job_id,server_id,platform,schema_version,site_name,hostname,port,state,created_utc,CASE WHEN state='leased' AND (lease_until_utc IS NULL OR lease_until_utc <= UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END AS lease_expired FROM provisioning_jobs WHERE tenant_id=@tenant ORDER BY created_utc DESC, job_id DESC LIMIT 100";
@@ -180,7 +180,7 @@ WHERE j.tenant_id=@tenant AND j.idempotency_key=@key FOR UPDATE";
     public async Task<JobSummary?> GetAsync(string tenantId, Guid jobId, CancellationToken cancellationToken = default)
     {
         if (!ValidId(tenantId, 128) || jobId == Guid.Empty) throw new ArgumentException("Invalid job lookup.");
-        await using var connection = new MySqlConnection(connectionString);
+        await using var connection = MariaDbConnections.Create(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT job_id,server_id,platform,schema_version,site_name,hostname,port,state,created_utc,CASE WHEN state='leased' AND (lease_until_utc IS NULL OR lease_until_utc <= UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END AS lease_expired FROM provisioning_jobs WHERE tenant_id=@tenant AND job_id=@job LIMIT 1";

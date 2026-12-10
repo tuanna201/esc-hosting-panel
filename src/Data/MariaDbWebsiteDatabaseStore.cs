@@ -11,7 +11,7 @@ public sealed class MariaDbWebsiteDatabaseStore(string connectionString, Databas
 {
     public async Task<IReadOnlyList<DatabaseEngineCapability>?> ListEnginesAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString); await conn.OpenAsync(token); await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString); await conn.OpenAsync(token); await using var tx=await conn.BeginTransactionAsync(token);
         var server=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token); if(server.Result!=AccountStateResult.Success) return server.Result==AccountStateResult.Forbidden?null:throw new KeyNotFoundException();
         await using var cmd=conn.CreateCommand(); cmd.Transaction=tx;
         cmd.CommandText="SELECT server_id,engine,engine_version,enabled,updated_utc FROM server_database_catalog WHERE server_id=@server ORDER BY engine";
@@ -24,7 +24,7 @@ public sealed class MariaDbWebsiteDatabaseStore(string connectionString, Databas
     public async Task<IReadOnlyList<DatabaseEngineCapability>?> ListAdminEnginesAsync(Guid accountId,Guid sessionId,string serverId,CancellationToken token=default)
     {
         if(!ValidId(serverId))throw new ArgumentException("Invalid server.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT server_id,engine,engine_version,enabled,updated_utc FROM server_database_catalog WHERE server_id=@server ORDER BY engine";cmd.Parameters.AddWithValue("@server",serverId);
         var result=new List<DatabaseEngineCapability>();await using(var r=await cmd.ExecuteReaderAsync(token))while(await r.ReadAsync(token))result.Add(new(r.GetString(0),r.GetString(1),r.GetString(2),r.GetBoolean(3),DateTime.SpecifyKind(r.GetDateTime(4),DateTimeKind.Utc)));
@@ -34,7 +34,7 @@ public sealed class MariaDbWebsiteDatabaseStore(string connectionString, Databas
     public async Task<AccountStateResult> UpsertEngineAsync(Guid accountId,Guid sessionId,string serverId,string? engine,string? version,bool enabled,CancellationToken token=default)
     {
         if(!ValidId(serverId)||engine is not ("sqlserver" or "mysql" or "mariadb")||string.IsNullOrWhiteSpace(version)||version.Length>32) throw new ArgumentException("Invalid database engine.");
-        await using var conn=new MySqlConnection(connectionString); await conn.OpenAsync(token); await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString); await conn.OpenAsync(token); await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token)) return AccountStateResult.Forbidden;
         await using(var server=conn.CreateCommand()){server.Transaction=tx;server.CommandText="SELECT server_id FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";server.Parameters.AddWithValue("@server",serverId);if(await server.ExecuteScalarAsync(token) is null)return AccountStateResult.NotFound;}
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"INSERT INTO server_database_catalog(server_id,engine,engine_version,enabled,updated_utc)
@@ -46,7 +46,7 @@ ON DUPLICATE KEY UPDATE engine_version=VALUES(engine_version),enabled=VALUES(ena
 
     public async Task<IReadOnlyList<WebsiteDatabaseSummary>?> ListAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var server=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(server.Result!=AccountStateResult.Success)return server.Result==AccountStateResult.Forbidden?null:throw new KeyNotFoundException();
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT database_id,engine,database_name,login_name,quota_mb,state,created_utc FROM website_databases WHERE site_id=@site ORDER BY created_utc DESC,database_id DESC";
         cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));var result=new List<WebsiteDatabaseSummary>();await using(var r=await cmd.ExecuteReaderAsync(token))while(await r.ReadAsync(token))
@@ -57,7 +57,7 @@ ON DUPLICATE KEY UPDATE engine_version=VALUES(engine_version),enabled=VALUES(ena
     public async Task<(AccountStateResult Result,Guid DatabaseId,Guid OperationId)> RequestCreateAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,string? engine,int quotaMb,CancellationToken token=default)
     {
         if(engine is not ("sqlserver" or "mysql" or "mariadb")||quotaMb is <64 or >10240) throw new ArgumentException("Invalid database request.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var server=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(server.Result!=AccountStateResult.Success)return(server.Result,Guid.Empty,Guid.Empty);
         var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
         if(quota is not null&&!await MariaDbHostingQuota.CanAddDatabaseAsync(conn,tx,siteId,quota,quotaMb,token))
@@ -77,7 +77,7 @@ VALUES(@id,@site,@server,@engine,@db,@login,@quota,'queued',UTC_TIMESTAMP(6),UTC
         var clear=Encoding.UTF8.GetBytes(password);byte[]? encrypted=null;
         try{
             encrypted=protector.Protect(databaseId,clear);
-            await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+            await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
             if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
             await using(var verify=conn.CreateCommand()){verify.Transaction=tx;verify.CommandText=@"SELECT d.database_id FROM website_databases d JOIN database_operations o ON o.database_id=d.database_id
 WHERE d.database_id=@db AND d.server_id=@server AND o.operation_id=@op AND o.operation_kind='create' AND o.state='leased' AND o.lease_token=@lease AND o.lease_until_utc>UTC_TIMESTAMP(6) FOR UPDATE";
@@ -92,7 +92,7 @@ ON DUPLICATE KEY UPDATE encrypted_secret=VALUES(encrypted_secret),key_version=VA
     public async Task<(AccountStateResult Result,string? Password)> RevealPasswordOnceAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,Guid databaseId,CancellationToken token=default)
     {
         if(protector is null)return(AccountStateResult.Conflict,null);
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var server=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(server.Result!=AccountStateResult.Success)return(server.Result,null);
         await using(var db=conn.CreateCommand()){db.Transaction=tx;db.CommandText="SELECT database_id FROM website_databases WHERE database_id=@db AND site_id=@site AND state='ready' FOR UPDATE";db.Parameters.AddWithValue("@db",databaseId.ToString("D"));db.Parameters.AddWithValue("@site",siteId.ToString("D"));if(await db.ExecuteScalarAsync(token) is null)return(AccountStateResult.NotFound,null);}
         byte[] encrypted;ushort version;

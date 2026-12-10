@@ -15,7 +15,7 @@ public sealed class MariaDbWebsiteRetentionStore(string connectionString)
     public async Task<RetentionPreflightView?> PreflightAsync(Guid actor, Guid session, string tenant, Guid site, CancellationToken ct=default)
     {
         if(site==Guid.Empty)return null;
-        await using var db=new MySqlConnection(connectionString);
+        await using var db=MariaDbConnections.Create(connectionString);
         await db.OpenAsync(ct);
         await using var tx=await db.BeginTransactionAsync(ct);
         if(!await Authorized(db,tx,actor,session,tenant,false,ct))return null;
@@ -37,7 +37,7 @@ WHERE w.site_id=@site AND w.tenant_id=@tenant";
         {
             cmd.Transaction=tx;
             cmd.CommandText=@"SELECT backup_id,manifest_sha256 FROM hosting_backup_sets b
-WHERE b.site_id=@site AND b.state='ready' AND b.retention_until_utc>UTC_TIMESTAMP(6)
+WHERE b.site_id=@site AND b.artifact_backup_id IS NULL AND b.state='ready' AND b.retention_until_utc>UTC_TIMESTAMP(6)
 AND b.manifest_sha256 IS NOT NULL
 AND EXISTS(SELECT 1 FROM hosting_backup_items i WHERE i.backup_id=b.backup_id
  AND i.item_kind='files' AND i.state='succeeded' AND i.sha256 IS NOT NULL AND i.storage_key IS NOT NULL)
@@ -81,7 +81,7 @@ WHERE b.site_id=@site AND o.state IN ('queued','leased','needsAttention')";
 
     public async Task<WebsiteRetentionView?> GetAsync(Guid actor, Guid session, string tenant, Guid site, CancellationToken ct = default)
     {
-        await using var db = new MySqlConnection(connectionString);
+        await using var db = MariaDbConnections.Create(connectionString);
         await db.OpenAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         if (!await Authorized(db,tx,actor,session,tenant,false,ct)) return null;
@@ -105,7 +105,7 @@ WHERE w.tenant_id=@tenant AND w.site_id=@site";
             throw new ArgumentException("Unknown retention action.");
         if (site == Guid.Empty || string.IsNullOrWhiteSpace(tenant))
             throw new ArgumentException("Invalid website.");
-        await using var db = new MySqlConnection(connectionString);
+        await using var db = MariaDbConnections.Create(connectionString);
         await db.OpenAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         if (!await Authorized(db,tx,actor,session,tenant,action is "request-purge" or "approve-purge" or "cancel-purge",ct))
@@ -173,7 +173,7 @@ WHERE w.tenant_id=@tenant AND w.site_id=@site FOR UPDATE";
 (verification_id,site_id,backup_id,state,requested_by,created_utc)
 SELECT @verification,@site,b.backup_id,'queued',@actor,UTC_TIMESTAMP(6)
 FROM hosting_backup_sets b
-WHERE b.site_id=@site AND b.state='ready' AND b.retention_until_utc>UTC_TIMESTAMP(6)
+WHERE b.site_id=@site AND b.artifact_backup_id IS NULL AND b.state='ready' AND b.retention_until_utc>UTC_TIMESTAMP(6)
 AND b.manifest_sha256 IS NOT NULL AND CHAR_LENGTH(b.manifest_sha256)=64
 AND EXISTS(SELECT 1 FROM hosting_backup_items i WHERE i.backup_id=b.backup_id
     AND i.item_kind='files' AND i.state='succeeded' AND i.sha256 IS NOT NULL

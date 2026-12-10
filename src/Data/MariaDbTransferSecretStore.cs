@@ -24,7 +24,7 @@ public sealed class MariaDbTransferSecretStore(string connectionString, Transfer
         try
         {
             encrypted = protector.Protect(accessId, clear);
-            await using var conn = new MySqlConnection(connectionString);
+            await using var conn = MariaDbConnections.Create(connectionString);
             await conn.OpenAsync(token);
             await using var tx = await conn.BeginTransactionAsync(token);
             if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return false;
@@ -75,7 +75,7 @@ ON DUPLICATE KEY UPDATE encrypted_secret=VALUES(encrypted_secret),key_version=VA
         CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty || accessId == Guid.Empty) throw new ArgumentException("Invalid FTP credential request.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
 

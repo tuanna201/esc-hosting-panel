@@ -20,7 +20,7 @@ public sealed partial class MariaDbHostingMigrationStore(string connectionString
            !ValidId(targetServerId,128)||string.IsNullOrWhiteSpace(targetSiteName)||SiteValidator.Validate(new SiteRequest(targetSiteName,targetHostname,targetPort)).Count!=0)
             throw new ArgumentException("Invalid hosting migration request.");
 
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return(AccountStateResult.Forbidden,null);
 
         string sourceServer,storageProvider,targetTenant;
@@ -85,7 +85,7 @@ ORDER BY i.database_id";db.Parameters.AddWithValue("@backup",sourceBackupId.ToSt
     public async Task<AccountStateResult> AttachTargetAsync(Guid accountId,Guid sessionId,Guid migrationId,Guid targetSiteId,CancellationToken token=default)
     {
         if(migrationId==Guid.Empty||targetSiteId==Guid.Empty)throw new ArgumentException("Invalid migration target.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return AccountStateResult.Forbidden;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"UPDATE hosting_migrations m
 JOIN hosting_websites w ON w.site_id=@site AND w.subscription_id=m.target_subscription_id AND w.server_id=m.target_server_id
@@ -99,7 +99,7 @@ WHERE m.migration_id=@migration AND m.state='prepared' AND m.target_site_id IS N
     public async Task<AccountStateResult> MarkPreparationFailedAsync(Guid accountId,Guid sessionId,Guid migrationId,string error,CancellationToken token=default)
     {
         if(migrationId==Guid.Empty||!ValidError(error))throw new ArgumentException("Invalid migration failure.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return AccountStateResult.Forbidden;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="UPDATE hosting_migrations SET state='needsAttention',error_code=@error,updated_utc=UTC_TIMESTAMP(6) WHERE migration_id=@id AND state='prepared'";
         cmd.Parameters.AddWithValue("@error",error);cmd.Parameters.AddWithValue("@id",migrationId.ToString("D"));await cmd.ExecuteNonQueryAsync(token);await tx.CommitAsync(token);return AccountStateResult.Success;
@@ -107,12 +107,12 @@ WHERE m.migration_id=@migration AND m.state='prepared' AND m.target_site_id IS N
 
     public async Task<IReadOnlyList<HostingMigrationSummary>?> ListAsync(Guid accountId,Guid sessionId,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT migration_id,source_site_id,source_backup_id,target_subscription_id,target_server_id,target_site_name,target_hostname,target_port,target_site_id,state,error_code,created_utc,updated_utc,completed_utc
 FROM hosting_migrations ORDER BY created_utc DESC LIMIT 200";
         var list=new List<HostingMigrationSummary>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))list.Add(new(Guid.Parse(r.GetString(0)),Guid.Parse(r.GetString(1)),Guid.Parse(r.GetString(2)),Guid.Parse(r.GetString(3)),r.GetString(4),r.GetString(5),r.GetString(6),r.GetInt32(7),r.IsDBNull(8)?null:Guid.Parse(r.GetString(8)),r.GetString(9),r.IsDBNull(10)?null:r.GetString(10),DateTime.SpecifyKind(r.GetDateTime(11),DateTimeKind.Utc),DateTime.SpecifyKind(r.GetDateTime(12),DateTimeKind.Utc),r.IsDBNull(13)?null:DateTime.SpecifyKind(r.GetDateTime(13),DateTimeKind.Utc)));
-        await tx.CommitAsync(token);return list;
+        await r.DisposeAsync();await tx.CommitAsync(token);return list;
     }
 
     public async Task<int> AdvancePendingAsync(CancellationToken token=default)
@@ -120,14 +120,14 @@ FROM hosting_migrations ORDER BY created_utc DESC LIMIT 200";
         var advanced=0;
         for(var iteration=0;iteration<20;iteration++)
         {
-            await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+            await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
             Guid migrationId,requestedBy;string state,targetServer;Guid? targetSite;
             await using(var select=conn.CreateCommand())
             {
                 select.Transaction=tx;select.CommandText=@"SELECT migration_id,state,target_site_id,target_server_id,requested_by
 FROM hosting_migrations WHERE state IN('provisioning','databases','restoring','rollingBack')
 ORDER BY updated_utc,migration_id LIMIT 1 FOR UPDATE SKIP LOCKED";
-                await using var r=await select.ExecuteReaderAsync(token);if(!await r.ReadAsync(token)){await tx.RollbackAsync(token);break;}
+                await using var r=await select.ExecuteReaderAsync(token);if(!await r.ReadAsync(token)){await r.DisposeAsync();await tx.RollbackAsync(token);break;}
                 migrationId=Guid.Parse(r.GetString(0));state=r.GetString(1);targetSite=r.IsDBNull(2)?null:Guid.Parse(r.GetString(2));targetServer=r.GetString(3);requestedBy=Guid.Parse(r.GetString(4));
             }
             var changed=false;

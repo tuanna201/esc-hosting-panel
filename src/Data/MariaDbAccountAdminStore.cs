@@ -12,7 +12,7 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
 {
     public async Task<IReadOnlyList<AccountSummary>?> ListAsync(Guid actorId, Guid sessionId, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
@@ -30,7 +30,7 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
     public async Task<AccountStateResult> SetEnabledAsync(Guid actorId, Guid sessionId, Guid targetId, bool enabled, CancellationToken token = default)
     {
         if (targetId == Guid.Empty) return AccountStateResult.NotFound;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         // Lock administrators in stable order before changing account state.
@@ -92,7 +92,7 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
             password is not { Length: >= 12 and <= 1024 } || !Enum.IsDefined(role)) throw new ArgumentException("Invalid account parameters.");
         var hash = new PasswordCredentials().Hash(password);
         var id = Guid.NewGuid();
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return (AccountStateResult.Forbidden, Guid.Empty);
@@ -114,7 +114,7 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
     {
         if (!Enum.IsDefined(role)) throw new ArgumentException("Invalid role.");
         if (targetId == Guid.Empty) return AccountStateResult.NotFound;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         await using (var admins = conn.CreateCommand())

@@ -14,7 +14,7 @@ public sealed class MariaDbJobLeases(string connectionString)
     private async Task<JobLease?> TryClaimCoreAsync(string serverId, string platform, string? pin, CancellationToken token)
     {
         if (!ValidId(serverId) || platform != "windows") throw new ArgumentException("Invalid server identity.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (pin is not null && !await MariaDbAgentStore.LockIdentityAsync(conn, tx, serverId, pin, token)) return null;
@@ -59,7 +59,7 @@ ORDER BY j.created_utc,j.job_id LIMIT 1 FOR UPDATE SKIP LOCKED";
     private async Task<bool> CompleteCoreAsync(string serverId, Guid jobId, Guid leaseToken, bool verifiedSuccess, string? pin, CancellationToken token)
     {
         if (!ValidId(serverId) || jobId == Guid.Empty || leaseToken == Guid.Empty) return false;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (pin is not null && !await MariaDbAgentStore.LockIdentityAsync(conn, tx, serverId, pin, token)) return false;

@@ -20,7 +20,7 @@ public sealed class MariaDbFileOperationLeases(string connectionString)
     public async Task<FileOperationLease?> TryClaimAuthenticatedAsync(AgentIdentity identity, CancellationToken token = default)
     {
         if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256)) return null;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return null;
@@ -91,7 +91,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         if (resultPayload is { Length: > 1_048_576 }) return false;
         if (errorCode is not null && (errorCode.Length is < 1 or > 64 || !errorCode.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'))) return false;
 
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return false;

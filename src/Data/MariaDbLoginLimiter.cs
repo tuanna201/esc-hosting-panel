@@ -10,7 +10,7 @@ public sealed class MariaDbLoginLimiter(string connectionString)
     {
         if (username is not { Length: >= 3 and <= 64 } ||
             !username.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '_' or '-')) return true;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         await using var account = conn.CreateCommand();

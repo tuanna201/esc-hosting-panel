@@ -13,7 +13,7 @@ public sealed class MariaDbAccountStore(string connectionString)
         if (!ValidUsername(username) || !Enum.IsDefined(role) || !ValidActor(actorId)) throw new ArgumentException("Invalid account parameters.");
         var hash = credentials.Hash(password);
         var id = Guid.NewGuid();
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         await using var command = conn.CreateCommand();
@@ -45,7 +45,7 @@ public sealed class MariaDbAccountStore(string connectionString)
         bool enabled = false;
         if (ValidUsername(username))
         {
-            await using var conn = new MySqlConnection(connectionString);
+            await using var conn = MariaDbConnections.Create(connectionString);
             await conn.OpenAsync(token);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT account_id,username,password_hash,role_name,enabled FROM panel_accounts WHERE username=@username";

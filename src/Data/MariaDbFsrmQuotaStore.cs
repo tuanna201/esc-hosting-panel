@@ -10,7 +10,7 @@ public sealed class MariaDbFsrmQuotaStore(string connectionString)
     public async Task<IReadOnlyList<AgentFsrmQuota>?> ListAuthenticatedAsync(AgentIdentity identity,CancellationToken token=default)
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText=@"SELECT s.subscription_id,p.disk_quota_mb,s.quota_state
@@ -21,7 +21,7 @@ ORDER BY s.subscription_id LIMIT 1000";
         cmd.Parameters.AddWithValue("@server",identity.ServerId);
         var result=new List<AgentFsrmQuota>();await using var r=await cmd.ExecuteReaderAsync(token);
         while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),checked((int)r.GetUInt32(1)),r.GetString(2)));
-        await tx.CommitAsync(token);return result;
+        await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
     public async Task<bool> ReportAuthenticatedAsync(AgentIdentity identity,IReadOnlyList<AgentFsrmReport> reports,CancellationToken token=default)
@@ -33,7 +33,7 @@ ORDER BY s.subscription_id LIMIT 1000";
             x.ReportedUtc.Kind!=DateTimeKind.Utc||x.ReportedUtc<now.AddMinutes(-15)||x.ReportedUtc>now.AddMinutes(2))||
             reports.Select(x=>x.SubscriptionId).Distinct().Count()!=reports.Count)return false;
 
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
         foreach(var report in reports)
         {

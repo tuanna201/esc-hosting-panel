@@ -10,7 +10,7 @@ public sealed class MariaDbJobRecoveryStore(string connectionString)
     // Quarantine expired jobs instead of requeueing them automatically.
     public async Task<JobRecoveryResult?> QuarantineExpiredAsync(Guid actorId, Guid sessionId, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         await using var actor = conn.CreateCommand();

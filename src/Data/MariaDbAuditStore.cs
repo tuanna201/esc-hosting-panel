@@ -8,7 +8,7 @@ public sealed class MariaDbAuditStore(string connectionString)
         ArgumentNullException.ThrowIfNull(entry);
         if (entry.EventId == Guid.Empty || entry.CorrelationId == Guid.Empty || !Valid(entry.ActorId, 128) || !Valid(entry.Action, 96) || (entry.TargetId is not null && !Valid(entry.TargetId, 128)) || entry.Outcome is not ("success" or "failure" or "denied"))
             throw new ArgumentException("Invalid audit event.", nameof(entry));
-        await using var connection = new MySqlConnection(connectionString);
+        await using var connection = MariaDbConnections.Create(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
         command.CommandText = "INSERT INTO audit_events (event_id, occurred_utc, actor_id, action_name, target_id, outcome, correlation_id) VALUES (@event, @time, @actor, @action, @target, @outcome, @correlation)";
@@ -28,7 +28,7 @@ public sealed class MariaDbAuditStore(string connectionString)
         if (limit is < 1 or > 200 || (action is not null && !Valid(action, 96)) ||
             (outcome is not null && outcome is not ("success" or "failure" or "denied")))
             throw new ArgumentException("Invalid audit filters.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         await using var account = conn.CreateCommand();

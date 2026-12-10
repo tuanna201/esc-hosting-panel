@@ -48,7 +48,7 @@ var clientPassword = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 using var client = X509CertificateLoader.LoadPkcs12(clientSource.Export(X509ContentType.Pfx, clientPassword), clientPassword, X509KeyStorageFlags.UserKeySet);
 using var rogue = X509CertificateLoader.LoadPkcs12(rogueSource.Export(X509ContentType.Pfx, clientPassword), clientPassword, X509KeyStorageFlags.UserKeySet);
 var pin = Convert.ToHexString(SHA256.HashData(client.RawData));
-await using (var connection = new MySqlConnection(db)) {
+await using (var connection = MariaDbConnections.Create(db)) {
  await connection.OpenAsync();
  await using var command = connection.CreateCommand();
  command.CommandText = "UPDATE hosting_servers SET agent_cert_sha256=@pin WHERE server_id='server-a'; UPDATE panel_accounts SET enabled=1 WHERE username='auth-test'";
@@ -145,7 +145,7 @@ try {
   var processed=false;
   for (var i=0; i<80; i++) {
    if(worker.HasExited) throw new Exception("Agent worker exited early.");
-   await using var checkConn = new MySqlConnection(db); await checkConn.OpenAsync();
+   await using var checkConn = MariaDbConnections.Create(db); await checkConn.OpenAsync();
    await using var check = checkConn.CreateCommand(); check.CommandText="SELECT state FROM provisioning_jobs WHERE job_id=@id"; check.Parameters.AddWithValue("@id", serviceJob.JobId.ToString("D"));
    if ((string?)await check.ExecuteScalarAsync() == "needsAttention") { processed=true; break; }
    await Task.Delay(250);
@@ -179,7 +179,7 @@ try {
   try {
    for (var i=0; i<120; i++) {
     if(vmWorker.HasExited) throw new Exception("IIS lab worker exited.");
-    await using var checkConn=new MySqlConnection(db); await checkConn.OpenAsync();
+    await using var checkConn=MariaDbConnections.Create(db); await checkConn.OpenAsync();
     await using var check=checkConn.CreateCommand(); check.CommandText="SELECT state FROM provisioning_jobs WHERE job_id=@id"; check.Parameters.AddWithValue("@id",vmJobId.ToString("D"));
     state=(string?)await check.ExecuteScalarAsync();
     if(state is "succeeded" or "needsAttention") break;
@@ -218,7 +218,7 @@ try {
   File.Delete(page); Directory.Delete(directory,recursive:false);
   Console.WriteLine("PASS IIS VM end-to-end create, HTTP verification, journal and guarded cleanup");
  }
- await using (var disableServer = new MySqlConnection(db)) {
+ await using (var disableServer = MariaDbConnections.Create(db)) {
   await disableServer.OpenAsync(); await using var command = disableServer.CreateCommand();
   command.CommandText = "UPDATE hosting_servers SET enabled=0 WHERE server_id='server-a'"; await command.ExecuteNonQueryAsync();
  }

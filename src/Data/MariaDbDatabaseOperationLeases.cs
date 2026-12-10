@@ -18,7 +18,7 @@ public sealed class MariaDbDatabaseOperationLeases(string connectionString)
     public async Task<DatabaseOperationLease?> TryClaimAuthenticatedAsync(AgentIdentity identity,CancellationToken token=default)
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
         Guid opId,dbId,siteId;string engine,dbName,login;int quota;
         await using(var select=conn.CreateCommand()){
@@ -54,7 +54,7 @@ WHERE o.operation_id=@op AND o.state='queued' AND d.state='queued'";update.Param
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256)||operationId==Guid.Empty||leaseToken==Guid.Empty)return false;
         if(errorCode is not null&&(errorCode.Length is <1 or >64||!errorCode.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.')))return false;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
         await using var update=conn.CreateCommand();update.Transaction=tx;update.CommandText=@"UPDATE database_operations o
 JOIN website_databases d ON d.database_id=o.database_id

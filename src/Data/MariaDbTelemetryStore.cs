@@ -18,7 +18,7 @@ public sealed class MariaDbTelemetryStore(string connectionString)
         if (!ValidId(serverId) || !Valid(snapshot)) throw new ArgumentException("Invalid telemetry.");
         var json=JsonSerializer.Serialize(snapshot, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         if (json.Length > 32768) throw new ArgumentException("Telemetry is too large.");
-        await using var conn = new MySqlConnection(connectionString); await conn.OpenAsync(token);
+        await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (pin is not null && !await MariaDbAgentStore.LockIdentityAsync(conn, tx, serverId, pin, token)) return false;
         await using var command = conn.CreateCommand();
@@ -48,7 +48,7 @@ ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc),snapshot_json=VALUES(s
     public async Task<ServerTelemetry?> GetForTenantAsync(string tenantId, string serverId, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || !ValidId(serverId)) throw new ArgumentException("Invalid identifier.");
-        await using var conn = new MySqlConnection(connectionString); await conn.OpenAsync(token);
+        await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token);
         await using var command=conn.CreateCommand();
         command.CommandText="SELECT telemetry.received_utc,telemetry.snapshot_json FROM server_telemetry telemetry JOIN hosting_servers s ON s.server_id=telemetry.server_id AND s.enabled=1 JOIN tenant_servers t ON t.server_id=s.server_id WHERE t.tenant_id=@tenant AND s.server_id=@server";
         command.Parameters.AddWithValue("@tenant",tenantId); command.Parameters.AddWithValue("@server",serverId);

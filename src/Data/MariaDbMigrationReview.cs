@@ -8,7 +8,7 @@ public sealed partial class MariaDbHostingMigrationStore
     public async Task<AccountStateResult> VerifyTargetAsync(Guid actor,Guid session,Guid migration,string? note,CancellationToken token=default)
     {
         if(migration==Guid.Empty||string.IsNullOrWhiteSpace(note)||note.Trim().Length is <10 or >1000||note.Any(char.IsControl))throw new ArgumentException("Application verification note required.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbWindowsServerStore.AuthorizeAsync(conn,tx,actor,session,token))return AccountStateResult.Forbidden;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText=@"UPDATE hosting_migrations m
@@ -24,7 +24,7 @@ WHERE m.migration_id=@id AND m.state IN ('awaitingVerification','succeeded') AND
     public async Task<AccountStateResult> RollbackAsync(Guid actor,Guid session,Guid migration,CancellationToken token=default)
     {
         if(migration==Guid.Empty)throw new ArgumentException("Invalid migration.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbWindowsServerStore.AuthorizeAsync(conn,tx,actor,session,token))return AccountStateResult.Forbidden;
         string site;
         await using(var select=conn.CreateCommand())

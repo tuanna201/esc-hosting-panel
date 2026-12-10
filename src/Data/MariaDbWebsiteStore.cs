@@ -15,7 +15,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
     public async Task<IReadOnlyList<WebsiteSummary>?> ListAsync(Guid accountId, Guid sessionId, string tenantId, CancellationToken token = default)
     {
         if (!ValidId(tenantId)) throw new ArgumentException("Invalid tenant.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
@@ -34,7 +34,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
     public async Task<IReadOnlyList<WebsiteServer>?> ListServersAsync(Guid accountId, Guid sessionId, string tenantId, CancellationToken token = default)
     {
         if (!ValidId(tenantId)) throw new ArgumentException("Invalid tenant.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
@@ -52,7 +52,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
     public async Task<IReadOnlyList<WebsiteDomain>?> ListDomainsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
@@ -80,7 +80,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
             SiteValidator.Validate(new SiteRequest("domain", hostname, 80)).Count != 0)
             throw new ArgumentException("Invalid domain reservation.");
         var host = hostname!.ToLowerInvariant();
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, Guid.Empty);
@@ -137,7 +137,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
     public async Task<IReadOnlyList<WebsiteOperation>?> ListOperationsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
@@ -157,7 +157,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty || kind is not ("start" or "stop" or "restart" or "removeIis") || !ValidId(key) || key.Length < 8)
             throw new ArgumentException("Invalid operation.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, Guid.Empty);
@@ -204,7 +204,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
     public async Task<IReadOnlyList<WebsiteRuntimeOption>?> ListRuntimeOptionsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
@@ -224,7 +224,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
     public async Task<WebsiteHostingSettings?> GetSettingsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
@@ -247,7 +247,7 @@ public sealed class MariaDbWebsiteStore(string connectionString)
             !ValidRuntime(settings.RuntimeKind, settings.RuntimeVersion) || settings.CpuLimitPercent is < 0 or > 100 ||
             (settings.PrivateMemoryMb != 0 && settings.PrivateMemoryMb is < 128 or > 32768))
             throw new ArgumentException("Invalid hosting settings.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, Guid.Empty);

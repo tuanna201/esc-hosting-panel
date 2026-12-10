@@ -8,7 +8,7 @@ if(options.Server!="127.0.0.1"||options.Port!=23316||options.Database!="esc_pane
     throw new Exception("Fleet integration requires disposable localhost:23316/esc_panel_test.");
 await new MariaDbMigrationRunner(db).ApplyAsync("db/migrations");
 await new MariaDbMigrationRunner(db).ApplyAsync("db/migrations");
-await using var conn=new MySqlConnection(db);await conn.OpenAsync();
+await using var conn=MariaDbConnections.Create(db);await conn.OpenAsync();
 async Task Sql(string sql,params (string Key,object Value)[] args)
 {
     await using var cmd=conn.CreateCommand();cmd.CommandText=sql;
@@ -46,9 +46,9 @@ Console.WriteLine("PASS authenticated telemetry, minute history and fleet RBAC")
 var plan=Guid.NewGuid();
 await Sql(@"INSERT INTO hosting_service_plans(plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,created_utc,updated_utc)
 VALUES(@p,@code,'Fleet',20,10,10,10,10,10,1000,1000,1000,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@p",plan.ToString("D")),("@code",tenant));
-async Task<Guid> Subscription()
+async Task<Guid> Subscription(string? targetTenant=null)
 {
-    var id=Guid.NewGuid();await Sql("INSERT INTO hosting_subscriptions(subscription_id,tenant_id,plan_id,display_name,starts_utc,created_utc,updated_utc) VALUES(@s,@t,@p,'Fleet',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@s",id.ToString("D")),("@t",tenant),("@p",plan.ToString("D")));return id;
+    var id=Guid.NewGuid();await Sql("INSERT INTO hosting_subscriptions(subscription_id,tenant_id,plan_id,display_name,starts_utc,created_utc,updated_utc) VALUES(@s,@t,@p,'Fleet',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@s",id.ToString("D")),("@t",targetTenant??tenant),("@p",plan.ToString("D")));return id;
 }
 var queue=new MariaDbJobQueue(db);
 QueueSiteRequest Request(Guid sub)=>new(tenant,admin.ToString("D"),"auto","windows","fleet-"+Guid.NewGuid().ToString("N"),new("f"+Guid.NewGuid().ToString("N"),Guid.NewGuid().ToString("N")+".invalid",49377),sub);
@@ -62,7 +62,10 @@ await servers.SetPlacementPolicyAsync(admin,session,ids[1],"fleet",false,1,500,8
 var second=await queue.EnqueueWebsiteAsync(Request(await Subscription()),admin,session);
 fleet=(await servers.FleetAsync(admin,session))!;Assert(fleet.Single(s=>s.ServerId==ids[1]).ReservedSites==1,"Fallback did not select server B.");
 await servers.SetPlacementPolicyAsync(admin,session,ids[1],"fleet",false,2,500,80,80);
-var concurrentRequests=new[]{Request(await Subscription()),Request(await Subscription())};
+var otherTenant=tenant+"-other";
+await Sql("INSERT INTO panel_tenants(tenant_id,display_name,created_utc) VALUES(@t,'Other fleet tenant',UTC_TIMESTAMP(6))",("@t",otherTenant));
+await servers.SetAssignmentAsync(admin,session,otherTenant,ids[1],true);
+var concurrentRequests=new[]{Request(await Subscription()),Request(await Subscription(otherTenant)) with{TenantId=otherTenant}};
 async Task<bool> Reserve(QueueSiteRequest r){try{await queue.EnqueueWebsiteAsync(r,admin,session);return true;}catch(ServerNotAssignedException){return false;}}
 var attempts=await Task.WhenAll(concurrentRequests.Select(Reserve));Assert(attempts.Count(x=>x)==1,"Capacity oversubscribed under concurrent reservations.");
 await servers.SetPlacementPolicyAsync(admin,session,ids[0],"fleet",true,5,500,80,80);
@@ -96,6 +99,21 @@ Assert(await alerts.AcknowledgeAsync(customer,customerSession,active[0].AlertId)
 Assert(await alerts.AcknowledgeAsync(admin,session,active[0].AlertId)==AccountStateResult.Success,"Acknowledgement failed.");
 Assert(await alerts.AcknowledgeAsync(admin,session,active[0].AlertId)==AccountStateResult.Conflict,"Duplicate acknowledgement accepted.");
 Console.WriteLine("PASS persistent alert deduplication, acknowledgement and RBAC; SMTP is not contacted");
+var servicePlans=new MariaDbServicePlanStore(db);
+Assert((await servicePlans.ListPlansAsync(admin,session,true))!.Any(p=>p.PlanId==plan),"Plan list failed.");
+Assert((await servicePlans.ListSubscriptionsAsync(admin,session,tenant))!.Count>=2,"Subscription list failed.");
+Assert((await servicePlans.GetUsageAsync(admin,session,tenant,request.SubscriptionId!.Value)) is not null,"Usage summary failed.");
+Assert(await new MariaDbMemberIntegrationStore(db).ListMappingsAsync(admin,session)is not null,"Member product mapping list failed.");
+Assert(await new MariaDbFsrmQuotaStore(db).ListAuthenticatedAsync(new(ids[1],"windows",pins[1]))is not null,"FSRM inventory failed.");
+Console.WriteLine("PASS service plans, subscriptions, usage, member mappings and FSRM read contracts");
+var automation=new MariaDbBackupAutomationStore(db);
+Assert((await automation.GetStorageAsync(admin,session,ids[1]))?.Provider=="local","Default storage read failed.");
+Assert(await automation.SetStorageAsync(admin,session,ids[1],"s3","https://s3.example.invalid","test-region","fleet-bucket","fleet",true)==AccountStateResult.Success,"Storage configuration failed.");
+Assert((await automation.GetStorageAsync(admin,session,ids[1]))?.Bucket=="fleet-bucket","Configured storage read failed.");
+Assert((await automation.GetScheduleAsync(admin,session,tenant,second.JobId))?.Enabled==false,"Default schedule read failed.");
+Assert(await automation.SetScheduleAsync(admin,session,tenant,second.JobId,"files","daily",null,"02:00",7,true)==AccountStateResult.Success,"Schedule configuration failed.");
+Assert((await automation.GetScheduleAsync(admin,session,tenant,second.JobId))?.Enabled==true,"Configured schedule read failed.");
+Console.WriteLine("PASS backup storage and schedule default/configured roundtrips");
 // Source artifacts stay at their original storage identity during migration.
 await Sql("UPDATE hosting_backup_sets SET state='ready',manifest_sha256=@sha,total_size_bytes=1 WHERE backup_id=@b; INSERT INTO hosting_backup_items(item_id,backup_id,item_kind,state,size_bytes,sha256,storage_key) VALUES(UUID(),@b,'files','succeeded',1,@sha,@key); UPDATE provisioning_jobs SET state='succeeded' WHERE job_id=@target",("@sha",new string('E',64)),("@b",backup.ToString("D")),("@key",site.ToString("N")+"/"+backup.ToString("N")+"/files.zip"),("@target",second.JobId.ToString("D")));
 Guid targetSubscription;
@@ -120,4 +138,51 @@ await Sql("UPDATE website_operations o JOIN hosting_migrations m ON m.rollback_o
 await migrationStore.AdvancePendingAsync();
 Assert((await migrationStore.ListAsync(admin,session))!.Single(m=>m.MigrationId==migrationId).State=="rolledBack","Rollback not verified.");
 Console.WriteLine("PASS migration artifact provenance, application verification gate and source-preserving rollback contract");
+var proofBackup=Guid.NewGuid();var target=second.JobId;
+await Sql("UPDATE hosting_websites SET deprovisioned_utc=UTC_TIMESTAMP(6) WHERE site_id=@s; INSERT INTO website_retention(site_id,state,retain_until_utc,updated_utc) VALUES(@s,'retained',DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 DAY),UTC_TIMESTAMP(6)); INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,state,created_utc,completed_utc,retention_until_utc,total_size_bytes,manifest_sha256) VALUES(@b,@s,@a,'files','ready',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 7 DAY),1,@sha); INSERT INTO hosting_backup_items(item_id,backup_id,item_kind,state,size_bytes,sha256,storage_key) VALUES(UUID(),@b,'files','succeeded',1,@sha,@key)",("@s",target.ToString("D")),("@b",proofBackup.ToString("D")),("@a",admin.ToString("D")),("@sha",new string('F',64)),("@key",target.ToString("N")+"/"+proofBackup.ToString("N")+"/files.zip"));
+Assert(await new MariaDbWebsiteRetentionStore(db).RequestAsync(admin,session,tenant,target,"reactivate","REACTIVATE "+target.ToString("D"))=="reactivation_requested","Reactivation proof not queued.");
+var proofs=new MariaDbRetentionVerificationLeases(db);var identity=new AgentIdentity(ids[1],"windows",pins[1]);
+var proof=await proofs.TryClaimAuthenticatedAsync(identity);
+Assert(proof is not null&&proof.BackupId==proofBackup&&proof.DocumentRoot=="."&&proof.StorageLayoutVersion==2&&proof.SubscriptionId==targetSubscription,"Retained proof lost site layout context or selected a migration clone.");
+Assert(await proofs.RenewAuthenticatedAsync(identity,proof!.VerificationId,proof.LeaseToken)is not null,"Live proof lease not renewed.");
+Assert(await proofs.RenewAuthenticatedAsync(new(ids[2],"windows",pins[2]),proof.VerificationId,proof.LeaseToken)is null,"Another server renewed proof.");
+var conflicting=Guid.NewGuid();
+await Sql("INSERT INTO website_file_operations(operation_id,site_id,actor_id,operation_kind,relative_path,state,created_utc) VALUES(@op,@s,@a,'list','.','queued',UTC_TIMESTAMP(6))",("@op",conflicting.ToString("D")),("@s",target.ToString("D")),("@a",admin.ToString("D")));
+Assert(await proofs.RenewAuthenticatedAsync(identity,proof.VerificationId,proof.LeaseToken)is null,"Proof renewed during conflicting file work.");
+Assert(!await proofs.CompleteAuthenticatedAsync(identity,proof.VerificationId,proof.LeaseToken,true,new string('A',64)),"Proof completed during conflicting file work.");
+await Sql("UPDATE website_file_operations SET state='cancelled' WHERE operation_id=@id",("@id",conflicting.ToString("D")));
+Assert(await proofs.CompleteAuthenticatedAsync(identity,proof.VerificationId,proof.LeaseToken,false,null),"Failed synthetic proof report rejected.");
+Assert(!await proofs.CompleteAuthenticatedAsync(identity,proof.VerificationId,proof.LeaseToken,true,new string('A',64)),"Proof lease replay accepted.");
+Console.WriteLine("PASS retention layout context, clone exclusion, renewal, cross-service conflict and completion replay denial");
+// Outbox transitions are tested without opening an SMTP connection.
+var claimedEmails=new HashSet<Guid>();
+for(var i=0;i<20;i++)
+{
+    var email=await alerts.ClaimEmailAsync();if(email is null)break;
+    Assert(email.AlertId!=active[0].AlertId,"Acknowledged pending email was claimed.");
+    Assert(claimedEmails.Add(email.AlertId),"Email delivery was replayed.");
+    Assert(!await alerts.CompleteEmailAsync(email.AlertId,Guid.NewGuid(),true),"Wrong email lease token accepted.");
+    Assert(await alerts.CompleteEmailAsync(email.AlertId,email.LeaseToken,false),"Uncertain delivery state rejected.");
+}
+Assert(await alerts.ClaimEmailAsync()is null,"Uncertain email automatically retried.");
+await servers.SetPlacementPolicyAsync(admin,session,ids[1],"fleet",false,10,500,80,80);
+await telemetry.PutAuthenticatedAsync(identity,healthy);await alerts.RefreshAsync();
+Assert((await alerts.ListAsync(admin,session))!.Single(a=>a.AlertId==active[0].AlertId).ResolvedUtc is not null,"Healthy server alert did not resolve.");
+await Sql("UPDATE server_telemetry SET received_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 10 MINUTE) WHERE server_id=@s",("@s",ids[1]));await alerts.RefreshAsync();
+var recurrence=(await alerts.ListAsync(admin,session))!.Single(a=>a.ServerId==ids[1]&&a.ResolvedUtc is null);
+Assert(recurrence.AlertId!=active[0].AlertId,"New incident reused acknowledged alert.");
+var delivery=await alerts.ClaimEmailAsync();Assert(delivery?.AlertId==recurrence.AlertId,"New incident email missing.");
+await Sql("UPDATE alert_email_outbox SET lease_until_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 MINUTE) WHERE alert_id=@id",("@id",recurrence.AlertId.ToString("D")));
+Assert(await alerts.ClaimEmailAsync()is null,"Expired sending lease was automatically replayed.");
+Assert(!await alerts.CompleteEmailAsync(delivery!.AlertId,delivery.LeaseToken,true),"Expired delivery accepted.");
+Console.WriteLine("PASS alert recovery/recurrence and email lease identity, uncertainty and replay denial (no SMTP)");
+await Sql("UPDATE hosting_servers SET agent_cert_not_after_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 MINUTE) WHERE server_id=@s",("@s",ids[2]));
+Assert(await agentStore.FindByCertificateAsync(pins[2])is null,"Expired certificate accepted.");
+Assert(await servers.SetEnabledAsync(admin,session,ids[2],true)==AccountStateResult.Conflict,"Expired certificate enabled.");
+await Sql("UPDATE provisioning_jobs SET state='leased',lease_token=UUID(),lease_until_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 MINUTE) WHERE server_id=@s AND state='queued'",("@s",ids[1]));
+var recovery=new MariaDbJobRecoveryStore(db);
+Assert(await recovery.QuarantineExpiredAsync(customer,customerSession)is null,"Customer recovered jobs.");
+Assert((await recovery.QuarantineExpiredAsync(admin,session))!.Recovered>=1,"Expired work not quarantined.");
+Assert((await recovery.QuarantineExpiredAsync(admin,session))!.Recovered==0,"Lease recovery not idempotent.");
+Console.WriteLine("PASS certificate expiration and expired job recovery authorization/idempotency");
 return 0;

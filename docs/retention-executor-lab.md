@@ -169,3 +169,17 @@ Before considering release, an operator with Actions access must inspect
 runner provisioning/billing/organization policy, rerun the workflow,
 read step logs, execute `tests/Run-All.ps1` on disposable Windows VMs,
 and capture the results. Do not enable customer-hosting production gates.
+
+## 2026-12-10 implementation update
+
+The proof contract now includes subscription, storage layout and Document Root.
+Agent checks the verified ZIP manifest against actual retained-file hashes, then
+recaptures the retained tree to detect changes during a long download. Case
+collisions, extra/missing files, size/content mismatches and unsafe paths fail.
+Proof ZIP expansion is bounded to 20 GiB. Renewal and completion also check
+other service queues and live backup retention; migration clones are excluded.
+
+Core comparison tests and MariaDB lease/conflict/replay tests run cross-platform.
+These do not execute IIS. Reactivation cutover, physical purge and Windows
+crash/recovery acceptance remain unavailable until tested and accepted on lab
+hosts. Earlier blocker lists describe the state before this update.

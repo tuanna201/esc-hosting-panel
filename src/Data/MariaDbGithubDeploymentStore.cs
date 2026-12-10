@@ -26,7 +26,7 @@ public sealed class MariaDbGithubDeploymentStore(string connectionString)
     public async Task<GithubDeploymentView?> GetAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,CancellationToken token=default)
     {
         if(!ValidId(tenantId,128)||siteId==Guid.Empty)throw new ArgumentException("Invalid website.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token))return null;
         GithubDeploymentConfig? config=null;
         await using(var cmd=conn.CreateCommand())
@@ -49,7 +49,7 @@ public sealed class MariaDbGithubDeploymentStore(string connectionString)
         Guid accountId,Guid sessionId,string tenantId,Guid siteId,string? owner,string? repo,string? branch,bool enabled,bool rotateTrigger,CancellationToken token=default)
     {
         if(!ValidId(tenantId,128)||siteId==Guid.Empty||!ValidRepoPart(owner)||!ValidRepoPart(repo)||!ValidBranch(branch))throw new ArgumentException("Invalid GitHub deployment.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token))return(AccountStateResult.Forbidden,null);
 
         var existing=false;
@@ -81,7 +81,7 @@ trigger_prefix=VALUES(trigger_prefix),trigger_sha256=VALUES(trigger_sha256),upda
     public async Task<GithubDeployQueued> QueueManualAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,string? commit,string? idempotency,CancellationToken token=default)
     {
         if(!ValidId(tenantId,128)||siteId==Guid.Empty||!ValidCommit(commit)||!ValidKey(idempotency))throw new ArgumentException("Invalid GitHub deploy request.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token))throw new UnauthorizedAccessException();
         var result=await QueueCoreAsync(conn,tx,siteId,accountId.ToString("D"),commit,idempotency!,token);
         await AuditAsync(conn,tx,accountId.ToString("D"),"github.deployment.queue",siteId.ToString("D"),result.JobId,token);await tx.CommitAsync(token);return result;
@@ -93,7 +93,7 @@ trigger_prefix=VALUES(trigger_prefix),trigger_sha256=VALUES(trigger_sha256),upda
         var raw=Encoding.ASCII.GetBytes(triggerToken);var hash=SHA256.HashData(raw);CryptographicOperations.ZeroMemory(raw);
         try
         {
-            await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+            await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
             await using(var auth=conn.CreateCommand())
             {
                 auth.Transaction=tx;auth.CommandText=@"SELECT d.site_id
@@ -115,7 +115,7 @@ FOR UPDATE";auth.Parameters.AddWithValue("@site",siteId.ToString("D"));auth.Para
     public async Task<AccountStateResult> RetryAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,Guid jobId,CancellationToken token=default)
     {
         if(!ValidId(tenantId,128)||siteId==Guid.Empty||jobId==Guid.Empty)throw new ArgumentException("Invalid deployment retry.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token))return AccountStateResult.Forbidden;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText="UPDATE website_github_deploy_jobs SET state='queued',error_code=NULL,lease_token=NULL,lease_until_utc=NULL,finished_utc=NULL WHERE job_id=@job AND site_id=@site AND state='needsAttention'";
@@ -127,7 +127,7 @@ FOR UPDATE";auth.Parameters.AddWithValue("@site",siteId.ToString("D"));auth.Para
     public async Task<GithubDeployLease?> TryClaimAuthenticatedAsync(AgentIdentity identity,CancellationToken token=default)
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
         Guid job,site;Guid? subscription;int layout;string owner,repo,branch,root;string? commit;
         await using(var select=conn.CreateCommand())
@@ -157,7 +157,7 @@ ORDER BY j.created_utc,j.job_id LIMIT 1 FOR UPDATE SKIP LOCKED";
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256)||jobId==Guid.Empty||leaseToken==Guid.Empty||
            (success&&!ValidCommit(deployedCommit))||(errorCode is not null&&!ValidError(errorCode)))return false;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
         Guid siteId;
         await using(var verify=conn.CreateCommand()){verify.Transaction=tx;verify.CommandText=@"SELECT j.site_id FROM website_github_deploy_jobs j JOIN hosting_websites w ON w.site_id=j.site_id

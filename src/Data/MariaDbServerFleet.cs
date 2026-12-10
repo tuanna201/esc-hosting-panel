@@ -12,7 +12,7 @@ public sealed partial class MariaDbWindowsServerStore
 {
     public async Task<IReadOnlyList<ServerFleetSummary>?> FleetAsync(Guid actor, Guid session, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString); await conn.OpenAsync(token);
+        await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actor, session, token)) return null;
         var result = await ReadFleetAsync(conn, tx, token);
@@ -22,7 +22,7 @@ public sealed partial class MariaDbWindowsServerStore
     internal static async Task<IReadOnlyList<ServerFleetSummary>> ReadFleetAsync(MySqlConnection conn, MySqlTransaction tx, CancellationToken token)
     {
         await using var cmd = conn.CreateCommand(); cmd.Transaction = tx;
-        cmd.CommandText = @"SELECT s.server_id,s.enabled,s.agent_cert_sha256 IS NOT NULL,t.received_utc,t.snapshot_json,
+        cmd.CommandText = @"SELECT s.server_id,s.enabled,(s.agent_cert_sha256 IS NOT NULL AND (s.agent_cert_not_after_utc IS NULL OR s.agent_cert_not_after_utc>UTC_TIMESTAMP(6))),t.received_utc,t.snapshot_json,
 p.group_code,p.maintenance,p.max_sites,p.min_free_disk_bytes,p.max_cpu_percent,p.max_memory_percent,
 (SELECT COUNT(*) FROM provisioning_jobs j WHERE j.server_id=s.server_id AND
 (j.state IN ('queued','leased','needsAttention') OR (j.state='succeeded' AND

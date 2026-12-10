@@ -21,20 +21,20 @@ public sealed class MariaDbServicePlanStore(string connectionString)
 {
     public async Task<IReadOnlyList<ServicePlanSummary>?> ListPlansAsync(Guid accountId,Guid sessionId,bool adminOnly,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(adminOnly){if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return null;}
         else if(!await AuthorizeSessionAsync(conn,tx,accountId,sessionId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText="SELECT plan_id,plan_code,display_name,enabled,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,allow_php,allow_aspnet,allow_ssl,updated_utc FROM hosting_service_plans "+(adminOnly?"":"WHERE enabled=1 ")+"ORDER BY plan_code";
         var result=new List<ServicePlanSummary>();await using var r=await cmd.ExecuteReaderAsync(token);
         while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),r.GetBoolean(3),r.GetUInt16(4),r.GetUInt16(5),r.GetUInt16(6),r.GetUInt16(7),r.GetUInt16(8),r.GetUInt16(9),checked((int)r.GetUInt32(10)),checked((int)r.GetUInt32(11)),checked((int)r.GetUInt32(12)),r.GetUInt16(13),r.GetByte(14),checked((int)r.GetUInt32(15)),r.GetBoolean(16),r.GetBoolean(17),r.GetBoolean(18),DateTime.SpecifyKind(r.GetDateTime(19),DateTimeKind.Utc)));
-        await tx.CommitAsync(token);return result;
+        await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
     public async Task<(AccountStateResult Result,Guid PlanId)> CreatePlanAsync(Guid accountId,Guid sessionId,string? code,string? name,ServicePlanLimits limits,CancellationToken token=default)
     {
         ValidatePlan(code,name,limits);
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return(AccountStateResult.Forbidden,Guid.Empty);
         var id=Guid.NewGuid();
         await InsertOrUpdatePlanAsync(conn,tx,id,code!,name!,limits,true,false,token);
@@ -44,7 +44,7 @@ public sealed class MariaDbServicePlanStore(string connectionString)
     public async Task<AccountStateResult> UpdatePlanAsync(Guid accountId,Guid sessionId,Guid planId,string? code,string? name,ServicePlanLimits limits,bool enabled,CancellationToken token=default)
     {
         if(planId==Guid.Empty)throw new ArgumentException("Invalid plan.");ValidatePlan(code,name,limits);
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return AccountStateResult.Forbidden;
         await using(var exists=conn.CreateCommand()){exists.Transaction=tx;exists.CommandText="SELECT plan_id FROM hosting_service_plans WHERE plan_id=@id FOR UPDATE";exists.Parameters.AddWithValue("@id",planId.ToString("D"));if(await exists.ExecuteScalarAsync(token) is null)return AccountStateResult.NotFound;}
         if(!enabled)
@@ -61,21 +61,21 @@ public sealed class MariaDbServicePlanStore(string connectionString)
     public async Task<IReadOnlyList<SubscriptionSummary>?> ListSubscriptionsAsync(Guid accountId,Guid sessionId,string tenantId,CancellationToken token=default)
     {
         if(!ValidId(tenantId))throw new ArgumentException("Invalid tenant.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeTenantAsync(conn,tx,accountId,sessionId,tenantId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT s.subscription_id,s.tenant_id,s.plan_id,p.plan_code,p.display_name,s.display_name,s.status,s.external_source,s.external_service_id,s.starts_utc,s.ends_utc,
 (SELECT COUNT(*) FROM hosting_websites w WHERE w.subscription_id=s.subscription_id),s.quota_state,s.server_id
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
 WHERE s.tenant_id=@tenant ORDER BY s.created_utc DESC";cmd.Parameters.AddWithValue("@tenant",tenantId);
         var result=new List<SubscriptionSummary>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),Guid.Parse(r.GetString(2)),r.GetString(3),r.GetString(4),r.GetString(5),r.GetString(6),r.IsDBNull(7)?null:r.GetString(7),r.IsDBNull(8)?null:r.GetString(8),DateTime.SpecifyKind(r.GetDateTime(9),DateTimeKind.Utc),r.IsDBNull(10)?null:DateTime.SpecifyKind(r.GetDateTime(10),DateTimeKind.Utc),Convert.ToInt32(r.GetValue(11)),r.GetString(12),r.IsDBNull(13)?null:r.GetString(13)));
-        await tx.CommitAsync(token);return result;
+        await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
     public async Task<(AccountStateResult Result,Guid SubscriptionId)> CreateSubscriptionAsync(Guid accountId,Guid sessionId,string tenantId,Guid planId,string? displayName,string? externalSource,string? externalServiceId,DateTime? endsUtc,CancellationToken token=default)
     {
         if(!ValidId(tenantId)||planId==Guid.Empty||string.IsNullOrWhiteSpace(displayName)||displayName.Length>128||!ValidOptionalId(externalSource,32)||!ValidOptionalId(externalServiceId,128))throw new ArgumentException("Invalid subscription.");
         if(endsUtc is not null&&endsUtc<=DateTime.UtcNow)throw new ArgumentException("Invalid subscription end.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return(AccountStateResult.Forbidden,Guid.Empty);
         await using(var tenant=conn.CreateCommand()){tenant.Transaction=tx;tenant.CommandText="SELECT tenant_id FROM panel_tenants WHERE tenant_id=@tenant FOR UPDATE";tenant.Parameters.AddWithValue("@tenant",tenantId);if(await tenant.ExecuteScalarAsync(token) is null)return(AccountStateResult.NotFound,Guid.Empty);}
         await using(var plan=conn.CreateCommand()){plan.Transaction=tx;plan.CommandText="SELECT plan_id FROM hosting_service_plans WHERE plan_id=@plan AND enabled=1 FOR UPDATE";plan.Parameters.AddWithValue("@plan",planId.ToString("D"));if(await plan.ExecuteScalarAsync(token) is null)return(AccountStateResult.Conflict,Guid.Empty);}
@@ -88,7 +88,7 @@ VALUES(@id,@tenant,@plan,@name,'active',@source,@service,UTC_TIMESTAMP(6),@ends,
     public async Task<AccountStateResult> SetSubscriptionStatusAsync(Guid accountId,Guid sessionId,Guid subscriptionId,string? status,CancellationToken token=default)
     {
         if(subscriptionId==Guid.Empty||status is not("active" or "suspended" or "cancelled"))throw new ArgumentException("Invalid subscription status.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return AccountStateResult.Forbidden;
 
         string current;
@@ -187,7 +187,7 @@ VALUES(@id,@site,@actor,@kind,'subscription','queued',@key,UTC_TIMESTAMP(6))";
     public async Task<SubscriptionUsageSummary?> GetUsageAsync(Guid accountId,Guid sessionId,string tenantId,Guid subscriptionId,CancellationToken token=default)
     {
         if(!ValidId(tenantId)||subscriptionId==Guid.Empty)throw new ArgumentException("Invalid subscription.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await AuthorizeTenantAsync(conn,tx,accountId,sessionId,tenantId,token))return null;
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await AuthorizeTenantAsync(conn,tx,accountId,sessionId,tenantId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT s.subscription_id,p.plan_code,p.display_name,p.max_websites,p.disk_quota_mb,p.bandwidth_quota_mb_month,
 (SELECT COUNT(*) FROM hosting_websites w WHERE w.subscription_id=s.subscription_id),
 (SELECT COUNT(*) FROM website_databases d JOIN hosting_websites w ON w.site_id=d.site_id WHERE w.subscription_id=s.subscription_id AND d.state<>'deleted'),
@@ -203,7 +203,7 @@ WHERE s.subscription_id=@subscription AND s.tenant_id=@tenant";
         var disk=Convert.ToUInt64(r.GetValue(9));var diskQuota=checked((int)r.GetUInt32(4));var bandwidth=Convert.ToUInt64(r.GetValue(10));var bandwidthQuota=checked((int)r.GetUInt32(5));
         var result=new SubscriptionUsageSummary(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),Convert.ToInt32(r.GetValue(6)),r.GetUInt16(3),Convert.ToInt32(r.GetValue(7)),Convert.ToInt32(r.GetValue(8)),disk,diskQuota,bandwidth,bandwidthQuota,
             disk>=checked((ulong)diskQuota*1024UL*1024UL),bandwidth>=checked((ulong)bandwidthQuota*1024UL*1024UL),r.IsDBNull(11)?null:DateTime.SpecifyKind(r.GetDateTime(11),DateTimeKind.Utc),
-            r.GetString(12),r.IsDBNull(13)?null:r.GetString(13),r.IsDBNull(14)?null:r.GetString(14),!r.IsDBNull(15)&&r.GetBoolean(15),r.IsDBNull(16)?null:checked((int)r.GetUInt32(16)),r.IsDBNull(17)?null:DateTime.SpecifyKind(r.GetDateTime(17),DateTimeKind.Utc));await tx.CommitAsync(token);return result;
+            r.GetString(12),r.IsDBNull(13)?null:r.GetString(13),r.IsDBNull(14)?null:r.GetString(14),!r.IsDBNull(15)&&r.GetBoolean(15),r.IsDBNull(16)?null:checked((int)r.GetUInt32(16)),r.IsDBNull(17)?null:DateTime.SpecifyKind(r.GetDateTime(17),DateTimeKind.Utc));await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
     private static async Task InsertOrUpdatePlanAsync(MySqlConnection conn,MySqlTransaction tx,Guid id,string code,string name,ServicePlanLimits x,bool enabled,bool update,CancellationToken token)

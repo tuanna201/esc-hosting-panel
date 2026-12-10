@@ -9,9 +9,13 @@ jobs:
   fleet:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        database: ['10.11', '11.8']
     services:
       mariadb:
-        image: mariadb:10.11
+        image: mariadb:${{ matrix.database }}
         env:
           MARIADB_ROOT_PASSWORD: disposable-ci-root
           MARIADB_DATABASE: esc_panel_test
@@ -36,3 +40,7 @@ jobs:
         run: dotnet run --project tests/Data.Integration/Data.Integration.csproj --configuration Release
       - name: Multi-server policy and identity integration
         run: dotnet run --project tests/Fleet.Integration/Fleet.Integration.csproj --configuration Release
+      - name: Build API for HTTP and mTLS integration
+        run: dotnet build src/Api/Api.csproj --configuration Release
+      - name: HTTP RBAC and two-agent certificate lifecycle
+        run: dotnet run --project tests/Fleet.HttpIntegration/Fleet.HttpIntegration.csproj --configuration Release

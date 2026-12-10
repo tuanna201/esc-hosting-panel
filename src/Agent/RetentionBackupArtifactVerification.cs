@@ -1,3 +1,4 @@
+using Esc.Panel.Core;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,7 +14,7 @@ internal static class RetentionBackupArtifactVerification
 {
     internal sealed record Artifact(Guid ItemId,string Kind,ulong SizeBytes,string Sha256,string StorageKey);
     internal static async Task<string> VerifyAsync(Guid verificationId,Guid siteId,Guid backupId,
-        string expectedManifestSha256,BackupStorageConfig storage,
+        string expectedManifestSha256,string privateRoot,string documentRoot,BackupStorageConfig storage,
         IReadOnlyList<Artifact> items,CancellationToken ct=default)
     {
         if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP")!="DISPOSABLE_VM_ONLY" ||
@@ -44,6 +45,8 @@ internal static class RetentionBackupArtifactVerification
                 throw new InvalidOperationException("Backup-set manifest checksum mismatch.");
             // Verification of each artifact is independent of metadata claims.
             var proofs=new List<string>();
+            var retained=await RetainedWebsitePreflight.CaptureAsync(siteId,privateRoot,documentRoot,token:ct);
+            if(items.Count(i=>i.Kind=="files")!=1)throw new InvalidOperationException("Exactly one files artifact required.");
             foreach(var item in items.OrderBy(i=>i.ItemId))
             {
                 ct.ThrowIfCancellationRequested();
@@ -58,9 +61,17 @@ internal static class RetentionBackupArtifactVerification
                 var actual=await HashFileAsync(output,ct);
                 if(!string.Equals(actual,item.Sha256,StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Backup artifact digest mismatch.");
-                if(item.Kind=="files")await VerifyZipEmbeddedManifestAsync(output,ct);
+                if(item.Kind=="files")
+                {
+                    var backupFiles=await VerifyZipEmbeddedManifestAsync(output,ct);
+                    var digest=FileManifestComparison.Compare(retained.Files.Select(f=>new FileContentEvidence(f.RelativePath,f.SizeBytes,f.Sha256)).ToArray(),backupFiles,documentRoot);
+                    proofs.Add("retained:"+retained.ManifestSha256+":"+digest);
+                }
                 proofs.Add(item.ItemId.ToString("N")+":"+actual);
             }
+            // A long download must not certify a retained tree that changed while it ran.
+            var after=await RetainedWebsitePreflight.CaptureAsync(siteId,privateRoot,documentRoot,token:ct);
+            RetainedWebsitePreflight.VerifyMatchesBackup(after,retained.ManifestSha256);
             var canonical=verificationId.ToString("N")+":"+backupId.ToString("N")+":"+
                 expectedManifestSha256.ToUpperInvariant()+":"+string.Join(";",proofs);
             return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
@@ -72,12 +83,13 @@ internal static class RetentionBackupArtifactVerification
         }
     }
 
-    private static async Task VerifyZipEmbeddedManifestAsync(string path,CancellationToken ct)
+    private static async Task<IReadOnlyList<FileContentEvidence>> VerifyZipEmbeddedManifestAsync(string path,CancellationToken ct)
     {
         using var archive=ZipFile.OpenRead(path);
         const string embedded=".esc-backup-files-manifest.json";
         var entries=new Dictionary<string,(long Size,string Sha)>(StringComparer.Ordinal);
         JsonDocument? manifest=null;
+        long expandedBytes=0;
         try
         {
             if(archive.Entries.Count>100001)throw new InvalidOperationException("ZIP entry count limit exceeded.");
@@ -97,7 +109,8 @@ internal static class RetentionBackupArtifactVerification
                     manifest=await JsonDocument.ParseAsync(stream,cancellationToken:ct);
                     continue;
                 }
-                if(entry.Length<0||entry.Length>20L*1024*1024*1024)
+                expandedBytes=checked(expandedBytes+entry.Length);
+                if(entry.Length<0||expandedBytes>20L*1024*1024*1024)
                     throw new InvalidOperationException("ZIP entry too large.");
                 using var input=entry.Open();
                 using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -137,6 +150,7 @@ internal static class RetentionBackupArtifactVerification
                 if(!entries.TryGetValue(file.Key,out var actual)||actual.Size!=file.Value.Size||
                    !string.Equals(actual.Sha,file.Value.Sha,StringComparison.Ordinal))
                     throw new InvalidOperationException("Embedded file SHA-256 mismatch.");
+            return expected.Select(f=>new FileContentEvidence(f.Key,f.Value.Size,f.Value.Sha)).ToArray();
         }
         finally{manifest?.Dispose();}
     }

@@ -33,8 +33,11 @@ completion require the active pin and unexpired certificate metadata.
 
 No private key is uploaded. Enrollment is administrator assisted; replacing a pin
 interrupts leased jobs and requires review, then explicit activation. This is not
-an unattended CSR issuance/renewal service. Remote QA remains telemetry-only under
-existing CRL/remote lab gates. Live Windows service enrollment, key permissions,
+an unattended CSR issuance/renewal service. Remote QA defaults to telemetry-only under existing CRL/remote lab gates.
+Optional job execution requires `ESC_PANEL_REMOTE_AGENT_EXECUTION=DISPOSABLE_VM_ONLY`
+on the API and `ESC_AGENT_REMOTE_EXECUTION=DISPOSABLE_VM_ONLY` plus
+`ESC_IIS_LAB_CONFIRM=DISPOSABLE_VM_ONLY` on the agent. All existing per-operation
+lab gates still apply; remote physical backup cleanup remains denied. Live Windows service enrollment, key permissions,
 CRL reachability and rotation must be tested on connected disposable hosts.
 
 `POST /api/v1/admin/jobs/recover-expired` quarantines expired leases across the
@@ -93,3 +96,16 @@ synthetic telemetry and job results; they do not assert IIS, application or
 filesystem success. Windows Server 2022/2025 tests are deferred. Live IIS/FSRM,
 NTFS isolation, remote service mTLS, crash recovery and SMTP delivery still require
 appropriate disposable hosts and configured credentials.
+
+## MariaDB generated-key compatibility
+
+Original migrations 001–044 were not rewritten. Fresh database setup uses the
+reviewed deterministic-padding DDL in `db/migrations.variants`, recording its
+execution checksum separately from the original source checksum. Migration 045
+normalizes existing generated keys using `RTRIM`. The runner rejects changes to
+either checksum and still stops on interrupted markers. Both directories are
+part of the local build bundle.
+
+All panel connections explicitly use `GuidFormat=None` so textual CHAR(36) IDs
+remain strings with MySqlConnector 3. This preserves existing store contracts
+including scalar results, rather than relying on connector default conversions.

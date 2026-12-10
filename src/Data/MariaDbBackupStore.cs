@@ -14,7 +14,7 @@ public sealed class MariaDbBackupStore(string connectionString)
 {
     public async Task<IReadOnlyList<BackupSummary>?> ListAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth.Result!=AccountStateResult.Success)return auth.Result==AccountStateResult.Forbidden?null:throw new KeyNotFoundException();
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT b.backup_id,b.scope_kind,b.state,b.created_utc,b.retention_until_utc,b.total_size_bytes,b.manifest_sha256,
  o.operation_kind,o.state,o.error_code,b.storage_provider
@@ -29,7 +29,7 @@ WHERE b.site_id=@site AND b.state<>'deleted' ORDER BY b.created_utc DESC,b.backu
 
     public async Task<IReadOnlyList<BackupItemSummary>?> ListItemsAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,Guid backupId,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth.Result!=AccountStateResult.Success)return auth.Result==AccountStateResult.Forbidden?null:throw new KeyNotFoundException();
         await using(var own=conn.CreateCommand()){own.Transaction=tx;own.CommandText="SELECT backup_id FROM hosting_backup_sets WHERE backup_id=@backup AND site_id=@site";own.Parameters.AddWithValue("@backup",backupId.ToString("D"));own.Parameters.AddWithValue("@site",siteId.ToString("D"));if(await own.ExecuteScalarAsync(token) is null)throw new KeyNotFoundException();}
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT item_id,item_kind,database_id,engine,state,size_bytes,sha256,error_code FROM hosting_backup_items WHERE backup_id=@backup ORDER BY item_kind,item_id";cmd.Parameters.AddWithValue("@backup",backupId.ToString("D"));
@@ -40,7 +40,7 @@ WHERE b.site_id=@site AND b.state<>'deleted' ORDER BY b.created_utc DESC,b.backu
     public async Task<(AccountStateResult Result,Guid BackupId,Guid OperationId)> RequestCreateAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,string? scope,int retentionDays,CancellationToken token=default)
     {
         if(scope is not ("files" or "databases" or "full")||retentionDays is <1 or >90)throw new ArgumentException("Invalid backup request.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth.Result!=AccountStateResult.Success)return(auth.Result,Guid.Empty,Guid.Empty);
         var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
         if(quota is not null&&!await MariaDbHostingQuota.CanAddBackupAsync(conn,tx,siteId,quota,retentionDays,token))
@@ -64,7 +64,7 @@ VALUES(@backup,@site,@actor,@scope,@provider,@endpoint,@region,@bucket,@prefix,'
     public async Task<BackupOperationLease?> TryClaimAuthenticatedAsync(AgentIdentity identity,CancellationToken token=default)
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
         Guid opId,backupId,siteId;Guid? subscriptionId;int storageLayoutVersion;string scope,documentRoot,storageProvider,storagePrefix;string? storageEndpoint,storageRegion,storageBucket;
         await using(var select=conn.CreateCommand()){select.Transaction=tx;select.CommandText=@"SELECT o.operation_id,b.backup_id,b.site_id,w.subscription_id,w.storage_layout_version,b.scope_kind,s.document_root,b.storage_provider,b.storage_endpoint,b.storage_region,b.storage_bucket,b.storage_prefix
@@ -88,7 +88,7 @@ WHERE i.backup_id=@backup ORDER BY i.item_kind,i.item_id";itemCmd.Parameters.Add
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity,Guid operationId,Guid leaseToken,IReadOnlyList<BackupItemResult> items,ulong totalSize,string manifestSha256,bool success,string? errorCode,CancellationToken token=default)
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256)||operationId==Guid.Empty||leaseToken==Guid.Empty||items is null||items.Count>101||!ValidSha(manifestSha256))return false;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
         Guid backupId;await using(var verify=conn.CreateCommand()){verify.Transaction=tx;verify.CommandText=@"SELECT b.backup_id FROM hosting_backup_operations o JOIN hosting_backup_sets b ON b.backup_id=o.backup_id JOIN hosting_websites w ON w.site_id=b.site_id WHERE o.operation_id=@op AND o.state='leased' AND o.lease_token=@lease AND o.lease_until_utc>UTC_TIMESTAMP(6) AND w.server_id=@server FOR UPDATE";verify.Parameters.AddWithValue("@op",operationId.ToString("D"));verify.Parameters.AddWithValue("@lease",leaseToken.ToString("D"));verify.Parameters.AddWithValue("@server",identity.ServerId);var v=await verify.ExecuteScalarAsync(token) as string;if(v is null)return false;backupId=Guid.Parse(v);}
         var expectedItems=new HashSet<Guid>();await using(var expected=conn.CreateCommand()){expected.Transaction=tx;expected.CommandText="SELECT item_id FROM hosting_backup_items WHERE backup_id=@backup FOR UPDATE";expected.Parameters.AddWithValue("@backup",backupId.ToString("D"));await using var r=await expected.ExecuteReaderAsync(token);while(await r.ReadAsync(token))expectedItems.Add(Guid.Parse(r.GetString(0)));}
         if(expectedItems.Count==0||items.Count!=expectedItems.Count||items.Select(x=>x.ItemId).Distinct().Count()!=items.Count||items.Any(x=>!expectedItems.Contains(x.ItemId)))return false;
@@ -103,7 +103,7 @@ WHERE o.operation_id=@op";complete.Parameters.AddWithValue("@opState",success?"s
     public async Task<(AccountStateResult Result,Guid OperationId)> RequestRestoreAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,Guid backupId,CancellationToken token=default)
     {
         if(backupId==Guid.Empty)throw new ArgumentException("Invalid restore request.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth.Result!=AccountStateResult.Success)return(auth.Result,Guid.Empty);
         await using(var backup=conn.CreateCommand()){backup.Transaction=tx;backup.CommandText=@"SELECT backup_id FROM hosting_backup_sets
 WHERE backup_id=@backup AND site_id=@site AND state='ready' AND retention_until_utc>UTC_TIMESTAMP(6) AND manifest_sha256 IS NOT NULL FOR UPDATE";backup.Parameters.AddWithValue("@backup",backupId.ToString("D"));backup.Parameters.AddWithValue("@site",siteId.ToString("D"));if(await backup.ExecuteScalarAsync(token) is null)return(AccountStateResult.NotFound,Guid.Empty);}
@@ -116,7 +116,7 @@ WHERE backup_id=@backup AND site_id=@site AND state='ready' AND retention_until_
     public async Task<RestoreOperationLease?> TryClaimRestoreAuthenticatedAsync(AgentIdentity identity,CancellationToken token=default)
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
         Guid opId,backupId,siteId;Guid? artifactSiteId,artifactBackupId;Guid? subscriptionId;int storageLayoutVersion;string documentRoot,manifest,storageProvider,storagePrefix;string? storageEndpoint,storageRegion,storageBucket;
         await using(var select=conn.CreateCommand()){select.Transaction=tx;select.CommandText=@"SELECT o.operation_id,b.backup_id,b.site_id,w.subscription_id,w.storage_layout_version,s.document_root,b.manifest_sha256,b.storage_provider,b.storage_endpoint,b.storage_region,b.storage_bucket,b.storage_prefix,b.artifact_site_id,b.artifact_backup_id
@@ -141,7 +141,7 @@ WHERE i.backup_id=@backup AND i.state='succeeded' ORDER BY i.item_kind,i.item_id
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256)||operationId==Guid.Empty||leaseToken==Guid.Empty)return false;
         if(errorCode is not null&&(errorCode.Length is <1 or >64||!errorCode.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.')))return false;
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
         await using var update=conn.CreateCommand();update.Transaction=tx;update.CommandText=@"UPDATE hosting_backup_operations o
 JOIN hosting_backup_sets b ON b.backup_id=o.backup_id JOIN hosting_websites w ON w.site_id=b.site_id
 SET o.state=@state,o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=CASE WHEN @ok=1 THEN UTC_TIMESTAMP(6) ELSE NULL END,o.error_code=@error

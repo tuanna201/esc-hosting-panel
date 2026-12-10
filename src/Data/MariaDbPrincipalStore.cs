@@ -8,7 +8,7 @@ public sealed class MariaDbPrincipalStore(string connectionString)
     public async Task<AccessPrincipal?> LoadAsync(Guid accountId, CancellationToken token = default)
     {
         if (accountId == Guid.Empty) return null;
-        await using var connection = new MySqlConnection(connectionString);
+        await using var connection = MariaDbConnections.Create(connectionString);
         await connection.OpenAsync(token);
         await using var tx = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         await using var account = connection.CreateCommand();

@@ -9,7 +9,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
 {
     public async Task<IReadOnlyList<TenantSummary>?> ListAsync(Guid actorId, Guid sessionId, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
@@ -27,7 +27,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
     public async Task<AccountStateResult> CreateAsync(Guid actorId, Guid sessionId, string? tenantId, string? displayName, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || string.IsNullOrWhiteSpace(displayName) || displayName.Length > 200 || displayName.Any(char.IsControl)) throw new ArgumentException("Invalid tenant.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return AccountStateResult.Forbidden;
@@ -46,7 +46,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
     public async Task<IReadOnlyList<TenantMembership>?> ListMembersAsync(Guid actorId, Guid sessionId, string tenantId, CancellationToken token = default)
     {
         if (!ValidId(tenantId)) throw new ArgumentException("Invalid tenant.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
@@ -64,7 +64,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
     public async Task<AccountStateResult> SetMembershipAsync(Guid actorId, Guid sessionId, string tenantId, Guid targetId, bool assigned, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || targetId == Guid.Empty) throw new ArgumentException("Invalid membership.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return AccountStateResult.Forbidden;

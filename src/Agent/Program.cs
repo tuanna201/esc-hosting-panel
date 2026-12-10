@@ -114,7 +114,8 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     !Uri.TryCreate(remoteEndpoint, UriKind.Absolute, out remoteUri))
                     throw new InvalidOperationException("Remote QA endpoint requires explicit isolated QA acknowledgement.");
             }
-            using var client = new LocalLabAgentClient(cert, root, remoteUri);
+            var remoteExecution=Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_EXECUTION")=="DISPOSABLE_VM_ONLY";
+            using var client = new LocalLabAgentClient(cert, root, remoteUri,remoteExecution);
             var executeIis = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
             var executeWebsiteOps = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY";
             var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
@@ -132,9 +133,10 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
             var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
-            if (remoteUri is not null && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
+            if (remoteUri is not null && !remoteExecution && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
                 throw new InvalidOperationException("Remote QA permits telemetry only.");
-            if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore || collectUsage || executeFsrm || executeGithubDeploy) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
+            if(remoteExecution&&executeRetention)throw new InvalidOperationException("Remote QA backup deletion remains disabled.");
+            if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore || executeRetentionProof || collectUsage || executeFsrm || executeGithubDeploy) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
             if (executeAcmeStaging && (string.IsNullOrWhiteSpace(acmeEmail) || string.IsNullOrWhiteSpace(acmeKeyFile) || !Path.IsPathFullyQualified(acmeKeyFile)))
                 throw new InvalidOperationException("ACME staging email and protected account key path are required.");
@@ -196,7 +198,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     }
                     if (executeRetentionProof)
                     {
-                        var proof=await client.VerifyRetainedBackupOnceAsync(token);
+                        var proof=await client.VerifyRetainedBackupOnceAsync(privateRoot!,token);
                         logger.LogInformation("Lab retained backup verification: {Result}",proof);
                     }
                     if (executeRetention)

@@ -13,7 +13,7 @@ public sealed class MariaDbAutomaticSslStore(string connectionString)
     public async Task<WebsiteSslView?> GetAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
@@ -50,7 +50,7 @@ public sealed class MariaDbAutomaticSslStore(string connectionString)
     public async Task<(AccountStateResult Result, Guid? OrderId)> SetAutomaticAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, bool enabled, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return (AccountStateResult.Forbidden, null);
@@ -134,7 +134,7 @@ FOR UPDATE";
 
     public async Task<AcmeOrderLease?> TryClaimOrderAsync(CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         Guid orderId, siteId;
@@ -169,7 +169,7 @@ FOR UPDATE";
     public async Task<AgentAcmeOrderLease?> TryClaimAuthenticatedAsync(AgentIdentity identity, CancellationToken token = default)
     {
         if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256)) return null;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return null;
@@ -225,7 +225,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256) || orderId == Guid.Empty || leaseToken == Guid.Empty ||
             certificateSha256.Length != 64 || certificateSha256.Any(c => !char.IsAsciiHexDigit(c)) || certificateSha256 != certificateSha256.ToUpperInvariant() ||
             notAfterUtc.Kind != DateTimeKind.Utc || notAfterUtc <= DateTime.UtcNow.AddDays(1)) return false;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return false;
@@ -251,7 +251,7 @@ WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','fina
     {
         if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256) || orderId == Guid.Empty || leaseToken == Guid.Empty ||
             string.IsNullOrWhiteSpace(errorCode) || errorCode.Length > 64 || !errorCode.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) return false;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await MariaDbAgentStore.LockIdentityAsync(conn, tx, identity.ServerId, identity.CertificateSha256, token)) return false;
@@ -277,7 +277,7 @@ WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','fina
             string.IsNullOrWhiteSpace(challengeToken) || challengeToken.Length > 256 || challengeToken.Any(char.IsControl) ||
             string.IsNullOrWhiteSpace(keyAuthorization) || keyAuthorization.Length > 1024 || keyAuthorization.Any(char.IsControl))
             throw new ArgumentException("Invalid ACME challenge.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE website_ssl_orders SET acme_order_url=@url,challenge_token=@challenge,key_authorization=@auth,updated_utc=UTC_TIMESTAMP(6) WHERE order_id=@id AND state='validating' AND lease_token=@lease AND lease_until_utc>UTC_TIMESTAMP(6)";
@@ -293,7 +293,7 @@ WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','fina
     {
         if (orderId == Guid.Empty || leaseToken == Guid.Empty || string.IsNullOrWhiteSpace(errorCode) || errorCode.Length > 64 ||
             !errorCode.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) throw new ArgumentException("Invalid ACME failure.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE website_ssl_orders SET state='failed',lease_token=NULL,lease_until_utc=NULL,challenge_token=NULL,key_authorization=NULL,last_error_code=@error,updated_utc=UTC_TIMESTAMP(6) WHERE order_id=@id AND lease_token=@lease";
@@ -307,7 +307,7 @@ WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','fina
     // challenge validation and installation are intentionally separate workers.
     public async Task<int> ScheduleRenewalsAsync(CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         await using var cmd = conn.CreateCommand();

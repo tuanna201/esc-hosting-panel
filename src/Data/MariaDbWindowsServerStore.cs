@@ -9,7 +9,7 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
     public async Task<IReadOnlyList<WindowsServerSummary>?> ListAsync(Guid actor, Guid session, string? tenantId = null, CancellationToken token = default)
     {
         if (tenantId is not null && !ValidId(tenantId)) throw new ArgumentException("Invalid tenant ID.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actor, session, token)) return null;
@@ -30,7 +30,7 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
     public async Task<AccountStateResult> RegisterAsync(Guid actor, Guid session, string? serverId, CancellationToken token = default)
     {
         if (!ValidId(serverId)) throw new ArgumentException("Invalid server ID.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actor, session, token)) return AccountStateResult.Forbidden;
@@ -48,7 +48,7 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
     public async Task<AccountStateResult> SetAssignmentAsync(Guid actor, Guid session, string tenantId, string serverId, bool assigned, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || !ValidId(serverId)) throw new ArgumentException("Invalid assignment.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actor, session, token)) return AccountStateResult.Forbidden;
@@ -109,23 +109,25 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
     private async Task<AccountStateResult> ChangeIdentityAsync(Guid actor, Guid session, string serverId, bool changeCertificate, string? pin, bool enabled, CancellationToken token, DateTime? notAfterUtc = null)
     {
         if (!ValidId(serverId)) throw new ArgumentException("Invalid server ID.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAsync(conn, tx, actor, session, token)) return AccountStateResult.Forbidden;
         await using var server = conn.CreateCommand();
         server.Transaction = tx;
-        server.CommandText = "SELECT enabled,agent_cert_sha256 FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";
+        server.CommandText = "SELECT enabled,agent_cert_sha256,(agent_cert_not_after_utc IS NULL OR agent_cert_not_after_utc>UTC_TIMESTAMP(6)) FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";
         server.Parameters.AddWithValue("@server", serverId);
         bool previousEnabled;
+        bool certificateTimeValid;
         string? previousPin;
         await using (var reader = await server.ExecuteReaderAsync(token))
         {
             if (!await reader.ReadAsync(token)) return AccountStateResult.NotFound;
             previousEnabled = reader.GetBoolean(0);
+            certificateTimeValid = reader.GetBoolean(2);
             previousPin = reader.IsDBNull(1) ? null : reader.GetString(1);
         }
-        if (!changeCertificate && enabled && previousPin is null) return AccountStateResult.Conflict;
+        if (!changeCertificate && enabled && (previousPin is null || !certificateTimeValid)) return AccountStateResult.Conflict;
         if (changeCertificate && string.Equals(previousPin, pin, StringComparison.Ordinal)) return AccountStateResult.Success;
         if (!changeCertificate && previousEnabled == enabled) return AccountStateResult.Success;
         if(changeCertificate && pin is not null)
@@ -171,7 +173,7 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
     public async Task<IReadOnlyList<ServerTelemetry>?> HistoryAsync(Guid actor,Guid session,string serverId,int hours,CancellationToken token=default)
     {
         if(!ValidId(serverId)||hours is <1 or >168)throw new ArgumentException("Invalid history request.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);
         await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAsync(conn,tx,actor,session,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
@@ -196,7 +198,7 @@ ORDER BY h.bucket_utc DESC LIMIT 10080";
         if(!ValidId(serverId)||!ValidId(group)||group.Length>64||maxSites is <1 or >100000||
            maxCpuPercent is <1 or >100||maxMemoryPercent is <1 or >100||minFreeDiskBytes>long.MaxValue)
             throw new ArgumentException("Invalid placement policy.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);
         await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeAsync(conn,tx,actor,session,token))return AccountStateResult.Forbidden;
         await using(var check=conn.CreateCommand())

@@ -234,6 +234,8 @@ var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
 // Optional two-VM QA transport. Remote access is restricted to telemetry, a
 // specific private address and the disposable database. No remote IIS jobs.
 var remoteAgentLab = config["ESC_PANEL_REMOTE_AGENT_LAB"] == "ISOLATED_QA_ONLY";
+var remoteAgentExecution = config["ESC_PANEL_REMOTE_AGENT_EXECUTION"] == "DISPOSABLE_VM_ONLY";
+if(remoteAgentExecution&&!remoteAgentLab)throw new InvalidOperationException("Remote execution requires the isolated two-VM QA transport.");
 IPAddress agentBind = IPAddress.Loopback;
 IPAddress? allowedAgentIp = null;
 if (remoteAgentLab)
@@ -290,7 +292,7 @@ app.Use(async (context, next) =>
     if (remoteAgentLab && context.Connection.LocalPort == 18576)
     {
         if (remote is null || !remote.Equals(allowedAgentIp) || !context.Request.IsHttps ||
-            !HttpMethods.IsPost(context.Request.Method) || context.Request.Path != "/agent/v1/telemetry")
+            !AgentRemoteAccess.Allowed(context.Request.Method,context.Request.Path.Value??"",remoteAgentExecution))
         { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
     }
     else if (remote is null || !IPAddress.IsLoopback(remote))

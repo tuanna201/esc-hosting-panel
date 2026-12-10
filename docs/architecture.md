@@ -1,11 +1,47 @@
-# Kiến trúc và giới hạn alpha
+# Architecture and development boundaries
 
-Mục tiêu: browser → API trung tâm → MariaDB jobs/audit → agent theo hệ điều hành. Hợp đồng job hiện mang tenant, server, platform, version, trạng thái và lease; chưa có Linux agent hay tích hợp member.esc.vn. Hệ thống billing tương lai cần identity riêng, quyền theo tenant, idempotency và trạng thái job bất đồng bộ.
+The browser calls the central API; MariaDB stores tenant-scoped desired state,
+work queues, sessions, public agent identities and audit. Windows Agents use
+certificate-bound mTLS to claim work for their assigned server. A queued request
+is not proof that operating-system changes succeeded.
 
-Các endpoint người dùng thử nghiệm mặc định tắt, chỉ trên loopback: đăng nhập JWT ngắn hạn, nạp vai trò/tenant từ MariaDB mỗi lần, tạo/xem job theo quyền. Các thao tác tạo job và audit cùng giao dịch; lease hết hạn không tự replay. Không có bảo vệ đăng nhập phân tán, MFA, thu hồi JWT riêng lẻ, quản lý khóa hay TLS người dùng production.
+Every authenticated write rechecks account/session/tenant authority. Agent work
+and completion recheck the enabled server, pinned certificate and certificate
+expiry. Rotation disables the server, clears current telemetry, records the old
+pin as revoked and quarantines every active lease transactionally. A new pin is
+activated explicitly. No private agent key enters the database.
 
-Kênh agent mTLS thử nghiệm chỉ cho localhost và database test cố định. Server ánh xạ SHA-256 certificate đã đăng ký sang server ID, từ chối server đã tắt và gán lease; client test không thực thi IIS. Certificate chain/EKU/pin được kiểm tra nhưng revocation chưa được triển khai. Chưa có enrollment/rotation, chính sách thu hồi, transport từ xa hay lưu khóa production.
+Automatic placement only considers tenant assignments and subscription pinning.
+Policy/health checks use current server receipt time. A locking capacity read
+under the selected server lock prevents two tenants from reserving the same
+last slot using stale snapshots. Existing uncertain jobs still consume capacity.
 
-Các bước tạo pool, thư mục NTFS và site IIS ở trạng thái dừng đã được viết, build nhưng chưa chạy trên IIS và chưa nối worker. Rollback trong bộ điều phối dựa vào bù trừ; commit không rõ kết quả, ACL đổi, thư mục không rỗng hoặc lỗi bù trừ dẫn tới kiểm tra thủ công. Chưa có journal bền vững hoặc khôi phục sau crash. Quyền tenant trên IIS và NTFS chưa được xác minh thực tế.
+Backup restore separates artifact origin from write destination. Migration
+clones reference source artifacts rather than claiming ownership of their bytes.
+The coordinator waits for target provisioning, database preparation and verified
+restore, then application review. Rollback stops a quiescent target and preserves
+source data/DNS. It never deletes the source.
 
-SQL Server có kế hoạch và adapter lab chưa được nối hoặc chạy trên SQL Server; chưa có quản lý secret hoặc rollback tự động. Installer chỉ đóng gói và có script agent lab chưa thử trên VM. Trước production cần kiểm thử IIS, SQL Server và Windows Service trên từng Windows Server mục tiêu, rà soát threat model, ACL/đường dẫn/reparse/race, nguồn danh tính, mTLS và revocation, TLS người dùng, audit bền vững, cơ chế rollback/khôi phục, backup, nâng cấp và giám sát.
+Retained reactivation proof independently checks backup artifacts and embedded
+per-file checksums against the retained tree before and after the proof. Leases
+renew during long reads, fail on conflicting services and cannot be revived after
+expiry or replayed. Proof remains separate from IIS reactivation and purge
+acceptance; no automatic physical customer purge is enabled.
+
+Health incidents and email delivery state are durable. Acknowledgement is not
+resolution. Email sending is an optional configured worker, disabled by default.
+SMTP has uncertain outcomes: expired/failed sending leases require review and
+are not silently retried.
+
+The ordinary API is loopback-only. Optional two-VM agent QA binds an explicit
+private IPv4 address, permits only an explicit peer, requires mTLS with online
+revocation, and uses the fixed disposable DB boundary. Remote telemetry remains
+the default. Remote job operations require independent disposable-VM flags on
+both sides, retain every operation's existing lab gate and deny remote physical
+backup cleanup. No user/admin API is exposed on that listener.
+
+Portable CI validates builds, pure policy logic, real MariaDB transactions and
+loopback HTTP/mTLS. It does not prove Windows service key ACLs, live IIS/FSRM,
+NTFS tenant isolation, application migration behavior, power-loss recovery, remote
+CRL availability or production upgrade safety. These are explicit acceptance
+gates; Windows Server 2022/2025 tests remain deferred.

@@ -9,7 +9,7 @@ public sealed class MariaDbAlertStore(string connectionString)
 {
     public async Task RefreshAsync(CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);
         // Serialize evaluators across API replicas, without blocking request-side fleet writes.
         await using var mutex=conn.CreateCommand();mutex.CommandText="SELECT GET_LOCK(CONCAT('esc-alert:',DATABASE()),0)";
         if(Convert.ToInt32(await mutex.ExecuteScalarAsync(token))!=1)return;
@@ -52,7 +52,7 @@ public sealed class MariaDbAlertStore(string connectionString)
 
     public async Task<IReadOnlyList<ServerAlert>?> ListAsync(Guid actor,Guid session,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbWindowsServerStore.AuthorizeAsync(conn,tx,actor,session,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText="SELECT a.alert_id,a.server_id,a.reason_codes,a.opened_utc,a.updated_utc,a.resolved_utc,a.acknowledged_utc,COALESCE(o.state,'none') FROM server_alerts a LEFT JOIN alert_email_outbox o ON o.alert_id=a.alert_id ORDER BY a.resolved_utc IS NULL DESC,a.opened_utc DESC LIMIT 200";
@@ -64,7 +64,7 @@ public sealed class MariaDbAlertStore(string connectionString)
     public async Task<AccountStateResult> AcknowledgeAsync(Guid actor,Guid session,Guid alert,CancellationToken token=default)
     {
         if(alert==Guid.Empty)throw new ArgumentException("Invalid alert.");
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbWindowsServerStore.AuthorizeAsync(conn,tx,actor,session,token))return AccountStateResult.Forbidden;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText="UPDATE server_alerts SET acknowledged_utc=UTC_TIMESTAMP(6),acknowledged_by=@actor WHERE alert_id=@id AND acknowledged_utc IS NULL";
@@ -76,7 +76,7 @@ public sealed class MariaDbAlertStore(string connectionString)
 
     public async Task<AlertEmailLease?> ClaimEmailAsync(CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         // SMTP cannot offer exactly-once delivery. Never auto resend an uncertain result.
         await using(var expire=conn.CreateCommand())
         {
@@ -101,7 +101,7 @@ public sealed class MariaDbAlertStore(string connectionString)
 
     public async Task<bool> CompleteEmailAsync(Guid alert,Guid lease,bool sent,CancellationToken token=default)
     {
-        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);await using var cmd=conn.CreateCommand();
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var cmd=conn.CreateCommand();
         cmd.CommandText="UPDATE alert_email_outbox SET state=@state,error_code=@error,sent_utc=CASE WHEN @sent THEN UTC_TIMESTAMP(6) ELSE NULL END,lease_token=NULL,lease_until_utc=NULL WHERE alert_id=@id AND state='sending' AND lease_token=@lease AND lease_until_utc>UTC_TIMESTAMP(6)";
         cmd.Parameters.AddWithValue("@state",sent?"sent":"needsAttention");cmd.Parameters.AddWithValue("@error",sent?DBNull.Value:"delivery-uncertain");cmd.Parameters.AddWithValue("@sent",sent);cmd.Parameters.AddWithValue("@id",alert.ToString("D"));cmd.Parameters.AddWithValue("@lease",lease.ToString("D"));return await cmd.ExecuteNonQueryAsync(token)==1;
     }

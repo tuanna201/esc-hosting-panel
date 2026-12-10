@@ -9,7 +9,7 @@ public sealed class MariaDbSessionStore(string connectionString)
     public async Task<bool> CreateAsync(Guid accountId, Guid sessionId, DateTime expiresUtc, CancellationToken token = default)
     {
         if (accountId == Guid.Empty || sessionId == Guid.Empty || expiresUtc.Kind != DateTimeKind.Utc || expiresUtc <= DateTime.UtcNow || expiresUtc > DateTime.UtcNow.AddMinutes(15)) return false;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "INSERT INTO panel_sessions (session_id,account_id,created_utc,expires_utc) SELECT @session,account_id,UTC_TIMESTAMP(6),@expires FROM panel_accounts WHERE account_id=@account AND enabled=1 AND @expires>UTC_TIMESTAMP(6)";
@@ -22,7 +22,7 @@ public sealed class MariaDbSessionStore(string connectionString)
     public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, CancellationToken token = default)
     {
         if (accountId == Guid.Empty || sessionId == Guid.Empty) return false;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT 1 FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6)";
@@ -34,7 +34,7 @@ public sealed class MariaDbSessionStore(string connectionString)
     public async Task<IReadOnlyList<SessionSummary>> ListActiveAsync(Guid accountId, CancellationToken token = default)
     {
         if (accountId == Guid.Empty) return Array.Empty<SessionSummary>();
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT s.session_id,s.created_utc,s.expires_utc FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) ORDER BY s.created_utc DESC,s.session_id LIMIT 100";
@@ -49,7 +49,7 @@ public sealed class MariaDbSessionStore(string connectionString)
     public async Task<bool> RevokeAsync(Guid accountId, Guid sessionId, CancellationToken token = default)
     {
         if (accountId == Guid.Empty || sessionId == Guid.Empty) return false;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@account AND session_id=@session AND revoked_utc IS NULL";

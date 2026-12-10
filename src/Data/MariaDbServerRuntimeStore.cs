@@ -9,7 +9,7 @@ public sealed class MariaDbServerRuntimeStore(string connectionString)
     public async Task<IReadOnlyList<ServerRuntimeCapability>?> ListAsync(Guid actorId, Guid sessionId, string serverId, CancellationToken token = default)
     {
         if (!ValidId(serverId)) throw new ArgumentException("Invalid server.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAdminAsync(conn, tx, actorId, sessionId, token)) return null;
@@ -28,7 +28,7 @@ public sealed class MariaDbServerRuntimeStore(string connectionString)
     public async Task<AccountStateResult> UpsertAsync(Guid actorId, Guid sessionId, string serverId, string? kind, string? version, bool enabled, CancellationToken token = default)
     {
         if (!ValidId(serverId) || !ValidRuntime(kind, version)) throw new ArgumentException("Invalid runtime.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await AuthorizeAdminAsync(conn, tx, actorId, sessionId, token)) return AccountStateResult.Forbidden;

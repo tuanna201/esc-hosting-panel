@@ -14,12 +14,14 @@ public sealed class LocalLabAgentClient : IDisposable
 {
     private readonly HttpClient http;
     private readonly bool telemetryOnly;
-    public LocalLabAgentClient(X509Certificate2 clientCertificate, X509Certificate2 trustedRoot, Uri? remoteQaEndpoint = null)
+    public LocalLabAgentClient(X509Certificate2 clientCertificate, X509Certificate2 trustedRoot, Uri? remoteQaEndpoint = null, bool allowRemoteExecution = false)
     {
         ArgumentNullException.ThrowIfNull(clientCertificate); ArgumentNullException.ThrowIfNull(trustedRoot);
         var rootConstraints = trustedRoot.Extensions.OfType<X509BasicConstraintsExtension>().ToArray();
         if (!clientCertificate.HasPrivateKey || rootConstraints.Length != 1 || !rootConstraints[0].CertificateAuthority) throw new ArgumentException("Invalid laboratory certificates.");
-        telemetryOnly = remoteQaEndpoint is not null;
+        if(allowRemoteExecution&&(remoteQaEndpoint is null||Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_EXECUTION")!="DISPOSABLE_VM_ONLY"||Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY"))
+            throw new InvalidOperationException("Remote execution requires explicit disposable-VM gates.");
+        telemetryOnly = remoteQaEndpoint is not null && !allowRemoteExecution;
         if (remoteQaEndpoint is not null &&
             (remoteQaEndpoint.Scheme != "https" || remoteQaEndpoint.Port != 18576 ||
              !string.IsNullOrEmpty(remoteQaEndpoint.UserInfo) || remoteQaEndpoint.AbsolutePath != "/" ||
@@ -35,7 +37,7 @@ public sealed class LocalLabAgentClient : IDisposable
             chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             chain.ChainPolicy.CustomTrustStore.Add(trustedRoot);
             chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
-            chain.ChainPolicy.RevocationMode = telemetryOnly ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
+            chain.ChainPolicy.RevocationMode = remoteQaEndpoint is not null ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
             chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
             chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(5);
             chain.ChainPolicy.DisableCertificateDownloads = true;
@@ -167,7 +169,7 @@ public sealed class LocalLabAgentClient : IDisposable
         }
         finally { journal?.Dispose(); }
     }
-    internal async Task<LabAgentResult> VerifyRetainedBackupOnceAsync(CancellationToken cancellationToken=default)
+    internal async Task<LabAgentResult> VerifyRetainedBackupOnceAsync(string privateRoot,CancellationToken cancellationToken=default)
     {
         if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
         if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_REACTIVATE")!="DISPOSABLE_VM_ONLY" ||
@@ -216,6 +218,7 @@ public sealed class LocalLabAgentClient : IDisposable
                 lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix);
             evidence=await RetentionBackupArtifactVerification.VerifyAsync(
                 lease.VerificationId,lease.SiteId,lease.BackupId,lease.BackupManifestSha256,
+                ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion),lease.DocumentRoot??throw new InvalidOperationException("Missing retained document root."),
                 storage,lease.Artifacts.Select(a=>new RetentionBackupArtifactVerification.Artifact(
                     a.ItemId,a.Kind,a.SizeBytes,a.Sha256,a.StorageKey)).ToArray(),work.Token);
             success=true;
@@ -606,7 +609,7 @@ public sealed class LocalLabAgentClient : IDisposable
     private sealed record LabRetentionVerificationLease(Guid VerificationId,Guid LeaseToken,Guid SiteId,
         Guid BackupId,string BackupManifestSha256,DateTime ExpiresUtc,string StorageProvider,
         string? StorageEndpoint,string? StorageRegion,string? StorageBucket,string StoragePrefix,
-        IReadOnlyList<LabRetentionVerificationArtifact> Artifacts);
+        IReadOnlyList<LabRetentionVerificationArtifact> Artifacts,Guid? SubscriptionId=null,int StorageLayoutVersion=0,string? DocumentRoot=null);
     private sealed record LabRetentionCleanupLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, DateTime ExpiresUtc);
     private sealed record LabBackupExportItem(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string Sha256, string StorageKey);
     private sealed record LabBackupExportLease(Guid OperationId, Guid LeaseToken, Guid ExportId, Guid BackupId, Guid SiteId, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupExportItem> Items, DateTime ExpiresUtc);

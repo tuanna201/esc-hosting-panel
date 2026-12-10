@@ -27,7 +27,7 @@ public sealed class MariaDbSiteServicesStore(string connectionString)
         }
         else if (contentBase64 is not null) throw new ArgumentException("Unexpected file payload.");
 
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var server = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
@@ -61,7 +61,7 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
 
     public async Task<IReadOnlyList<FileOperationSummary>?> ListFileOperationsAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
@@ -83,7 +83,7 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
     public async Task<(AccountStateResult Result, string? ResultBase64)> ReadFileOperationResultAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, Guid operationId, CancellationToken token = default)
     {
         if (operationId == Guid.Empty) throw new ArgumentException("Invalid file operation.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
@@ -110,7 +110,7 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
         if (protocol == "sftp" && listenPort is not null) throw new ArgumentException("SFTP port is server-managed.");
         if (protocol == "ftp" && (sshPublicKey is not null || listenPort is < 20000 or > 29999)) throw new ArgumentException("FTP requires a dedicated port 20000-29999.");
 
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
@@ -175,7 +175,7 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
 
     public async Task<IReadOnlyList<TransferAccessSummary>?> ListTransferAccessAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
@@ -205,7 +205,7 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         {
             if (statusCode is < 400 or > 599 || !ValidRelativePath(targetValue)) throw new ArgumentException("Invalid error page.");
         }
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
@@ -229,7 +229,7 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
 
     public async Task<IReadOnlyList<HttpRuleSummary>?> ListHttpRulesAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
@@ -253,7 +253,7 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
             actionKind is not ("httpGet" or "phpScript") || !ValidAction(actionKind, actionValue) ||
             scheduleKind is not ("hourly" or "daily" or "interval") || !ValidSchedule(scheduleKind, scheduleValue))
             throw new ArgumentException("Invalid scheduled task.");
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
@@ -284,7 +284,7 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
 
     public async Task<IReadOnlyList<ScheduledTaskSummary>?> ListScheduledTasksAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);

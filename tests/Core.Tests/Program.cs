@@ -6,6 +6,25 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Esc.Panel.Data;
 using Esc.Panel.Core;
+if(!AgentRemoteAccess.Allowed("POST","/agent/v1/telemetry",false)||AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",false)||!AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",true))throw new Exception("Remote execution gate failed.");
+foreach(var unsafePath in new[]{"/api/v1/admin/servers","/agent/v1/../api","/agent/v1/%2e%2e/api","/agent/v1//jobs","/agent/v1/backup-retention/claim"})
+    if(AgentRemoteAccess.Allowed("POST",unsafePath,true))throw new Exception("Unsafe remote route accepted.");
+Console.WriteLine("PASS remote management opt-in, route isolation and cleanup denial");
+var fileSha=new string('A',64);
+var retainedFiles=new[]{new FileContentEvidence("public/index.html",5,fileSha),new FileContentEvidence("private/config",1,fileSha)};
+var backupFiles=new[]{new FileContentEvidence("index.html",5,fileSha)};
+if(FileManifestComparison.Compare(retainedFiles,backupFiles,"public").Length!=64)throw new Exception("Manifest evidence missing.");
+void RejectFiles(IReadOnlyList<FileContentEvidence> expected)
+{
+    var rejected=false;try{FileManifestComparison.Compare(retainedFiles,expected,"public");}catch(ArgumentException){rejected=true;}catch(InvalidOperationException){rejected=true;}
+    if(!rejected)throw new Exception("Unsafe or mismatched manifest accepted.");
+}
+RejectFiles(new[]{new FileContentEvidence("index.html",6,fileSha)});
+RejectFiles(new[]{new FileContentEvidence("index.html",5,new string('B',64))});
+RejectFiles(Array.Empty<FileContentEvidence>());
+RejectFiles(new[]{new FileContentEvidence("../index.html",5,fileSha)});
+RejectFiles(new[]{new FileContentEvidence("index.html",5,fileSha),new FileContentEvidence("INDEX.HTML",5,fileSha)});
+Console.WriteLine("PASS retained/backup comparison: content, count, traversal and Windows case collisions");
 var healthNow=DateTimeOffset.UtcNow;
 var healthy=new AgentTelemetry(new("lab",healthNow,30,new(1000,700),new[]{new DiskSnapshot("C",1000,500)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")});
 var healthLimits=new PlacementLimits(false,2,500,80,80);

@@ -12,7 +12,7 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
     public async Task<string?> BeginAsync(Guid accountId, Guid sessionId, CancellationToken token = default)
     {
         if (protector is null) return null;
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await LockAccountAsync(conn, tx, accountId, token) ||
@@ -37,7 +37,7 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
 
     public async Task<IReadOnlyList<string>?> ConfirmAsync(Guid accountId, Guid sessionId, string? code, CancellationToken token = default)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await LockAccountAsync(conn, tx, accountId, token) ||
@@ -66,7 +66,7 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
     // An enabled enrollment is never bypassed when the encryption key is unavailable.
     public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default, string? recoveryCode = null)
     {
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await LockAccountAsync(conn, tx, accountId, token)) return false;
