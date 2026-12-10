@@ -28,6 +28,8 @@ jobs:
         run: dotnet build src/Agent/Agent.csproj --configuration Release -p:EnableWindowsTargeting=true
       - name: Run cross-platform Core tests
         run: dotnet run --project tests/Core.Tests/Core.Tests.csproj --configuration Release
+      - name: Build offline Plesk inspection and staging tool
+        run: dotnet build tools/PleskPreflight/PleskPreflight.csproj --configuration Release
       - name: Install frontend dependencies
         run: npm ci --prefix src/Web --no-audit --no-fund
       - name: Build frontend
