@@ -152,6 +152,59 @@ public sealed class MariaDbWindowsServerStore(string connectionString)
         return AccountStateResult.Success;
     }
 
+    public async Task<IReadOnlyList<ServerTelemetry>?> HistoryAsync(Guid actor,Guid session,string serverId,int hours,CancellationToken token=default)
+    {
+        if(!ValidId(serverId)||hours is <1 or >168)throw new ArgumentException("Invalid history request.");
+        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);
+        await using var tx=await conn.BeginTransactionAsync(token);
+        if(!await AuthorizeAsync(conn,tx,actor,session,token))return null;
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText=@"SELECT h.received_utc,h.snapshot_json FROM server_telemetry_history h
+JOIN hosting_servers s ON s.server_id=h.server_id AND s.platform='windows'
+WHERE h.server_id=@server AND h.bucket_utc>=TIMESTAMPADD(HOUR,-@hours,UTC_TIMESTAMP())
+ORDER BY h.bucket_utc DESC LIMIT 10080";
+        cmd.Parameters.AddWithValue("@server",serverId);cmd.Parameters.AddWithValue("@hours",hours);
+        var result=new List<ServerTelemetry>();
+        await using(var r=await cmd.ExecuteReaderAsync(token))
+            while(await r.ReadAsync(token))
+            {
+                var snapshot=System.Text.Json.JsonSerializer.Deserialize<Esc.Panel.Core.AgentTelemetry>(r.GetString(1),new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))
+                    ??throw new InvalidOperationException("Invalid telemetry history.");
+                result.Add(new(DateTime.SpecifyKind(r.GetDateTime(0),DateTimeKind.Utc),snapshot));
+            }
+        await tx.CommitAsync(token);result.Reverse();return result;
+    }
+
+    public async Task<AccountStateResult> SetPlacementPolicyAsync(Guid actor,Guid session,string serverId,string group,bool maintenance,int maxSites,ulong minFreeDiskBytes,int maxCpuPercent,int maxMemoryPercent,CancellationToken token=default)
+    {
+        if(!ValidId(serverId)||!ValidId(group)||group.Length>64||maxSites is <1 or >100000||
+           maxCpuPercent is <1 or >100||maxMemoryPercent is <1 or >100||minFreeDiskBytes>long.MaxValue)
+            throw new ArgumentException("Invalid placement policy.");
+        await using var conn=new MySqlConnection(connectionString);await conn.OpenAsync(token);
+        await using var tx=await conn.BeginTransactionAsync(token);
+        if(!await AuthorizeAsync(conn,tx,actor,session,token))return AccountStateResult.Forbidden;
+        await using(var check=conn.CreateCommand())
+        {
+            check.Transaction=tx;check.CommandText="SELECT server_id FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";
+            check.Parameters.AddWithValue("@server",serverId);
+            if(await check.ExecuteScalarAsync(token)is null)return AccountStateResult.NotFound;
+        }
+        await using(var cmd=conn.CreateCommand())
+        {
+            cmd.Transaction=tx;cmd.CommandText=@"INSERT INTO server_placement_policy
+(server_id,group_code,maintenance,max_sites,min_free_disk_bytes,max_cpu_percent,max_memory_percent,updated_utc)
+VALUES(@server,@group,@maintenance,@sites,@disk,@cpu,@ram,UTC_TIMESTAMP(6))
+ON DUPLICATE KEY UPDATE group_code=VALUES(group_code),maintenance=VALUES(maintenance),max_sites=VALUES(max_sites),
+min_free_disk_bytes=VALUES(min_free_disk_bytes),max_cpu_percent=VALUES(max_cpu_percent),max_memory_percent=VALUES(max_memory_percent),updated_utc=VALUES(updated_utc)";
+            cmd.Parameters.AddWithValue("@server",serverId);cmd.Parameters.AddWithValue("@group",group);
+            cmd.Parameters.AddWithValue("@maintenance",maintenance);cmd.Parameters.AddWithValue("@sites",maxSites);
+            cmd.Parameters.AddWithValue("@disk",minFreeDiskBytes);cmd.Parameters.AddWithValue("@cpu",maxCpuPercent);
+            cmd.Parameters.AddWithValue("@ram",maxMemoryPercent);await cmd.ExecuteNonQueryAsync(token);
+        }
+        await AuditAsync(conn,tx,actor,serverId,"server.placement.policy",Guid.NewGuid(),token);
+        await tx.CommitAsync(token);return AccountStateResult.Success;
+    }
+
     private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 
     private static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid actor, Guid session, CancellationToken token)
