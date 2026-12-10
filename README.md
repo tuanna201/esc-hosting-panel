@@ -2,7 +2,7 @@
 
 Development branch: `development/v0.3-windows-hosting`.
 The panel remains a lab candidate. Production deployment and physical customer
-purge require acceptance. Windows Server 2022/2025 testing is deferred.
+purge require acceptance. Windows Server 2019/2022/2025 testing is deferred.
 
 ## Current implementation
 

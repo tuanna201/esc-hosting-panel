@@ -93,7 +93,7 @@ Review `needsAttention` rather than risking duplicate messages.
 Linux CI compiles API and the Windows Agent target, runs Core tests, builds Vue
 and runs MariaDB contracts on disposable localhost databases. Fleet fixtures use
 synthetic telemetry and job results; they do not assert IIS, application or
-filesystem success. Windows Server 2022/2025 tests are deferred. Live IIS/FSRM,
+filesystem success. Windows Server 2019/2022/2025 tests are deferred. Live IIS/FSRM,
 NTFS isolation, remote service mTLS, crash recovery and SMTP delivery still require
 appropriate disposable hosts and configured credentials.
 
