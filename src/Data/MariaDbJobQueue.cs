@@ -46,6 +46,8 @@ public sealed class MariaDbJobQueue(string connectionString)
         ArgumentNullException.ThrowIfNull(request);
         if (!ValidId(request.TenantId, 128) || !ValidId(request.ActorId, 128) || !ValidId(request.ServerId, 128) || request.Platform != "windows" || !ValidId(request.IdempotencyKey, 128) || request.IdempotencyKey.Length < 8 || request.Site is null || SiteValidator.Validate(request.Site).Count != 0)
             throw new ArgumentException("Invalid provisioning request.", nameof(request));
+        var autoSelect=request.ServerId=="auto" && (websiteSession.HasValue || trustedExternalWebsite);
+        if(request.ServerId=="auto"&&!autoSelect)throw new ArgumentException("Automatic placement requires a website subscription.");
         var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { request.ActorId, request.ServerId, request.Platform, request.SubscriptionId, request.Site.Name, request.Site.Hostname, request.Site.Port }))));
         var jobId = Guid.NewGuid();
         await using var connection = new MySqlConnection(connectionString);
@@ -55,7 +57,31 @@ public sealed class MariaDbJobQueue(string connectionString)
         {
             if (authenticatedAccountId is { } accountId) await EnsureAuthorizedAsync(connection, transaction, accountId, request.TenantId, cancellationToken);
             if (websiteSession is { } sid) await EnsureSessionAsync(connection, transaction, authenticatedAccountId!.Value, sid, cancellationToken);
-            await EnsureServerAssignedAsync(connection, transaction, request, cancellationToken);
+            // Serialize reservations and idempotency within a tenant before selecting a host.
+            if(websiteSession.HasValue || trustedExternalWebsite)
+            {
+                await using var tenantLock=connection.CreateCommand();
+                tenantLock.Transaction=transaction;
+                tenantLock.CommandText="SELECT tenant_id FROM panel_tenants WHERE tenant_id=@tenant FOR UPDATE";
+                tenantLock.Parameters.AddWithValue("@tenant",request.TenantId);
+                if(await tenantLock.ExecuteScalarAsync(cancellationToken)is null)throw new AuthorizationRevokedException();
+                await using var existing=connection.CreateCommand();
+                existing.Transaction=transaction;
+                existing.CommandText=@"SELECT j.job_id,j.request_hash,j.state,w.site_id
+FROM provisioning_jobs j LEFT JOIN hosting_websites w ON w.create_job_id=j.job_id AND w.tenant_id=j.tenant_id
+WHERE j.tenant_id=@tenant AND j.idempotency_key=@key FOR UPDATE";
+                existing.Parameters.AddWithValue("@tenant",request.TenantId);
+                existing.Parameters.AddWithValue("@key",request.IdempotencyKey);
+                QueueSiteResult? previous=null;
+                await using(var rows=await existing.ExecuteReaderAsync(cancellationToken))
+                    if(await rows.ReadAsync(cancellationToken))
+                    {
+                        if(rows.IsDBNull(3)||!string.Equals(rows.GetString(1),fingerprint,StringComparison.Ordinal))throw new IdempotencyConflictException();
+                        previous=new(rows.GetGuid(0),true,rows.GetString(2));
+                    }
+                if(previous is not null){await transaction.CommitAsync(cancellationToken);return previous;}
+            }
+            if(!autoSelect)await EnsureServerAssignedAsync(connection, transaction, request, cancellationToken);
             HostingQuota? quota = null;
             if (websiteSession.HasValue || trustedExternalWebsite)
             {
@@ -63,6 +89,13 @@ public sealed class MariaDbJobQueue(string connectionString)
                 quota = await MariaDbHostingQuota.LockSubscriptionAsync(connection, transaction, request.TenantId, request.SubscriptionId.Value, cancellationToken);
                 if (quota is null) throw new SubscriptionUnavailableException();
                 if (!await MariaDbHostingQuota.CanAddWebsiteAsync(connection, transaction, quota, cancellationToken)) throw new SubscriptionQuotaExceededException();
+                if(autoSelect)
+                {
+                    var selected=await MariaDbServerPlacement.SelectAsync(connection,transaction,request.TenantId,quota.SubscriptionId,cancellationToken);
+                    if(selected is null)throw new ServerNotAssignedException();
+                    request=request with {ServerId=selected};
+                    await EnsureServerAssignedAsync(connection,transaction,request,cancellationToken);
+                }
                 // The server row is already locked by EnsureServerAssignedAsync.
                 // Explicit provisioning honors configured policies; legacy servers without a policy
                 // continue to use the existing assignment checks.
@@ -105,7 +138,7 @@ public sealed class MariaDbJobQueue(string connectionString)
             await using var retry = await connection.BeginTransactionAsync(cancellationToken);
             if (authenticatedAccountId is { } accountId) await EnsureAuthorizedAsync(connection, retry, accountId, request.TenantId, cancellationToken);
             if (websiteSession is { } sid) await EnsureSessionAsync(connection, retry, authenticatedAccountId!.Value, sid, cancellationToken);
-            await EnsureServerAssignedAsync(connection, retry, request, cancellationToken);
+            if(!autoSelect && !websiteSession.HasValue && !trustedExternalWebsite)await EnsureServerAssignedAsync(connection, retry, request, cancellationToken);
             await using var lookup = connection.CreateCommand();
             lookup.Transaction = retry;
             lookup.CommandText = "SELECT job_id, request_hash, state FROM provisioning_jobs WHERE tenant_id=@tenant AND idempotency_key=@key";
