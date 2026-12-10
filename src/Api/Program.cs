@@ -231,20 +231,26 @@ if (experimentalAuth)
     recovery = new MariaDbJobRecoveryStore(db);
 }
 var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
-// Optional two-VM QA transport. Remote access is restricted to telemetry, a
-// specific private address and the disposable database. No remote IIS jobs.
+// Optional isolated multi-VM QA transport. Telemetry is the default; operations
+// require a separate disposable-VM flag, explicit private peers and lab mTLS.
 var remoteAgentLab = config["ESC_PANEL_REMOTE_AGENT_LAB"] == "ISOLATED_QA_ONLY";
 var remoteAgentExecution = config["ESC_PANEL_REMOTE_AGENT_EXECUTION"] == "DISPOSABLE_VM_ONLY";
 if(remoteAgentExecution&&!remoteAgentLab)throw new InvalidOperationException("Remote execution requires the isolated two-VM QA transport.");
 IPAddress agentBind = IPAddress.Loopback;
-IPAddress? allowedAgentIp = null;
+var allowedAgentIps = new HashSet<IPAddress>();
 if (remoteAgentLab)
 {
-    if (!agentMtls || !IPAddress.TryParse(config["ESC_PANEL_AGENT_BIND_IP"], out var bindIp) || !PrivateIpv4(bindIp) ||
-        !IPAddress.TryParse(config["ESC_PANEL_AGENT_ALLOWED_IP"], out var peerIp) || !PrivateIpv4(peerIp) || bindIp.Equals(peerIp))
-        throw new InvalidOperationException("Remote QA requires distinct explicit private IPv4 addresses and lab mTLS.");
+    if (!agentMtls || !IPAddress.TryParse(config["ESC_PANEL_AGENT_BIND_IP"], out var bindIp) || !PrivateIpv4(bindIp))
+        throw new InvalidOperationException("Remote QA requires an explicit private bind address and lab mTLS.");
+    var singlePeer=config["ESC_PANEL_AGENT_ALLOWED_IP"];
+    var peerList=config["ESC_PANEL_AGENT_ALLOWED_IPS"];
+    if(!string.IsNullOrWhiteSpace(singlePeer)&&!string.IsNullOrWhiteSpace(peerList))throw new InvalidOperationException("Conflicting remote peer configuration.");
+    var peers=(peerList??singlePeer??"").Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
+    if(peers.Length is <1 or >32)throw new InvalidOperationException("Remote QA requires 1 to 32 explicit private peers.");
+    foreach(var peer in peers)
+        if(!IPAddress.TryParse(peer,out var ip)||!PrivateIpv4(ip)||bindIp.Equals(ip)||!allowedAgentIps.Add(ip))
+            throw new InvalidOperationException("Invalid or duplicate remote QA peer.");
     agentBind = bindIp;
-    allowedAgentIp = peerIp;
 }
 MariaDbAgentStore? agents = null;
 MariaDbJobLeases? leases = null;
@@ -291,7 +297,7 @@ app.Use(async (context, next) =>
     if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
     if (remoteAgentLab && context.Connection.LocalPort == 18576)
     {
-        if (remote is null || !remote.Equals(allowedAgentIp) || !context.Request.IsHttps ||
+        if (remote is null || !allowedAgentIps.Contains(remote) || !context.Request.IsHttps ||
             !AgentRemoteAccess.Allowed(context.Request.Method,context.Request.Path.Value??"",remoteAgentExecution))
         { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
     }

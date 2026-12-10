@@ -52,8 +52,11 @@ internal static class MariaDbAgentQuarantine
                 if(queue.Table=="hosting_backup_operations")
                 {
                     await using var parent=conn.CreateCommand();parent.Transaction=tx;
-                    parent.CommandText="UPDATE hosting_backup_sets b JOIN hosting_backup_operations o ON o.backup_id=b.backup_id SET b.state='needsAttention' WHERE o.operation_id=@id AND o.operation_kind='create'";
+                    parent.CommandText="UPDATE hosting_backup_sets b JOIN hosting_backup_operations o ON o.backup_id=b.backup_id SET b.state='needsAttention' WHERE o.operation_id=@id AND o.operation_kind IN ('create','cleanup')";
                     parent.Parameters.AddWithValue("@id",id);await parent.ExecuteNonQueryAsync(token);
+                    await using var export=conn.CreateCommand();export.Transaction=tx;
+                    export.CommandText="UPDATE hosting_backup_exports SET state='needsAttention',error_code=@error WHERE operation_id=@id";
+                    export.Parameters.AddWithValue("@id",id);export.Parameters.AddWithValue("@error",expiredOnly?"lease-expired":"agent-identity-changed");await export.ExecuteNonQueryAsync(token);
                 }
                 await using var audit=conn.CreateCommand();audit.Transaction=tx;
                 audit.CommandText="INSERT INTO audit_events(event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES(@event,UTC_TIMESTAMP(6),@actor,@action,@target,'success',@id)";

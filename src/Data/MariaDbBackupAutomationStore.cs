@@ -119,9 +119,8 @@ VALUES(@backup,@site,@actor,@scope,@provider,@endpoint,@region,@bucket,@prefix,'
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
-        await using(var recover=conn.CreateCommand()){recover.Transaction=tx;recover.CommandText=@"UPDATE hosting_backup_operations o JOIN hosting_backup_sets b ON b.backup_id=o.backup_id JOIN hosting_websites w ON w.site_id=b.site_id
-SET o.state='succeeded',o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=UTC_TIMESTAMP(6),o.error_code='cleanup-lease-expired',b.state='ready'
-WHERE o.operation_kind='cleanup' AND o.state='leased' AND o.lease_until_utc<=UTC_TIMESTAMP(6) AND w.server_id=@server";recover.Parameters.AddWithValue("@server",identity.ServerId);await recover.ExecuteNonQueryAsync(token);}
+        // Never automatically replay expired work; admin recovery quarantines it.
+
         Guid backupId,siteId;string provider,prefix;string? endpoint,region,bucket;
         await using(var select=conn.CreateCommand()){select.Transaction=tx;select.CommandText=@"SELECT b.backup_id,b.site_id,b.storage_provider,b.storage_endpoint,b.storage_region,b.storage_bucket,b.storage_prefix
 FROM hosting_backup_sets b JOIN hosting_websites w ON w.site_id=b.site_id AND w.server_id=@server
@@ -141,7 +140,7 @@ ORDER BY b.retention_until_utc,b.backup_id LIMIT 1 FOR UPDATE SKIP LOCKED";selec
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
         await using var update=conn.CreateCommand();update.Transaction=tx;update.CommandText=@"UPDATE hosting_backup_operations o JOIN hosting_backup_sets b ON b.backup_id=o.backup_id JOIN hosting_websites w ON w.site_id=b.site_id
 SET o.state=@opState,o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=UTC_TIMESTAMP(6),o.error_code=@error,b.state=@backupState
-WHERE o.operation_id=@op AND o.operation_kind='cleanup' AND o.state='leased' AND o.lease_token=@lease AND w.server_id=@server";
+WHERE o.operation_id=@op AND o.operation_kind='cleanup' AND o.state='leased' AND o.lease_token=@lease AND o.lease_until_utc>UTC_TIMESTAMP(6) AND w.server_id=@server";
         update.Parameters.AddWithValue("@opState",success?"succeeded":"needsAttention");update.Parameters.AddWithValue("@backupState",success?"deleted":"needsAttention");update.Parameters.AddWithValue("@error",(object?)errorCode??DBNull.Value);update.Parameters.AddWithValue("@op",operationId.ToString("D"));update.Parameters.AddWithValue("@lease",leaseToken.ToString("D"));update.Parameters.AddWithValue("@server",identity.ServerId);if(await update.ExecuteNonQueryAsync(token)!=1)return false;await tx.CommitAsync(token);return true;
     }
 
@@ -165,9 +164,8 @@ WHERE o.operation_id=@op AND o.operation_kind='cleanup' AND o.state='leased' AND
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
-        await using(var recover=conn.CreateCommand()){recover.Transaction=tx;recover.CommandText=@"UPDATE hosting_backup_operations o JOIN hosting_backup_exports e ON e.operation_id=o.operation_id JOIN hosting_websites w ON w.site_id=e.site_id
-SET o.state='queued',o.lease_token=NULL,o.lease_until_utc=NULL,o.error_code=NULL,e.state='queued',e.error_code='export-lease-recovered'
-WHERE o.operation_kind='export' AND o.state='leased' AND o.lease_until_utc<=UTC_TIMESTAMP(6) AND w.server_id=@server AND e.expires_utc>UTC_TIMESTAMP(6)";recover.Parameters.AddWithValue("@server",identity.ServerId);await recover.ExecuteNonQueryAsync(token);}
+        // Never automatically replay expired work; admin recovery quarantines it.
+
         Guid operationId,exportId,backupId,siteId;string manifest,provider,prefix;string? endpoint,region,bucket;
         await using(var select=conn.CreateCommand()){select.Transaction=tx;select.CommandText=@"SELECT o.operation_id,e.export_id,b.backup_id,b.site_id,b.manifest_sha256,b.storage_provider,b.storage_endpoint,b.storage_region,b.storage_bucket,b.storage_prefix
 FROM hosting_backup_operations o JOIN hosting_backup_exports e ON e.operation_id=o.operation_id AND e.state='queued'
@@ -195,7 +193,7 @@ WHERE e.export_id=@export AND e.state='building' AND o.operation_id=@op AND o.st
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"UPDATE hosting_backup_exports e JOIN hosting_backup_operations o ON o.operation_id=e.operation_id JOIN hosting_websites w ON w.site_id=e.site_id
 SET e.state='needsAttention',e.error_code=@error,o.state='needsAttention',o.error_code=@error,o.lease_token=NULL,o.lease_until_utc=NULL
-WHERE e.export_id=@export AND o.operation_id=@op AND o.state='leased' AND o.lease_token=@lease AND w.server_id=@server";
+WHERE e.export_id=@export AND o.operation_id=@op AND o.state='leased' AND o.lease_token=@lease AND o.lease_until_utc>UTC_TIMESTAMP(6) AND w.server_id=@server";
         cmd.Parameters.AddWithValue("@error",errorCode);cmd.Parameters.AddWithValue("@export",exportId.ToString("D"));cmd.Parameters.AddWithValue("@op",operationId.ToString("D"));cmd.Parameters.AddWithValue("@lease",leaseToken.ToString("D"));cmd.Parameters.AddWithValue("@server",identity.ServerId);if(await cmd.ExecuteNonQueryAsync(token)!=1)return false;await tx.CommitAsync(token);return true;
     }
 
@@ -205,7 +203,7 @@ WHERE e.export_id=@export AND o.operation_id=@op AND o.state='leased' AND o.leas
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return false;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"UPDATE hosting_backup_exports e JOIN hosting_backup_operations o ON o.operation_id=e.operation_id JOIN hosting_websites w ON w.site_id=e.site_id
 SET e.state='ready',e.size_bytes=@size,e.sha256=@sha,o.state='succeeded',o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=UTC_TIMESTAMP(6)
-WHERE e.export_id=@export AND o.operation_id=@op AND o.state='leased' AND o.lease_token=@lease AND w.server_id=@server";
+WHERE e.export_id=@export AND o.operation_id=@op AND o.state='leased' AND o.lease_token=@lease AND o.lease_until_utc>UTC_TIMESTAMP(6) AND w.server_id=@server";
         cmd.Parameters.AddWithValue("@size",size);cmd.Parameters.AddWithValue("@sha",sha256);cmd.Parameters.AddWithValue("@export",exportId.ToString("D"));cmd.Parameters.AddWithValue("@op",operationId.ToString("D"));cmd.Parameters.AddWithValue("@lease",leaseToken.ToString("D"));cmd.Parameters.AddWithValue("@server",identity.ServerId);if(await cmd.ExecuteNonQueryAsync(token)!=1)return false;await tx.CommitAsync(token);return true;
     }
 

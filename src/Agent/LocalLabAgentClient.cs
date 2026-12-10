@@ -9,7 +9,7 @@ namespace Esc.Panel.Agent;
 public enum LabAgentResult { NoJobs, NeedsAttention, Succeeded }
 internal sealed record UsageCollectionResult(int Reported,int Failed);
 internal sealed record FsrmReconcileResult(int Configured,int Failed);
-// Local test transport only; IIS execution requires explicit disposable-VM gates.
+// Laboratory transport; IIS execution requires explicit disposable-VM gates.
 public sealed class LocalLabAgentClient : IDisposable
 {
     private readonly HttpClient http;

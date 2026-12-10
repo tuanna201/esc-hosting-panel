@@ -109,3 +109,16 @@ part of the local build bundle.
 All panel connections explicitly use `GuidFormat=None` so textual CHAR(36) IDs
 remain strings with MySqlConnector 3. This preserves existing store contracts
 including scalar results, rather than relying on connector default conversions.
+
+## Remote peer allowlist and abandoned backup operations
+
+`ESC_PANEL_AGENT_ALLOWED_IPS` accepts 1–32 distinct private IPv4 peers (comma
+separated); `ESC_PANEL_AGENT_ALLOWED_IP` remains the single-peer compatibility
+option. Configure one or the other, and never include the bind address. The
+agent listener still rejects every user/admin route.
+
+Expired cleanup/export leases are never marked successful or automatically
+requeued by polling. The audited admin recovery endpoint quarantines them,
+including backup/export parent state. Completion and upload finalization reject
+expired tokens, even after a transfer started. No physical deletion is performed
+by the regression fixtures.

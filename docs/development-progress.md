@@ -33,7 +33,14 @@ separate states.
   email uncertainty/replay and actual TLS certificate rotation.
 - MySqlConnector 3 text/GUID mapping and reader lifetime bugs were found through
   those tests and corrected in the panel connection/read paths.
-- Latest GitHub matrix result is pending until the implementation commit runs.
+- Implementation commit `f90b5f3a3325dfec9369ae9ae61e78b821ff2687` passed
+  GitHub build run [48440858677](https://github.com/tuanna201/esc-hosting-panel/actions/runs/48440858677)
+  and database/HTTP matrix run [48440858672](https://github.com/tuanna201/esc-hosting-panel/actions/runs/48440858672)
+  on MariaDB 10.11 and 11.8. All three job logs were inspected.
+- Follow-up regression checks also cover expired physical-cleanup/export leases:
+  no automatic replay, no expired success report, and parent-state quarantine.
+  Private remote-peer allowlists now support multiple lab agents. Final follow-up
+  CI must pass before considering its implementation validated.
 
 ## Outstanding acceptance gates
 

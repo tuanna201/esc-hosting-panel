@@ -185,4 +185,19 @@ Assert(await recovery.QuarantineExpiredAsync(customer,customerSession)is null,"C
 Assert((await recovery.QuarantineExpiredAsync(admin,session))!.Recovered>=1,"Expired work not quarantined.");
 Assert((await recovery.QuarantineExpiredAsync(admin,session))!.Recovered==0,"Lease recovery not idempotent.");
 Console.WriteLine("PASS certificate expiration and expired job recovery authorization/idempotency");
+var cleanupBackup=Guid.NewGuid();var cleanupOp=Guid.NewGuid();var exportBackup=Guid.NewGuid();var exportOp=Guid.NewGuid();var exportId=Guid.NewGuid();var expiredToken=Guid.NewGuid();
+foreach(var (backupId,operation,kind,state) in new[]{(cleanupBackup,cleanupOp,"cleanup","deleting"),(exportBackup,exportOp,"export","ready")})
+    await Sql("INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,state,created_utc,retention_until_utc,manifest_sha256) VALUES(@b,@s,@a,'files',@state,UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 7 DAY),@sha); INSERT INTO hosting_backup_operations(operation_id,backup_id,site_id,actor_id,operation_kind,state,created_utc,lease_token,lease_until_utc) VALUES(@op,@b,@s,@a,@kind,'leased',UTC_TIMESTAMP(6),@lease,DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 MINUTE))",("@b",backupId.ToString("D")),("@s",target.ToString("D")),("@a",admin.ToString("D")),("@state",state),("@sha",new string('A',64)),("@op",operation.ToString("D")),("@kind",kind),("@lease",expiredToken.ToString("D")));
+await Sql("INSERT INTO hosting_backup_exports(export_id,backup_id,site_id,operation_id,requested_by,state,created_utc,expires_utc) VALUES(@id,@b,@s,@op,@a,'building',UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 2 HOUR))",("@id",exportId.ToString("D")),("@b",exportBackup.ToString("D")),("@s",target.ToString("D")),("@op",exportOp.ToString("D")),("@a",admin.ToString("D")));
+Assert(await automation.TryClaimRetentionCleanupAuthenticatedAsync(identity)is null,"Expired cleanup automatically replayed.");
+Assert(await automation.TryClaimExportAuthenticatedAsync(identity)is null,"Expired export automatically replayed.");
+Assert(!await automation.CompleteRetentionCleanupAuthenticatedAsync(identity,cleanupOp,expiredToken,true,null),"Expired physical cleanup reported success.");
+Assert(!await automation.CompleteExportUploadAuthenticatedAsync(identity,exportOp,expiredToken,exportId,1,new string('A',64)),"Expired export upload completed.");
+Assert((await recovery.QuarantineExpiredAsync(admin,session))!.Recovered==2,"Cleanup/export recovery missing.");
+await using(var state=conn.CreateCommand())
+{
+    state.CommandText="SELECT state FROM hosting_backup_exports WHERE export_id=@id";state.Parameters.AddWithValue("@id",exportId.ToString("D"));Assert((string?)await state.ExecuteScalarAsync()=="needsAttention","Export parent state not quarantined.");
+    state.CommandText="SELECT state FROM hosting_backup_sets WHERE backup_id=@b";state.Parameters.Clear();state.Parameters.AddWithValue("@b",cleanupBackup.ToString("D"));Assert((string?)await state.ExecuteScalarAsync()=="needsAttention","Cleanup parent state not quarantined.");
+}
+Console.WriteLine("PASS expired cleanup/export completion denial, no automatic replay and parent-state quarantine (no physical deletion)");
 return 0;
