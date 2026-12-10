@@ -21,6 +21,22 @@ metadata and files outside configured inspection bounds. It does not extract
 content, validate Plesk's schema, or claim that a backup is restorable. The
 archive hash is the starting evidence for later transfer verification.
 
+For an export whose website ZIP and SQL Server BAK are direct ZIP entries,
+an operator may stage those two explicitly selected entries offline:
+
+```text
+dotnet run --project tools/PleskPreflight -- stage export.zip EXPORT_SHA256 exact/path/site.zip exact/path/database.bak new-stage-directory
+```
+
+The output contains `website.zip`, `database.bak` and a JSON receipt on stdout
+with the two SHA-256 hashes. The destination must not already exist; a failed
+copy leaves its partial directory for investigation. The website ZIP is checked
+for traversal, case-insensitive duplicates and unsafe link entries. This
+manual handoff does not validate Plesk object ownership, select a document root,
+parse IIS settings, verify a SQL Server backup, provision a target, import SSL,
+or publish artifacts into ESC storage. Plesk versions may package SQL backups
+inside other archives, so a missing direct BAK entry must stop this operation.
+
 ## Required importer behavior before a migration can be queued
 
 1. Bind exactly one selected Plesk subscription/domain and its source export

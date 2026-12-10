@@ -4,8 +4,36 @@ using Microsoft.IdentityModel.Tokens;
 using Microsoft.AspNetCore.Identity;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.IO.Compression;
 using Esc.Panel.Data;
 using Esc.Panel.Core;
+// Offline Plesk handoff: only explicitly selected ZIP/BAK bytes may be staged.
+var pleskTestRoot=Path.Combine(Path.GetTempPath(),"esc-plesk-test-"+Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(pleskTestRoot);
+try
+{
+    var nestedBytes=new MemoryStream();
+    using(var inner=new ZipArchive(nestedBytes,ZipArchiveMode.Create,true))
+    { using var writer=new StreamWriter(inner.CreateEntry("index.html").Open());writer.Write("test site"); }
+    var export=Path.Combine(pleskTestRoot,"export.zip");
+    using(var outer=new ZipArchive(File.Create(export),ZipArchiveMode.Create))
+    {
+        using(var xml=new StreamWriter(outer.CreateEntry("domains/test.invalid/info.xml").Open()))xml.Write("<backup/>");
+        using(var site=outer.CreateEntry("domains/test.invalid/site.zip").Open())site.Write(nestedBytes.ToArray());
+        using(var bak=outer.CreateEntry("domains/test.invalid/database.bak").Open())bak.Write(new byte[]{1,2,3,4});
+    }
+    var inspected=PleskArchivePreflight.Inspect(export);
+    var stage=Path.Combine(pleskTestRoot,"stage");
+    var result=PleskStagingPlan.Stage(export,inspected.Sha256,"domains/test.invalid/site.zip","domains/test.invalid/database.bak",stage);
+    if(result.SqlServerBackup.Bytes!=4 || result.WebsiteFiles.Bytes!=nestedBytes.Length ||
+        result.WebsiteFiles.Sha256!=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(stage,"website.zip")))))
+        throw new Exception("Plesk staging checksum mismatch.");
+    try { PleskStagingPlan.Stage(export,new string('0',64),"domains/test.invalid/site.zip","domains/test.invalid/database.bak",Path.Combine(pleskTestRoot,"bad"));throw new Exception("Changed Plesk export accepted."); }
+    catch(InvalidDataException) { }
+    if(Directory.Exists(Path.Combine(pleskTestRoot,"bad")))throw new Exception("Bad export created staging files.");
+    Console.WriteLine("PASS Plesk explicit staging, byte hashes and changed-export rejection (no SQL/IIS writes)");
+}
+finally { Directory.Delete(pleskTestRoot,true); }
 if(!AgentRemoteAccess.Allowed("POST","/agent/v1/telemetry",false)||AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",false)||!AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",true))throw new Exception("Remote execution gate failed.");
 foreach(var unsafePath in new[]{"/api/v1/admin/servers","/agent/v1/../api","/agent/v1/%2e%2e/api","/agent/v1//jobs","/agent/v1/backup-retention/claim"})
     if(AgentRemoteAccess.Allowed("POST",unsafePath,true))throw new Exception("Unsafe remote route accepted.");
