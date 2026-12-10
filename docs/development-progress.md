@@ -17,6 +17,7 @@ separate states.
 | v0.5.5 migration | Correct source artifact namespace, restore staging, explicit application verification and source-preserving rollback Stop; DB state-machine tests | Single-host staging and rollback on Windows Server 2016; cross-host migration requires a second connected lab host |
 | v0.5.6 alerts / email | Durable incident/ack/resolution, recurrence, outbox, optional STARTTLS worker and UI; DB lease/replay tests | Configured lab SMTP delivery. No email was sent by tests |
 | v0.5.7 integration | Core + MariaDB + two-agent HTTP/mTLS CI, MariaDB 10.11/11.8 matrix | Live Windows Server 2016 acceptance; multi-server acceptance requires a second host and remains pending |
+| Plesk Windows import | ZIP/XML preflight and explicit offline website ZIP / SQL Server BAK staging with SHA-256; Core tests reject changed export | Real Plesk sample/schema, application mapping, ESC artifact ingestion, SQL Server restore, SSL reissue and Windows lab rollback are pending. Email/DNS excluded |
 
 ## Evidence recorded in this session
 
@@ -66,5 +67,7 @@ separate states.
 - [ ] Live backup/restore checksums, retained-tree proof, migration staging,
       application verification, source-preserving rollback and crash recovery.
 - [ ] Optional lab SMTP delivery with externally supplied credentials.
+- [ ] Plesk Windows test export: inspect metadata, map site and SQL Server database,
+      validate staging hashes, SSL and rollback on a disposable Win2016 host.
 - [ ] Separate acceptance before production or any physical customer purge.
 - [ ] Second host and Windows Server 2019/2022/2025 tests: deferred by user request.
