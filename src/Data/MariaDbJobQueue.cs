@@ -63,6 +63,11 @@ public sealed class MariaDbJobQueue(string connectionString)
                 quota = await MariaDbHostingQuota.LockSubscriptionAsync(connection, transaction, request.TenantId, request.SubscriptionId.Value, cancellationToken);
                 if (quota is null) throw new SubscriptionUnavailableException();
                 if (!await MariaDbHostingQuota.CanAddWebsiteAsync(connection, transaction, quota, cancellationToken)) throw new SubscriptionQuotaExceededException();
+                // The server row is already locked by EnsureServerAssignedAsync.
+                // Explicit provisioning honors configured policies; legacy servers without a policy
+                // continue to use the existing assignment checks.
+                if (!await MariaDbServerPlacement.EligibleAsync(connection, transaction, request.ServerId, false, cancellationToken))
+                    throw new ServerNotAssignedException();
                 await BindSubscriptionServerAsync(connection, transaction, quota.SubscriptionId, request.ServerId, cancellationToken);
             }
             await using var job = connection.CreateCommand();
