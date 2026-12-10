@@ -96,10 +96,17 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
         return ChangeIdentityAsync(actor, session, serverId, true, pin, false, token);
     }
 
+    public Task<AccountStateResult> SetValidatedCertificateAsync(Guid actor,Guid session,string serverId,string pin,DateTime notAfterUtc,CancellationToken token=default)
+    {
+        if(notAfterUtc.Kind!=DateTimeKind.Utc || notAfterUtc<=DateTime.UtcNow || pin.Length!=64 || pin.Any(c=>!char.IsAsciiHexDigit(c)) || pin!=pin.ToUpperInvariant())
+            throw new ArgumentException("Invalid public certificate metadata.");
+        return ChangeIdentityAsync(actor,session,serverId,true,pin,false,token,notAfterUtc);
+    }
+
     public Task<AccountStateResult> SetEnabledAsync(Guid actor, Guid session, string serverId, bool enabled, CancellationToken token = default)
         => ChangeIdentityAsync(actor, session, serverId, false, null, enabled, token);
 
-    private async Task<AccountStateResult> ChangeIdentityAsync(Guid actor, Guid session, string serverId, bool changeCertificate, string? pin, bool enabled, CancellationToken token)
+    private async Task<AccountStateResult> ChangeIdentityAsync(Guid actor, Guid session, string serverId, bool changeCertificate, string? pin, bool enabled, CancellationToken token, DateTime? notAfterUtc = null)
     {
         if (!ValidId(serverId)) throw new ArgumentException("Invalid server ID.");
         await using var conn = new MySqlConnection(connectionString);
@@ -121,13 +128,27 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
         if (!changeCertificate && enabled && previousPin is null) return AccountStateResult.Conflict;
         if (changeCertificate && string.Equals(previousPin, pin, StringComparison.Ordinal)) return AccountStateResult.Success;
         if (!changeCertificate && previousEnabled == enabled) return AccountStateResult.Success;
+        if(changeCertificate && pin is not null)
+        {
+            await using var revoked=conn.CreateCommand();revoked.Transaction=tx;
+            revoked.CommandText="SELECT certificate_sha256 FROM revoked_agent_certificates WHERE certificate_sha256=@pin";
+            revoked.Parameters.AddWithValue("@pin",pin);
+            if(await revoked.ExecuteScalarAsync(token)is not null)return AccountStateResult.Conflict;
+        }
+        if(changeCertificate && previousPin is not null)
+        {
+            await using var revoke=conn.CreateCommand();revoke.Transaction=tx;
+            revoke.CommandText="INSERT INTO revoked_agent_certificates(certificate_sha256,server_id,revoked_utc,revoked_by) VALUES(@pin,@server,UTC_TIMESTAMP(6),@actor)";
+            revoke.Parameters.AddWithValue("@pin",previousPin);revoke.Parameters.AddWithValue("@server",serverId);revoke.Parameters.AddWithValue("@actor",actor.ToString("D"));
+            await revoke.ExecuteNonQueryAsync(token);
+        }
         await using var update = conn.CreateCommand();
         update.Transaction = tx;
         update.CommandText = changeCertificate
-            ? "UPDATE hosting_servers SET agent_cert_sha256=@pin,enabled=0 WHERE server_id=@server"
+            ? "UPDATE hosting_servers SET agent_cert_sha256=@pin,agent_cert_not_after_utc=@expiry,enabled=0 WHERE server_id=@server"
             : "UPDATE hosting_servers SET enabled=@enabled WHERE server_id=@server";
         update.Parameters.AddWithValue("@server", serverId);
-        if (changeCertificate) update.Parameters.AddWithValue("@pin", (object?)pin ?? DBNull.Value);
+        if (changeCertificate) { update.Parameters.AddWithValue("@pin", (object?)pin ?? DBNull.Value); update.Parameters.AddWithValue("@expiry",(object?)notAfterUtc??DBNull.Value); }
         else update.Parameters.AddWithValue("@enabled", enabled);
         try { await update.ExecuteNonQueryAsync(token); }
         catch (MySqlException ex) when (ex.Number == 1062) { return AccountStateResult.Conflict; }
@@ -138,13 +159,8 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
             telemetry.CommandText = "DELETE FROM server_telemetry WHERE server_id=@server";
             telemetry.Parameters.AddWithValue("@server", serverId);
             await telemetry.ExecuteNonQueryAsync(token);
-            // A leased job might already have modified IIS. Never automatically
-            // retry it after identity changes; require reconciliation.
-            await using var jobs = conn.CreateCommand();
-            jobs.Transaction = tx;
-            jobs.CommandText = "UPDATE provisioning_jobs SET state='needsAttention',lease_token=NULL,lease_until_utc=NULL WHERE server_id=@server AND state='leased'";
-            jobs.Parameters.AddWithValue("@server", serverId);
-            await jobs.ExecuteNonQueryAsync(token);
+            // Quarantine every leased queue before a replacement identity can be enabled.
+            await MariaDbAgentQuarantine.QuarantineAsync(conn,tx,actor,serverId,false,token);
         }
         var action = changeCertificate ? (pin is null ? "server.certificate.revoke" : "server.certificate.assign") : (enabled ? "server.enable" : "server.disable");
         await AuditAsync(conn, tx, actor, serverId, action, Guid.NewGuid(), token);
@@ -207,7 +223,7 @@ min_free_disk_bytes=VALUES(min_free_disk_bytes),max_cpu_percent=VALUES(max_cpu_p
 
     private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 
-    private static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid actor, Guid session, CancellationToken token)
+    internal static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid actor, Guid session, CancellationToken token)
     {
         if (actor == Guid.Empty || session == Guid.Empty) return false;
         await using var account = conn.CreateCommand();
@@ -223,7 +239,7 @@ min_free_disk_bytes=VALUES(min_free_disk_bytes),max_cpu_percent=VALUES(max_cpu_p
         return await active.ExecuteScalarAsync(token) is not null;
     }
 
-    private static async Task AuditAsync(MySqlConnection conn, MySqlTransaction tx, Guid actor, string target, string action, Guid correlation, CancellationToken token)
+    internal static async Task AuditAsync(MySqlConnection conn, MySqlTransaction tx, Guid actor, string target, string action, Guid correlation, CancellationToken token)
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;

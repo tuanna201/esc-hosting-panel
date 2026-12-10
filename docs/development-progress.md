@@ -13,15 +13,15 @@ release and customer data deletion require acceptance. Windows Server 2022 and
 | v0.5.1 monitoring history / health | Seven-day minute samples, admin history API, fleet health reasons and monitoring UI. Build/core validation recorded below. |
 | v0.5.2 groups / maintenance / capacity | Opt-in group policies, admin policy editor, reservation counts include queued and uncertain jobs. Maintenance pauses new reservations; existing hosting continues. |
 | v0.5.3 automatic selection | `serverId=auto`, assigned servers only, subscription pinning, locked capacity recheck, idempotent retry. UI supports automatic selection. Multi-server DB tests pending. |
-| v0.5.4 enrollment / rotation / remote | Existing admin public certificate registration/revocation and remote lab gates. Review all queue invalidation paths and test rotation/revocation before release. |
+| v0.5.4 enrollment / rotation / remote | Existing admin public certificate registration/revocation and remote lab gates. Certificate expiry metadata, permanent revoked-pin registry and transactional quarantine across all eight leased queues added. Disposable MariaDB integration tests added; live remote Windows service validation pending. |
 | v0.5.5 migration | Existing backup-based target provisioning/database mapping/restore. Explicit target verification and source-preserving rollback acceptance pending. No DNS cutover or source removal is authorized. |
-| v0.5.6 alerts / email | Pending durable alert center, acknowledgement and optional SMTP delivery. |
-| v0.5.7 integration | Pending dedicated Linux/MariaDB multi-server CI coverage. Live Windows service/IIS/FSRM testing remains separate. |
+| v0.5.6 alerts / email | Durable server health alerts, acknowledgement, deduplicated outbox, optional TLS SMTP worker and admin UI implemented. Sending is off by default. Uncertain SMTP results require review and are never auto-replayed. |
+| v0.5.7 integration | Dedicated Linux/MariaDB CI added for multi-server selection, concurrency, RBAC, rotation, queue quarantine and alert deduplication. CI result pending. Live Windows service/IIS/FSRM testing remains separate. |
 
 ## Evidence — fleet health and UI
 
 - Frontend dependency installation and Vite release build passed locally.
-- API/Agent/Core validation and GitHub CI will be recorded after execution.
+- API/Core tests and frontend build passed locally. GitHub run 48437687346 passed API/Agent compilation, Core tests and frontend build. Logs inspected.
 - Health calculation rejects stale/future receipt times, missing metrics, stopped
   IIS services, maintenance and exhausted configured capacity. The same evaluator
   is used by automatic placement and the admin fleet view.

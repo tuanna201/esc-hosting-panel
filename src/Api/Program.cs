@@ -26,6 +26,7 @@ MariaDbAccountStore? accounts = null;
 MariaDbAccountAdminStore? accountAdmin = null;
 MariaDbTenantAdminStore? tenantAdmin = null;
 MariaDbWindowsServerStore? windowsServers = null;
+MariaDbAlertStore? alerts = null;
 MariaDbLoginLimiter? loginLimiter = null;
 MariaDbPrincipalStore? principals = null;
 MariaDbAuditStore? audit = null;
@@ -171,6 +172,24 @@ if (experimentalAuth)
     accounts = new MariaDbAccountStore(db);
     accountAdmin = new MariaDbAccountAdminStore(db);
     tenantAdmin = new MariaDbTenantAdminStore(db);
+    alerts = new MariaDbAlertStore(db);
+    if(config["ESC_PANEL_ALERT_CENTER"]=="1")
+    {
+        AlertSmtpOptions? smtp=null;
+        if(config["ESC_PANEL_ALERT_EMAIL"]=="1")
+        {
+            var host=config["ESC_PANEL_ALERT_SMTP_HOST"];
+            if(string.IsNullOrWhiteSpace(host)||!int.TryParse(config["ESC_PANEL_ALERT_SMTP_PORT"]??"587",out var smtpPort)||smtpPort is <1 or >65535)
+                throw new InvalidOperationException("Invalid alert SMTP configuration.");
+            var from=new System.Net.Mail.MailAddress(config["ESC_PANEL_ALERT_FROM"]??throw new InvalidOperationException("Missing alert sender."));
+            var to=new System.Net.Mail.MailAddress(config["ESC_PANEL_ALERT_TO"]??throw new InvalidOperationException("Missing alert recipient."));
+            var smtpUser=config["ESC_PANEL_ALERT_SMTP_USER"];
+            smtp=new(host,smtpPort,from.Address,to.Address,smtpUser,PanelSecretSource.Read(config,"ESC_PANEL_ALERT_SMTP_PASSWORD"));
+        }
+        var alertStore=alerts;
+        var smtpOptions=smtp;
+        builder.Services.AddHostedService<AlertCenterService>(sp=>new AlertCenterService(alertStore,smtpOptions,sp.GetRequiredService<ILogger<AlertCenterService>>()));
+    }
     windowsServers = new MariaDbWindowsServerStore(db);
     loginLimiter = new MariaDbLoginLimiter(db);
     sessions = new MariaDbSessionStore(db);
@@ -1062,7 +1081,7 @@ if (experimentalAuth)
                 var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
                 var root = app.Services.GetRequiredService<LabCertificates>().Root;
                 if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab)) return Results.BadRequest();
-                var result = await windowsServers!.SetCertificateAsync(session.AccountId, session.SessionId, serverId, pin, token);
+                var result = await windowsServers!.SetValidatedCertificateAsync(session.AccountId, session.SessionId, serverId, pin, cert.NotAfter.ToUniversalTime(), token);
                 return ServerStateResponse(result);
             }
             catch (FormatException) { return Results.BadRequest(); }
@@ -1286,6 +1305,19 @@ if (experimentalAuth)
             return ServerStateResponse(await serverRuntimes!.UpsertAsync(session.AccountId, session.SessionId, serverId, request.Kind, request.Version, request.Enabled, token));
         }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/alerts",async(HttpContext context,CancellationToken token)=>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        var result=await alerts!.ListAsync(session.AccountId,session.SessionId,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/alerts/{alertId:guid}/acknowledge",async(Guid alertId,HttpContext context,CancellationToken token)=>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await alerts!.AcknowledgeAsync(session.AccountId,session.SessionId,alertId,token));}
+        catch(ArgumentException){return Results.BadRequest();}
     });
     app.MapGet("/api/v1/admin/servers/fleet", async (HttpContext context,CancellationToken token) =>
     {

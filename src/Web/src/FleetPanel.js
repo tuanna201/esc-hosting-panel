@@ -3,29 +3,35 @@ export default {
  props: ['token','lang'],
  setup(props) {
   const fleet=ref([]), selected=ref(''), history=ref([]), hours=ref(24), error=ref(''), busy=ref(false);
+  const alerts=ref([]);
   const group=ref('default'), maintenance=ref(true), maxSites=ref(100), diskGiB=ref(5), cpu=ref(85), ram=ref(90);
   let generation=0;
-  watch(()=>props.token,()=>{generation++;fleet.value=[];history.value=[];selected.value='';error.value='';busy.value=false;});
+  watch(()=>props.token,()=>{generation++;fleet.value=[];history.value=[];alerts.value=[];selected.value='';error.value='';busy.value=false;});
   async function request(path,options={}) {
-   const r=await fetch('/api/v1/admin/servers/'+path,{...options,headers:{Authorization:'Bearer '+props.token,'Content-Type':'application/json'},cache:'no-store'});
+   const r=await fetch('/api/v1/admin/'+(path.startsWith('alerts')?path:'servers/'+path),{...options,headers:{Authorization:'Bearer '+props.token,'Content-Type':'application/json'},cache:'no-store'});
    if(!r.ok)throw Error('HTTP '+r.status); return r.status===204?null:r.json();
   }
   async function load(action='fleet') {
    if(busy.value||!props.token)return;
    busy.value=true;error.value='';const current=++generation;
    try {
+    if(action.startsWith('ack:'))await request('alerts/'+encodeURIComponent(action.slice(4))+'/acknowledge',{method:'POST'});
     if(action==='save')await request(encodeURIComponent(selected.value)+'/placement-policy',{method:'PUT',body:JSON.stringify({group:group.value,maintenance:maintenance.value,maxSites:Number(maxSites.value),minFreeDiskBytes:Math.ceil(Number(diskGiB.value)*1073741824),maxCpuPercent:Number(cpu.value),maxMemoryPercent:Number(ram.value)})});
     const data=await request('fleet');if(current!==generation)return;fleet.value=data;
+    const alertData=await request('alerts');if(current!==generation)return;alerts.value=alertData;
     if(selected.value){const h=await request(encodeURIComponent(selected.value)+'/history?hours='+Number(hours.value));if(current===generation)history.value=h;}
    }catch(e){if(current===generation)error.value=e.message;}finally{if(current===generation)busy.value=false;}
   }
   function select(s){selected.value=s.serverId;history.value=[];group.value=s.policy?.group||'default';maintenance.value=s.policy?.maintenance??true;maxSites.value=s.policy?.maxSites||100;diskGiB.value=(s.policy?.minFreeDiskBytes??5368709120)/1073741824;cpu.value=s.policy?.maxCpuPercent||85;ram.value=s.policy?.maxMemoryPercent||90;load();}
-  return {fleet,selected,history,hours,error,busy,group,maintenance,maxSites,diskGiB,cpu,ram,load,select};
+  return {alerts,fleet,selected,history,hours,error,busy,group,maintenance,maxSites,diskGiB,cpu,ram,load,select};
  },
  template:`<section class="panel"><h2>{{lang==='vi'?'Sức khỏe & năng lực máy chủ':'Server health & capacity'}}</h2>
  <button :disabled="busy" @click="load()">{{lang==='vi'?'Đọc máy chủ':'Load servers'}}</button><p v-if="error" role="alert">{{error}}</p>
  <div class="table-wrap"><table><thead><tr><th>Server</th><th>{{lang==='vi'?'Nhóm':'Group'}}</th><th>Sites</th><th>CPU</th><th>{{lang==='vi'?'Nhận metrics':'Metrics received'}}</th><th>{{lang==='vi'?'Tiếp nhận website mới':'New website placement'}}</th></tr></thead>
  <tbody><tr v-for="s in fleet" :key="s.serverId"><td><button :disabled="busy" @click="select(s)">{{s.serverId}}</button></td><td>{{s.policy?.group||'—'}}</td><td>{{s.reservedSites}} / {{s.policy?.maxSites||'—'}}</td><td>{{s.snapshot?.host?.cpuPercent??'—'}}%</td><td>{{s.receivedUtc?new Date(s.receivedUtc).toLocaleString():'—'}}</td><td>{{s.health.eligible?(lang==='vi'?'Sẵn sàng':'Ready'):s.health.reasons.join(', ')}}</td></tr></tbody></table></div>
+ <h3>{{lang==='vi'?'Trung tâm cảnh báo':'Alert Center'}}</h3>
+ <p>{{lang==='vi'?'Email chỉ gửi khi quản trị viên cấu hình và bật dịch vụ thông báo.':'Email delivery requires administrator configuration and activation.'}}</p>
+ <div class="table-wrap"><table><thead><tr><th>Server</th><th>{{lang==='vi'?'Nguyên nhân':'Reasons'}}</th><th>{{lang==='vi'?'Trạng thái':'State'}}</th><th>Email</th><th></th></tr></thead><tbody><tr v-for="a in alerts" :key="a.alertId"><td>{{a.serverId}}</td><td>{{a.reasonCodes}}</td><td>{{a.resolvedUtc?'resolved':a.acknowledgedUtc?'acknowledged':'open'}}</td><td>{{a.emailState}}</td><td><button v-if="!a.acknowledgedUtc" :disabled="busy" @click="load('ack:'+a.alertId)">{{lang==='vi'?'Đã xem':'Acknowledge'}}</button></td></tr></tbody></table></div>
  <div v-if="selected"><h3>{{selected}}</h3><form @submit.prevent="load('save')"><div class="fields">
  <label>{{lang==='vi'?'Nhóm':'Group'}}<input v-model="group" maxlength="64" pattern="[A-Za-z0-9_.-]+" required></label>
  <label>Max sites<input v-model.number="maxSites" type="number" min="1" max="100000" required></label>

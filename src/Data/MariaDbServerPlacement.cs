@@ -17,7 +17,7 @@ t.snapshot_json,t.received_utc>=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 120 SECOND),
 NOT EXISTS(SELECT 1 FROM hosting_websites w WHERE w.create_job_id=j.job_id AND w.deprovisioned_utc IS NOT NULL))))
 FROM hosting_servers s LEFT JOIN server_placement_policy p ON p.server_id=s.server_id
 LEFT JOIN server_telemetry t ON t.server_id=s.server_id
-WHERE s.server_id=@server AND s.enabled=1 AND s.platform='windows' AND s.agent_cert_sha256 IS NOT NULL FOR UPDATE";
+WHERE s.server_id=@server AND s.enabled=1 AND s.platform='windows' AND s.agent_cert_sha256 IS NOT NULL AND (s.agent_cert_not_after_utc IS NULL OR s.agent_cert_not_after_utc>UTC_TIMESTAMP(6)) FOR UPDATE";
         cmd.Parameters.AddWithValue("@server",serverId);
         await using var r=await cmd.ExecuteReaderAsync(token);
         if(!await r.ReadAsync(token))return false;

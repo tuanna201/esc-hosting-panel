@@ -9,7 +9,7 @@ public sealed class MariaDbAgentStore(string connectionString)
         await using var conn = new MySqlConnection(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT server_id, platform FROM hosting_servers WHERE agent_cert_sha256=@pin AND enabled=1 AND platform='windows'";
+        cmd.CommandText = "SELECT server_id, platform FROM hosting_servers WHERE agent_cert_sha256=@pin AND enabled=1 AND platform='windows' AND (agent_cert_not_after_utc IS NULL OR agent_cert_not_after_utc>UTC_TIMESTAMP(6))";
         cmd.Parameters.AddWithValue("@pin", sha256);
         await using var reader = await cmd.ExecuteReaderAsync(token);
         if (!await reader.ReadAsync(token)) return null;
@@ -22,7 +22,7 @@ public sealed class MariaDbAgentStore(string connectionString)
         if (string.IsNullOrEmpty(pin) || pin.Length != 64 || pin.Any(c => !char.IsAsciiHexDigit(c)) || pin != pin.ToUpperInvariant()) return false;
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT server_id FROM hosting_servers WHERE server_id=@server AND platform='windows' AND enabled=1 AND agent_cert_sha256=@pin FOR UPDATE";
+        cmd.CommandText = "SELECT server_id FROM hosting_servers WHERE server_id=@server AND platform='windows' AND enabled=1 AND agent_cert_sha256=@pin AND (agent_cert_not_after_utc IS NULL OR agent_cert_not_after_utc>UTC_TIMESTAMP(6)) FOR UPDATE";
         cmd.Parameters.AddWithValue("@server", serverId);
         cmd.Parameters.AddWithValue("@pin", pin);
         return await cmd.ExecuteScalarAsync(token) is not null;
