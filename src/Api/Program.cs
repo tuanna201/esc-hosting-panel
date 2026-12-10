@@ -1287,6 +1287,32 @@ if (experimentalAuth)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/admin/servers/{serverId}/history", async (string serverId,int? hours,HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        try
+        {
+            var result=await windowsServers!.HistoryAsync(session.AccountId,session.SessionId,serverId,hours??24,token);
+            return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/placement-policy", async (string serverId,ServerPlacementPolicyRequest request,HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        if(request.Group is null||request.Maintenance is null||request.MaxSites is null||
+           request.MinFreeDiskBytes is null||request.MaxCpuPercent is null||request.MaxMemoryPercent is null)return Results.BadRequest();
+        try
+        {
+            return ServerStateResponse(await windowsServers!.SetPlacementPolicyAsync(session.AccountId,session.SessionId,serverId,
+                request.Group,request.Maintenance.Value,request.MaxSites.Value,request.MinFreeDiskBytes.Value,
+                request.MaxCpuPercent.Value,request.MaxMemoryPercent.Value,token));
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/admin/servers", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -1998,3 +2024,5 @@ internal sealed record RetentionConfirmation(string? Confirmation);
 internal sealed record RetentionVerificationCompletion(Guid LeaseToken,bool Verified,string? EvidenceSha256);
 
 internal sealed record RetentionVerificationRenewal(Guid LeaseToken);
+
+internal sealed record ServerPlacementPolicyRequest(string? Group,bool? Maintenance,int? MaxSites,ulong? MinFreeDiskBytes,int? MaxCpuPercent,int? MaxMemoryPercent);
