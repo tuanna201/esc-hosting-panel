@@ -102,8 +102,9 @@ FOR UPDATE";
         {
             await using var existing = conn.CreateCommand();
             existing.Transaction = tx;
-            existing.CommandText = "SELECT order_id FROM website_ssl_orders WHERE hostname=@host AND state IN ('queued','validating','finalizing','installing') LIMIT 1 FOR UPDATE";
+            existing.CommandText = "SELECT order_id FROM website_ssl_orders WHERE (hostname=@host OR site_id=@site) AND state IN ('queued','validating','finalizing','installing','needsAttention') ORDER BY (state='needsAttention') DESC LIMIT 1 FOR UPDATE";
             existing.Parameters.AddWithValue("@host", hostname.ToLowerInvariant());
+            existing.Parameters.AddWithValue("@site", siteId.ToString("D"));
             var value = await existing.ExecuteScalarAsync(token) as string;
             if (value is not null) orderId = Guid.Parse(value);
             else
@@ -236,7 +237,7 @@ JOIN hosting_websites w ON w.site_id=o.site_id
 SET o.state='issued',o.not_after_utc=@notAfter,o.certificate_sha256=@sha,o.lease_token=NULL,o.lease_until_utc=NULL,
     o.challenge_token=NULL,o.key_authorization=NULL,o.last_error_code=NULL,o.updated_utc=UTC_TIMESTAMP(6)
 WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','finalizing','installing')
-  AND w.server_id=@server";
+  AND o.lease_until_utc>UTC_TIMESTAMP(6) AND w.server_id=@server";
         update.Parameters.AddWithValue("@notAfter", notAfterUtc);
         update.Parameters.AddWithValue("@sha", certificateSha256);
         update.Parameters.AddWithValue("@id", orderId.ToString("D"));
@@ -261,7 +262,7 @@ WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','fina
 JOIN hosting_websites w ON w.site_id=o.site_id
 SET o.state='failed',o.lease_token=NULL,o.lease_until_utc=NULL,o.challenge_token=NULL,o.key_authorization=NULL,
     o.last_error_code=@error,o.updated_utc=UTC_TIMESTAMP(6)
-WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','finalizing','installing') AND w.server_id=@server";
+WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','finalizing','installing') AND o.lease_until_utc>UTC_TIMESTAMP(6) AND w.server_id=@server";
         update.Parameters.AddWithValue("@error", errorCode);
         update.Parameters.AddWithValue("@id", orderId.ToString("D"));
         update.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
@@ -296,7 +297,7 @@ WHERE o.order_id=@id AND o.lease_token=@lease AND o.state IN ('validating','fina
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE website_ssl_orders SET state='failed',lease_token=NULL,lease_until_utc=NULL,challenge_token=NULL,key_authorization=NULL,last_error_code=@error,updated_utc=UTC_TIMESTAMP(6) WHERE order_id=@id AND lease_token=@lease";
+        cmd.CommandText = "UPDATE website_ssl_orders SET state='failed',lease_token=NULL,lease_until_utc=NULL,challenge_token=NULL,key_authorization=NULL,last_error_code=@error,updated_utc=UTC_TIMESTAMP(6) WHERE order_id=@id AND lease_token=@lease AND state IN ('validating','finalizing','installing') AND lease_until_utc>UTC_TIMESTAMP(6)";
         cmd.Parameters.AddWithValue("@error", errorCode);
         cmd.Parameters.AddWithValue("@id", orderId.ToString("D"));
         cmd.Parameters.AddWithValue("@lease", leaseToken.ToString("D"));
@@ -318,7 +319,7 @@ JOIN hosting_websites w ON w.site_id=p.site_id
 JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
 WHERE p.mode='automatic'
 AND NOT EXISTS (
- SELECT 1 FROM website_ssl_orders a WHERE a.hostname=d.hostname AND a.state IN ('queued','validating','finalizing','installing')
+ SELECT 1 FROM website_ssl_orders a WHERE (a.hostname=d.hostname OR a.site_id=p.site_id) AND a.state IN ('queued','validating','finalizing','installing','needsAttention')
 )
 AND (
  NOT EXISTS (SELECT 1 FROM website_ssl_orders i WHERE i.site_id=p.site_id AND i.state='issued')

@@ -40,7 +40,19 @@ separate states.
 - Follow-up regression checks also cover expired physical-cleanup/export leases:
   no automatic replay, no expired success report, and parent-state quarantine.
   Private remote-peer allowlists now support multiple lab agents. Final follow-up
-  CI must pass before considering its implementation validated.
+  CI passed in [48441240960](https://github.com/tuanna201/esc-hosting-panel/actions/runs/48441240960)
+  and [48441240957](https://github.com/tuanna201/esc-hosting-panel/actions/runs/48441240957)
+  (MariaDB 10.11/11.8).
+
+- SSL callback regression reproduced issuance with an expired lease before the
+  fix. Issuance and both failure writers now require a live lease and active
+  phase; NULL expiry and repeated callbacks are rejected. Renewal scheduling
+  and enabling automatic SSL preserve quarantined work for review.
+- Local Release API/Agent builds, Core, Data, Fleet and HTTP/mTLS suites passed
+  after the SSL fix on fresh disposable MariaDB 10.11.15. SSL tests cover all
+  three active phases, expired/NULL leases, wrong server/token, valid issuance
+  and failure, recovery, and renewal/enable replay denial. No ACME, SMTP or IIS
+  execution was performed. CI for this follow-up is pending.
 
 ## Outstanding acceptance gates
 
