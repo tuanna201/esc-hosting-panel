@@ -14,7 +14,7 @@ release and customer data deletion require acceptance. Windows Server 2022 and
 | v0.5.2 groups / maintenance / capacity | Opt-in group policies, admin policy editor, reservation counts include queued and uncertain jobs. Maintenance pauses new reservations; existing hosting continues. |
 | v0.5.3 automatic selection | `serverId=auto`, assigned servers only, subscription pinning, locked capacity recheck, idempotent retry. UI supports automatic selection. Multi-server DB tests pending. |
 | v0.5.4 enrollment / rotation / remote | Existing admin public certificate registration/revocation and remote lab gates. Certificate expiry metadata, permanent revoked-pin registry and transactional quarantine across all eight leased queues added. Disposable MariaDB integration tests added; live remote Windows service validation pending. |
-| v0.5.5 migration | Existing backup-based target provisioning/database mapping/restore. Explicit target verification and source-preserving rollback acceptance pending. No DNS cutover or source removal is authorized. |
+| v0.5.5 migration | Existing backup-based target provisioning/database mapping/restore. Artifact provenance fixed, explicit application verification gate and source-preserving rollback Stop workflow added; DB contract tests added. Live Windows acceptance pending. No DNS cutover or source removal is authorized. |
 | v0.5.6 alerts / email | Durable server health alerts, acknowledgement, deduplicated outbox, optional TLS SMTP worker and admin UI implemented. Sending is off by default. Uncertain SMTP results require review and are never auto-replayed. |
 | v0.5.7 integration | Dedicated Linux/MariaDB CI added for multi-server selection, concurrency, RBAC, rotation, queue quarantine and alert deduplication. CI result pending. Live Windows service/IIS/FSRM testing remains separate. |
 
@@ -27,3 +27,12 @@ release and customer data deletion require acceptance. Windows Server 2022 and
   is used by automatic placement and the admin fleet view.
 - Never infer successful IIS work from a queued job, a successful compile, or
   synthetic telemetry in a test database.
+
+## Integration findings
+
+- First new MariaDB CI run 48438338480 exposed an existing generated-column DDL
+  compatibility error before integration assertions. This is an unresolved
+  migration blocker; no migration checksum has been bypassed or reset.
+- Migration error messages now identify the failed migration.
+- Migration artifact source and target identities are separated, avoiding
+  target-ID lookups for bytes still stored under the source namespace.

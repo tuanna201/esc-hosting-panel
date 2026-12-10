@@ -1127,6 +1127,18 @@ if (experimentalAuth)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    app.MapPost("/api/v1/admin/migrations/{migrationId:guid}/verify",async(Guid migrationId,MigrationVerificationRequest request,HttpContext context,CancellationToken token)=>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await hostingMigrations!.VerifyTargetAsync(session.AccountId,session.SessionId,migrationId,request.Note,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPost("/api/v1/admin/migrations/{migrationId:guid}/rollback",async(Guid migrationId,HttpContext context,CancellationToken token)=>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await hostingMigrations!.RollbackAsync(session.AccountId,session.SessionId,migrationId,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/admin/migrations", async (HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
@@ -2066,3 +2078,5 @@ internal sealed record RetentionVerificationCompletion(Guid LeaseToken,bool Veri
 internal sealed record RetentionVerificationRenewal(Guid LeaseToken);
 
 internal sealed record ServerPlacementPolicyRequest(string? Group,bool? Maintenance,int? MaxSites,ulong? MinFreeDiskBytes,int? MaxCpuPercent,int? MaxMemoryPercent);
+
+internal sealed record MigrationVerificationRequest(string? Note);

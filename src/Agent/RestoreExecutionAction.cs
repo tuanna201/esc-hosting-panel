@@ -30,13 +30,17 @@ internal static class RestoreExecutionAction
     }
 
     internal static async Task<Result> ExecuteAsync(Guid operationId,Guid backupId,Guid siteId,string privateRoot,string documentRoot,string expectedManifestSha,
-        BackupStorageConfig storage,IReadOnlyList<RestoreLeaseItem> items,CancellationToken token)
+        BackupStorageConfig storage,IReadOnlyList<RestoreLeaseItem> items,CancellationToken token,Guid? artifactSiteId=null,Guid? artifactBackupId=null)
     {
         if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE")!="DISPOSABLE_VM_ONLY")
             throw new InvalidOperationException("Restore lab gate is disabled.");
         if(operationId==Guid.Empty||backupId==Guid.Empty||siteId==Guid.Empty||items is null||items.Count is <1 or >101||!ValidSha(expectedManifestSha))
             throw new ArgumentException("Invalid restore plan.");
 
+        if(artifactSiteId.HasValue!=artifactBackupId.HasValue || artifactSiteId==Guid.Empty || artifactBackupId==Guid.Empty)
+            throw new ArgumentException("Invalid artifact origin.");
+        var sourceSite=artifactSiteId??siteId;
+        var sourceBackup=artifactBackupId??backupId;
         var backupRoot=RequiredSafeDirectory("ESC_AGENT_LAB_BACKUP_ROOT");
         var cacheRoot=Path.Combine(backupRoot,".restore-cache",operationId.ToString("N"));
         if(Directory.Exists(cacheRoot))SafeDeleteTree(cacheRoot);
@@ -45,7 +49,7 @@ internal static class RestoreExecutionAction
         try
         {
             var manifestPath=Path.Combine(cacheRoot,"manifest.json");
-            await BackupStorageAction.MaterializeManifestAsync(storage,backupRoot,siteId,backupId,manifestPath,token);
+            await BackupStorageAction.MaterializeManifestAsync(storage,backupRoot,sourceSite,sourceBackup,manifestPath,token);
             if(!string.Equals(await Sha256Async(manifestPath,token),expectedManifestSha,StringComparison.Ordinal))
                 return new(false,"manifest-checksum-mismatch");
 
@@ -56,7 +60,7 @@ internal static class RestoreExecutionAction
                     return new(false,"invalid-artifact");
                 var extension=item.Kind=="files"?".zip":item.Engine=="sqlserver"?".bak":".sql";
                 var path=Path.Combine(cacheRoot,item.ItemId.ToString("N")+extension);
-                await BackupStorageAction.MaterializeFileAsync(storage,backupRoot,siteId,backupId,item.StorageKey,path,token);
+                await BackupStorageAction.MaterializeFileAsync(storage,backupRoot,sourceSite,sourceBackup,item.StorageKey,path,token);
                 var info=new FileInfo(path);
                 if(!info.Exists||checked((ulong)info.Length)!=item.SizeBytes)return new(false,"artifact-size-mismatch");
                 if(!string.Equals(await Sha256Async(path,token),item.Sha256,StringComparison.Ordinal))return new(false,"artifact-checksum-mismatch");

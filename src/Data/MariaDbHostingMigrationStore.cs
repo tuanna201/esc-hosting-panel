@@ -10,7 +10,7 @@ public sealed record HostingMigrationSummary(
 
 public sealed record HostingMigrationPrepared(Guid MigrationId,string TargetTenantId);
 
-public sealed class MariaDbHostingMigrationStore(string connectionString)
+public sealed partial class MariaDbHostingMigrationStore(string connectionString)
 {
     public async Task<(AccountStateResult Result,HostingMigrationPrepared? Prepared)> PrepareAsync(
         Guid accountId,Guid sessionId,string sourceTenantId,Guid sourceSiteId,Guid sourceBackupId,Guid targetSubscriptionId,
@@ -125,7 +125,7 @@ FROM hosting_migrations ORDER BY created_utc DESC LIMIT 200";
             await using(var select=conn.CreateCommand())
             {
                 select.Transaction=tx;select.CommandText=@"SELECT migration_id,state,target_site_id,target_server_id,requested_by
-FROM hosting_migrations WHERE state IN('provisioning','databases','restoring')
+FROM hosting_migrations WHERE state IN('provisioning','databases','restoring','rollingBack')
 ORDER BY updated_utc,migration_id LIMIT 1 FOR UPDATE SKIP LOCKED";
                 await using var r=await select.ExecuteReaderAsync(token);if(!await r.ReadAsync(token)){await tx.RollbackAsync(token);break;}
                 migrationId=Guid.Parse(r.GetString(0));state=r.GetString(1);targetSite=r.IsDBNull(2)?null:Guid.Parse(r.GetString(2));targetServer=r.GetString(3);requestedBy=Guid.Parse(r.GetString(4));
@@ -133,6 +133,7 @@ ORDER BY updated_utc,migration_id LIMIT 1 FOR UPDATE SKIP LOCKED";
             var changed=false;
             if(state=="provisioning")changed=await AdvanceProvisioningAsync(conn,tx,migrationId,requestedBy,targetSite,targetServer,token);
             else if(state=="databases")changed=await AdvanceDatabasesAsync(conn,tx,migrationId,requestedBy,targetSite,targetServer,token);
+            else if(state=="rollingBack")changed=await AdvanceRollbackAsync(conn,tx,migrationId,requestedBy,token);
             else changed=await AdvanceRestoreAsync(conn,tx,migrationId,requestedBy,token);
             if(changed)advanced++;
             else
@@ -222,8 +223,8 @@ WHERE m.migration_id=@id AND b.state='ready' AND b.retention_until_utc>UTC_TIMES
         }
         if(!sourceAvailable)return await FailAsync(conn,tx,migrationId,"source-backup-unavailable",token);
         var clone=Guid.NewGuid();var restore=Guid.NewGuid();
-        await using(var set=conn.CreateCommand()){set.Transaction=tx;set.CommandText=@"INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,storage_provider,storage_endpoint,storage_region,storage_bucket,storage_prefix,state,created_utc,completed_utc,retention_until_utc,total_size_bytes,manifest_sha256)
-SELECT @clone,@site,@actor,scope_kind,storage_provider,storage_endpoint,storage_region,storage_bucket,storage_prefix,'ready',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),retention_until_utc,total_size_bytes,manifest_sha256
+        await using(var set=conn.CreateCommand()){set.Transaction=tx;set.CommandText=@"INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,storage_provider,storage_endpoint,storage_region,storage_bucket,storage_prefix,state,created_utc,completed_utc,retention_until_utc,total_size_bytes,manifest_sha256,artifact_site_id,artifact_backup_id)
+SELECT @clone,@site,@actor,scope_kind,storage_provider,storage_endpoint,storage_region,storage_bucket,storage_prefix,'ready',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),retention_until_utc,total_size_bytes,manifest_sha256,COALESCE(artifact_site_id,site_id),COALESCE(artifact_backup_id,backup_id)
 FROM hosting_backup_sets WHERE backup_id=@source";set.Parameters.AddWithValue("@clone",clone.ToString("D"));set.Parameters.AddWithValue("@site",targetSiteId.ToString("D"));set.Parameters.AddWithValue("@actor",actor.ToString("D"));set.Parameters.AddWithValue("@source",sourceBackup.ToString("D"));await set.ExecuteNonQueryAsync(token);}
 
         var items=new List<(Guid SourceItem,string Kind,Guid? SourceDb,string? Engine,ulong Size,string Sha,string Storage)>();
@@ -253,8 +254,8 @@ WHERE m.migration_id=@id AND o.operation_kind='restore' FOR UPDATE";cmd.Paramete
         if(state is null)return await FailAsync(conn,tx,migrationId,"restore-operation-missing",token);
         if(state is "queued" or "leased")return false;
         if(state!="succeeded")return await FailAsync(conn,tx,migrationId,"restore-failed",token);
-        await using var done=conn.CreateCommand();done.Transaction=tx;done.CommandText="UPDATE hosting_migrations SET state='succeeded',error_code=NULL,updated_utc=UTC_TIMESTAMP(6),completed_utc=UTC_TIMESTAMP(6) WHERE migration_id=@id";done.Parameters.AddWithValue("@id",migrationId.ToString("D"));await done.ExecuteNonQueryAsync(token);
-        await AuditAsync(conn,tx,actor.ToString("D"),"hosting.migration.complete",migrationId.ToString("D"),migrationId,token);return true;
+        await using var done=conn.CreateCommand();done.Transaction=tx;done.CommandText="UPDATE hosting_migrations SET state='awaitingVerification',error_code=NULL,updated_utc=UTC_TIMESTAMP(6),completed_utc=NULL WHERE migration_id=@id";done.Parameters.AddWithValue("@id",migrationId.ToString("D"));await done.ExecuteNonQueryAsync(token);
+        await AuditAsync(conn,tx,actor.ToString("D"),"hosting.migration.awaiting-verification",migrationId.ToString("D"),migrationId,token);return true;
     }
 
     private static async Task<bool> FailAsync(MySqlConnection conn,MySqlTransaction tx,Guid id,string error,CancellationToken token){await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="UPDATE hosting_migrations SET state='needsAttention',error_code=@error,updated_utc=UTC_TIMESTAMP(6) WHERE migration_id=@id";cmd.Parameters.AddWithValue("@error",error);cmd.Parameters.AddWithValue("@id",id.ToString("D"));await cmd.ExecuteNonQueryAsync(token);return true;}

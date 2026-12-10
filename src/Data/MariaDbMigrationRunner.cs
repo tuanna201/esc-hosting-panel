@@ -48,7 +48,7 @@ public sealed class MariaDbMigrationRunner(string connectionString)
                     record.CommandText = "INSERT INTO schema_migrations (migration_name,checksum,state,started_utc) VALUES (@name,@hash,'applying',UTC_TIMESTAMP(6))";
                     record.Parameters.AddWithValue("@name", migration.Name); record.Parameters.AddWithValue("@hash", migration.Hash); await record.ExecuteNonQueryAsync(token);
                 }
-                await using (var apply = conn.CreateCommand()) { apply.CommandText = migration.Sql; await apply.ExecuteNonQueryAsync(token); }
+                await using (var apply = conn.CreateCommand()) { apply.CommandText = migration.Sql; try { await apply.ExecuteNonQueryAsync(token); } catch (MySqlException ex) { throw new InvalidOperationException($"Migration {migration.Name} failed; inspect its applying marker before retrying.",ex); } }
                 await using (var finish = conn.CreateCommand()) {
                     finish.CommandText = "UPDATE schema_migrations SET state='completed',completed_utc=UTC_TIMESTAMP(6) WHERE migration_name=@name AND state='applying'";
                     finish.Parameters.AddWithValue("@name", migration.Name);

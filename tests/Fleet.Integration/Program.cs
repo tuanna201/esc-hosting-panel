@@ -96,4 +96,28 @@ Assert(await alerts.AcknowledgeAsync(customer,customerSession,active[0].AlertId)
 Assert(await alerts.AcknowledgeAsync(admin,session,active[0].AlertId)==AccountStateResult.Success,"Acknowledgement failed.");
 Assert(await alerts.AcknowledgeAsync(admin,session,active[0].AlertId)==AccountStateResult.Conflict,"Duplicate acknowledgement accepted.");
 Console.WriteLine("PASS persistent alert deduplication, acknowledgement and RBAC; SMTP is not contacted");
+// Source artifacts stay at their original storage identity during migration.
+await Sql("UPDATE hosting_backup_sets SET state='ready',manifest_sha256=@sha,total_size_bytes=1 WHERE backup_id=@b; INSERT INTO hosting_backup_items(item_id,backup_id,item_kind,state,size_bytes,sha256,storage_key) VALUES(UUID(),@b,'files','succeeded',1,@sha,@key); UPDATE provisioning_jobs SET state='succeeded' WHERE job_id=@target",("@sha",new string('E',64)),("@b",backup.ToString("D")),("@key",site.ToString("N")+"/"+backup.ToString("N")+"/files.zip"),("@target",second.JobId.ToString("D")));
+Guid targetSubscription;
+await using(var sub=conn.CreateCommand()){sub.CommandText="SELECT subscription_id FROM hosting_websites WHERE site_id=@site";sub.Parameters.AddWithValue("@site",second.JobId.ToString("D"));targetSubscription=Guid.Parse((string)(await sub.ExecuteScalarAsync())!);}
+// Shared storage metadata is synthetic; this test asserts DB contracts, not artifact downloads.
+await Sql("UPDATE hosting_backup_sets SET storage_provider='s3',storage_bucket='fleet-test',storage_region='test-region' WHERE backup_id=@b",("@b",backup.ToString("D")));
+var migrationStore=new MariaDbHostingMigrationStore(db);
+var prepared=await migrationStore.PrepareAsync(admin,session,tenant,site,backup,targetSubscription,ids[1],"migration-staging","staging.invalid",49377);
+Assert(prepared.Result==AccountStateResult.Success,"Migration preparation rejected.");
+var migrationId=prepared.Prepared!.MigrationId;
+Assert(await migrationStore.AttachTargetAsync(admin,session,migrationId,second.JobId)==AccountStateResult.Success,"Target attachment rejected.");
+await migrationStore.AdvancePendingAsync();
+var restore=await new MariaDbBackupStore(db).TryClaimRestoreAuthenticatedAsync(new(ids[1],"windows",pins[1]));
+Assert(restore is not null&&restore.SiteId==second.JobId&&restore.ArtifactSiteId==site&&restore.ArtifactBackupId==backup,"Migration lost original artifact identity.");
+Assert(await new MariaDbBackupStore(db).CompleteRestoreAuthenticatedAsync(new(ids[1],"windows",pins[1]),restore!.OperationId,restore.LeaseToken,true,null),"Synthetic restore completion rejected.");
+await migrationStore.AdvancePendingAsync();
+Assert((await migrationStore.ListAsync(admin,session))!.Single(m=>m.MigrationId==migrationId).State=="awaitingVerification","Migration completed without application verification.");
+Assert(await migrationStore.VerifyTargetAsync(customer,customerSession,migrationId,"Application reviewed")==AccountStateResult.Forbidden,"Customer verified target.");
+Assert(await migrationStore.VerifyTargetAsync(admin,session,migrationId,"Disposable fixture application verification")==AccountStateResult.Success,"Verification rejected.");
+Assert(await migrationStore.RollbackAsync(admin,session,migrationId)==AccountStateResult.Success,"Rollback stop not queued.");
+await Sql("UPDATE website_operations o JOIN hosting_migrations m ON m.rollback_operation_id=o.operation_id SET o.state='succeeded' WHERE m.migration_id=@id",("@id",migrationId.ToString("D")));
+await migrationStore.AdvancePendingAsync();
+Assert((await migrationStore.ListAsync(admin,session))!.Single(m=>m.MigrationId==migrationId).State=="rolledBack","Rollback not verified.");
+Console.WriteLine("PASS migration artifact provenance, application verification gate and source-preserving rollback contract");
 return 0;
