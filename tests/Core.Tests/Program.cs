@@ -6,6 +6,25 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Esc.Panel.Data;
 using Esc.Panel.Core;
+var healthNow=DateTimeOffset.UtcNow;
+var healthy=new AgentTelemetry(new("lab",healthNow,30,new(1000,700),new[]{new DiskSnapshot("C",1000,500)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")});
+var healthLimits=new PlacementLimits(false,2,500,80,80);
+void AssertHealth(string reason,AgentTelemetry? value,DateTimeOffset? received=null,PlacementLimits? limits=null,long count=0)
+{
+    var result=ServerHealth.Evaluate(true,true,received??healthNow,value,limits??healthLimits,count,healthNow);
+    if(result.Eligible||!result.Reasons.Contains(reason))throw new Exception("Missing server health reason: "+reason);
+}
+if(!ServerHealth.Evaluate(true,true,healthNow,healthy,healthLimits,1,healthNow).Eligible)throw new Exception("Healthy capacity boundary rejected.");
+AssertHealth("telemetry-stale",healthy,healthNow.AddSeconds(-121));
+AssertHealth("telemetry-stale",healthy,healthNow.AddSeconds(1));
+AssertHealth("maintenance",healthy,limits:healthLimits with{Maintenance=true});
+AssertHealth("site-capacity",healthy,count:2);
+AssertHealth("disk-low",healthy,limits:healthLimits with{MinFreeDiskBytes=501});
+AssertHealth("cpu-unknown",healthy with{Host=healthy.Host with{CpuPercent=double.NaN}});
+AssertHealth("memory-unknown",healthy with{Host=healthy.Host with{Memory=new(100,101)}});
+AssertHealth("WAS-unavailable",healthy with{Services=new[]{new ServiceSnapshot("W3SVC","running")}});
+AssertHealth("telemetry-incomplete",null);
+Console.WriteLine("PASS server health freshness, capacity, maintenance and incomplete metrics");
 var tests = new (string Name, SiteRequest Input, bool Valid)[] {
  ("normal", new("demo", "www.example.com", 80), true),
  ("minimum port", new("a", "a.b", 1), true),

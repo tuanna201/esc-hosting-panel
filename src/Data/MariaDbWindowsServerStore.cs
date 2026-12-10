@@ -3,7 +3,7 @@ using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record WindowsServerSummary(string ServerId, bool Enabled, bool CertificateAssigned, DateTime? LastSeenUtc, string AgentStatus);
-public sealed class MariaDbWindowsServerStore(string connectionString)
+public sealed partial class MariaDbWindowsServerStore(string connectionString)
 {
     // A registry entry is not an enrolled agent. New entries start disabled.
     public async Task<IReadOnlyList<WindowsServerSummary>?> ListAsync(Guid actor, Guid session, string? tenantId = null, CancellationToken token = default)

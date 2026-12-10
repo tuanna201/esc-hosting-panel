@@ -1287,6 +1287,14 @@ if (experimentalAuth)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/admin/servers/fleet", async (HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        var result=await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
     app.MapGet("/api/v1/admin/servers/{serverId}/history", async (string serverId,int? hours,HttpContext context,CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);

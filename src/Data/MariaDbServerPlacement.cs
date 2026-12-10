@@ -22,14 +22,11 @@ WHERE s.server_id=@server AND s.enabled=1 AND s.platform='windows' AND s.agent_c
         await using var r=await cmd.ExecuteReaderAsync(token);
         if(!await r.ReadAsync(token))return false;
         if(r.IsDBNull(0))return !requirePolicy;
-        if(r.GetBoolean(0)||r.IsDBNull(5)||r.IsDBNull(6)||!r.GetBoolean(6)||Convert.ToInt64(r.GetValue(7))>=r.GetUInt32(1))return false;
-        var snapshot=JsonSerializer.Deserialize<AgentTelemetry>(r.GetString(5),new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        if(snapshot?.Host is null||snapshot.Host.CpuPercent is not double cpu||snapshot.Host.Memory is not {TotalBytes:>0} memory||
-           snapshot.Host.Disks is not {Count:>0} disks||snapshot.Services is null)return false;
-        return cpu<=r.GetByte(3)&&100.0*(memory.TotalBytes-memory.AvailableBytes)/memory.TotalBytes<=r.GetByte(4)
-            && disks.All(d=>d.AvailableBytes>=0&&(ulong)d.AvailableBytes>=r.GetUInt64(2))
-            && snapshot.Services.Any(s=>s.Name=="W3SVC"&&s.State=="running")
-            && snapshot.Services.Any(s=>s.Name=="WAS"&&s.State=="running");
+        var snapshot=r.IsDBNull(5)?null:JsonSerializer.Deserialize<AgentTelemetry>(r.GetString(5),new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var limits=new PlacementLimits(r.GetBoolean(0),checked((int)r.GetUInt32(1)),r.GetUInt64(2),r.GetByte(3),r.GetByte(4));
+        // SQL determines receipt freshness using the database clock.
+        var now=DateTimeOffset.UtcNow;
+        return !r.IsDBNull(6) && r.GetBoolean(6) && ServerHealth.Evaluate(true,true,now,snapshot,limits,Convert.ToInt64(r.GetValue(7)),now).Eligible;
     }
 
     internal static async Task<string?> SelectAsync(MySqlConnection conn,MySqlTransaction tx,string tenant,Guid subscription,CancellationToken token)
