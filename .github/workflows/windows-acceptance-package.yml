@@ -18,6 +18,12 @@ jobs:
         with:
           node-version: '22'
       - run: python installer/build_candidate.py artifacts/ESC-Panel-2016-RC.zip
+      - name: Run Windows QA before uploading the candidate
+        shell: powershell
+        run: |
+          npm.cmd ci --prefix src/Web --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+          ./tests/Run-All.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: ESC-Panel-2016-RC

@@ -41,7 +41,7 @@ def build(output):
         for component in ("Api", "Agent"):
             subprocess.run([dotnet, "publish", f"src/{component}/{component}.csproj",
                             "-c", "Release", "-r", "win-x64", "--self-contained", "true",
-                            "-p:EnableWindowsTargeting=true", "-o", payload / component],
+                            "-p:EnableWindowsTargeting=true", "-p:RuntimeFrameworkVersion=10.0.16", "-o", payload / component],
                            cwd=source, check=True)
             if not (payload / component / (component + ".exe")).is_file():
                 raise RuntimeError(f"Missing published {component} executable.")
