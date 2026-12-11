@@ -93,7 +93,7 @@ Review `needsAttention` rather than risking duplicate messages.
 Linux CI compiles API and the Windows Agent target, runs Core tests, builds Vue
 and runs MariaDB contracts on disposable localhost databases. Fleet fixtures use
 synthetic telemetry and job results; they do not assert IIS, application or
-filesystem success. Windows Server 2022/2025 tests are deferred. Live IIS/FSRM,
+filesystem success. Windows Server 2019/2022/2025 tests are deferred. Live IIS/FSRM,
 NTFS isolation, remote service mTLS, crash recovery and SMTP delivery still require
 appropriate disposable hosts and configured credentials.
 
@@ -122,3 +122,13 @@ requeued by polling. The audited admin recovery endpoint quarantines them,
 including backup/export parent state. Completion and upload finalization reject
 expired tokens, even after a transfer started. No physical deletion is performed
 by the regression fixtures.
+
+### SSL lease recovery
+
+Certificate issuance and failure callbacks require the current lease token, an
+active processing phase and a non-NULL expiry later than database UTC time.
+Expired SSL work stays uncertain until the admin recovery action quarantines it.
+Automatic renewal and enabling automatic SSL reuse/block on unresolved
+`needsAttention` orders for the website or hostname; they do not create a new
+issuance attempt. Review the actual IIS binding and ACME outcome before resolving
+that order. Tests assert database authority and state transitions only.

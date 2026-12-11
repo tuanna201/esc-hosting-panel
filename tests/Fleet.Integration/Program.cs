@@ -200,4 +200,51 @@ await using(var state=conn.CreateCommand())
     state.CommandText="SELECT state FROM hosting_backup_sets WHERE backup_id=@b";state.Parameters.Clear();state.Parameters.AddWithValue("@b",cleanupBackup.ToString("D"));Assert((string?)await state.ExecuteScalarAsync()=="needsAttention","Cleanup parent state not quarantined.");
 }
 Console.WriteLine("PASS expired cleanup/export completion denial, no automatic replay and parent-state quarantine (no physical deletion)");
+// SSL callbacks must retain live authority even before the recovery sweep runs.
+var ssl=new MariaDbAutomaticSslStore(db);
+Assert(await servers.SetEnabledAsync(admin,session,ids[0],true)==AccountStateResult.Success,"Rotated SSL server enable failed.");
+var sourceIdentity=new AgentIdentity(ids[0],"windows",replacement);
+await Sql("UPDATE provisioning_jobs SET port=80,state='succeeded' WHERE job_id=@id; INSERT INTO website_ssl_policies(site_id,mode,provider,renew_before_days,updated_utc) VALUES(@id,'off','acme-http01',30,UTC_TIMESTAMP(6))",("@id",site.ToString("D")));
+var unresolved=(await ssl.GetAsync(admin,session,tenant,site))!.Orders.Single(o=>o.State=="needsAttention").OrderId;
+var enabledSsl=await ssl.SetAutomaticAsync(admin,session,tenant,site,true);
+Assert(enabledSsl.Result==AccountStateResult.Success&&enabledSsl.OrderId==unresolved,"Enabling SSL bypassed quarantined order.");
+await Sql("UPDATE website_ssl_policies SET mode='off' WHERE site_id=@site",("@site",site.ToString("D")));
+
+foreach(var phase in new[]{"validating","finalizing","installing"})
+{
+    var sslOrder=Guid.NewGuid();var sslToken=Guid.NewGuid();
+    await Sql("INSERT INTO website_ssl_orders(order_id,site_id,hostname,provider,state,lease_token,lease_until_utc,created_utc,updated_utc) VALUES(@id,@site,@host,'acme-http01',@phase,@lease,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 10 MINUTE),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@id",sslOrder.ToString("D")),("@site",site.ToString("D")),("@host",phase+".invalid"),("@phase",phase),("@lease",sslToken.ToString("D")));
+    Assert(!await ssl.CompleteIssuedAuthenticatedAsync(identity,sslOrder,sslToken,new string('A',64),DateTime.UtcNow.AddDays(30)),"Cross-server SSL issuance accepted.");
+    Assert(!await ssl.FailAuthenticatedAsync(sourceIdentity,sslOrder,Guid.NewGuid(),"test-failure"),"Wrong SSL token accepted.");
+    foreach(var expiry in new[]{"DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 MINUTE)","NULL"})
+    {
+        await Sql("UPDATE website_ssl_orders SET lease_until_utc="+expiry+" WHERE order_id=@id",("@id",sslOrder.ToString("D")));
+        Assert(!await ssl.CompleteIssuedAuthenticatedAsync(sourceIdentity,sslOrder,sslToken,new string('A',64),DateTime.UtcNow.AddDays(30)),"Expired/missing SSL lease issued certificate.");
+        Assert(!await ssl.FailAuthenticatedAsync(sourceIdentity,sslOrder,sslToken,"test-failure"),"Expired/missing SSL agent failure accepted.");
+        Assert(!await ssl.FailOrderAsync(sslOrder,sslToken,"test-failure"),"Expired/missing internal SSL failure accepted.");
+    }
+    Assert((await recovery.QuarantineExpiredAsync(admin,session))!.Recovered==1,"Expired SSL work not quarantined.");
+    await Sql("UPDATE website_ssl_policies SET mode='automatic' WHERE site_id=@site",("@site",site.ToString("D")));
+    Assert(await ssl.ScheduleRenewalsAsync()==0,"Quarantined SSL automatically replayed by renewal scheduler.");
+    await Sql("UPDATE website_ssl_policies SET mode='off' WHERE site_id=@site; UPDATE website_ssl_orders SET lease_token=@lease,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 10 MINUTE) WHERE order_id=@id",("@site",site.ToString("D")),("@id",sslOrder.ToString("D")),("@lease",sslToken.ToString("D")));
+    Assert(!await ssl.FailOrderAsync(sslOrder,sslToken,"test-failure"),"Internal SSL failure overwrote quarantined state.");
+    await Sql("UPDATE website_ssl_orders SET state=@phase WHERE order_id=@id",("@phase",phase),("@id",sslOrder.ToString("D")));
+    Assert(await ssl.CompleteIssuedAuthenticatedAsync(sourceIdentity,sslOrder,sslToken,new string('A',64),DateTime.UtcNow.AddDays(30)),"Live SSL issuance rejected.");
+    Assert(!await ssl.CompleteIssuedAuthenticatedAsync(sourceIdentity,sslOrder,sslToken,new string('A',64),DateTime.UtcNow.AddDays(30)),"SSL issuance replay accepted.");
+    foreach(var internalWorker in new[]{false,true})
+    {
+        await Sql("UPDATE website_ssl_orders SET state=@phase,lease_token=@lease,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 10 MINUTE) WHERE order_id=@id",("@phase",phase),("@id",sslOrder.ToString("D")),("@lease",sslToken.ToString("D")));
+        Assert(internalWorker?await ssl.FailOrderAsync(sslOrder,sslToken,"test-failure"):await ssl.FailAuthenticatedAsync(sourceIdentity,sslOrder,sslToken,"test-failure"),"Live SSL failure rejected.");
+        Assert(!await ssl.FailOrderAsync(sslOrder,sslToken,"test-failure"),"SSL failure replay accepted.");
+    }
+
+}
+Console.WriteLine("PASS SSL live/expired/missing leases, cross-server/token denial, quarantine, renewal replay denial and completion replay (no ACME or IIS)");
+// A retained/deprovisioned site must never receive a new ACME job or claim an old queued job.
+var retiredOrder=Guid.NewGuid();
+await Sql("INSERT INTO website_ssl_policies(site_id,mode,provider,renew_before_days,updated_utc) VALUES(@site,'automatic','acme-http01',30,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE mode='automatic'; INSERT INTO website_ssl_orders(order_id,site_id,hostname,provider,state,created_utc,updated_utc) VALUES(@id,@site,'retired-ssl.invalid','acme-http01','queued',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@site",target.ToString("D")),("@id",retiredOrder.ToString("D")));
+Assert(await ssl.TryClaimAuthenticatedAsync(identity)is null,"Deprovisioned website SSL order claimed.");
+await Sql("UPDATE website_ssl_orders SET state='cancelled' WHERE order_id=@id",("@id",retiredOrder.ToString("D")));
+Assert(await ssl.ScheduleRenewalsAsync()==0,"Deprovisioned website SSL renewal scheduled.");
+Console.WriteLine("PASS deprovisioned website cannot claim or schedule SSL issuance");
 return 0;

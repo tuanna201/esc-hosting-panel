@@ -1,0 +1,25 @@
+name: Build Windows 2016 acceptance package
+on:
+  push:
+    branches: ['acceptance/windows-2016-rc']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+      - run: python installer/build_candidate.py artifacts/ESC-Panel-2016-RC.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ESC-Panel-2016-RC
+          path: artifacts/ESC-Panel-2016-RC.zip
+          if-no-files-found: error
