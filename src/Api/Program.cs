@@ -12,6 +12,7 @@ using Esc.Panel.Core;
 using Esc.Panel.Data;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddWindowsService(options => options.ServiceName = "ESCPanelApiLab");
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 65536);
@@ -336,7 +337,7 @@ app.Use(async (context,next) =>
 });
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "0.1.0-alpha", provisioning = false }));
+app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "1.0.0-rc.1", provisioning = false }));
 app.MapGet("/api/v1/metrics/services", () => Results.Ok(WindowsServiceStatus.Collect()));
 app.MapGet("/api/v1/metrics/host", async (CancellationToken token) => Results.Ok(await HostMetrics.CollectAsync(token)));
 app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, ILogger<Program> log) =>

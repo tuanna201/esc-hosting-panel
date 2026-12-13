@@ -26,7 +26,7 @@ try {
     $ready = $false
     for ($i = 0; $i -lt 60; $i++) {
         if ($process.HasExited) { throw "API process exited with code $($process.ExitCode)." }
-        try { $response = Invoke-RestMethod -Uri "$base/api/v1/health" -TimeoutSec 1; if ($response.version -eq '0.1.0-alpha' -and $response.provisioning -eq $false) { $ready = $true; break } } catch {}
+        try { $response = Invoke-RestMethod -Uri "$base/api/v1/health" -TimeoutSec 1; if ($response.version -eq '1.0.0-rc.1' -and $response.provisioning -eq $false) { $ready = $true; break } } catch {}
         Start-Sleep -Seconds 1
     }
     if (-not $ready) { throw 'API did not become ready.' }

@@ -1,0 +1,40 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ESC Hosting Panel 1.0 RC (Internal)" Manufacturer="ESC" Version="1.0.0" UpgradeCode="DF354AA8-A2CC-496A-9108-5A05FA78D01F" Scope="perMachine">
+    <Property Id="ESCLAB" Value="0" Secure="yes" />
+    <Launch Condition="Installed OR (ESCLAB = 1 AND MsiNTProductType &lt;&gt; 1)" Message="This internal package is for a disposable Windows Server VM only; set ESCLAB=1 explicitly." />
+    <Property Id="ESCLABSERVICEEXISTS" Secure="yes"><RegistrySearch Id="ExistingLabService" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ESCPanelAgentLab" Name="Type" Type="raw" /></Property>
+    <Launch Condition="Installed OR NOT ESCLABSERVICEEXISTS" Message="A service named ESCPanelAgentLab already exists. Inspect it manually before installing." />
+    <Property Id="ESCAPIEXISTS" Secure="yes">
+      <RegistrySearch Id="ExistingApiService" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ESCPanelApiLab" Name="Type" Type="raw" />
+    </Property>
+    <Launch Condition="Installed OR NOT ESCAPIEXISTS" Message="ESCPanelApiLab already exists. Inspect it before installation." />
+    <MajorUpgrade DowngradeErrorMessage="A newer lab agent is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="ESCROOT" Name="ESC">
+        <Directory Id="LABROOT" Name="HostingPanelLab">
+          <Directory Id="APIFOLDER" Name="Api">
+            <Component Id="ApiService" Guid="*">
+              <File Id="ApiExe" Name="Api.exe" Source="!(bindpath.api)Api.exe" KeyPath="yes" />
+              <ServiceInstall Id="ApiInstall" Name="ESCPanelApiLab" DisplayName="ESC Hosting Panel API (Lab)" Type="ownProcess" Start="demand" ErrorControl="normal" Account="NT AUTHORITY\LocalService" />
+              <ServiceControl Id="ApiControl" Name="ESCPanelApiLab" Stop="both" Remove="uninstall" Wait="yes" />
+            </Component>
+            <Files Include="!(bindpath.api)**">
+              <Exclude Files="!(bindpath.api)Api.exe" />
+            </Files>
+          </Directory>
+          <Directory Id="INSTALLFOLDER" Name="Agent">
+            <Component Id="LabAgentService" Guid="*">
+              <File Id="LabAgentExe" Name="Agent.exe" Source="!(bindpath.agent)Agent.exe" KeyPath="yes" />
+              <ServiceInstall Id="LabAgentInstall" Name="ESCPanelAgentLab" DisplayName="ESC Hosting Panel Agent (Lab)" Type="ownProcess" Start="demand" ErrorControl="normal" Account="NT AUTHORITY\LocalService" />
+              <ServiceControl Id="LabAgentControl" Name="ESCPanelAgentLab" Stop="both" Remove="uninstall" Wait="yes" />
+            </Component>
+            <Files Include="!(bindpath.agent)**">
+              <Exclude Files="!(bindpath.agent)Agent.exe" />
+            </Files>
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+  </Package>
+</Wix>

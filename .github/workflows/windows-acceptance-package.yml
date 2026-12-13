@@ -24,8 +24,16 @@ jobs:
           npm.cmd ci --prefix src/Web --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
           ./tests/Run-All.ps1
+      - name: Build and verify the combined internal MSI
+        shell: powershell
+        run: |
+          dotnet tool install wix --version 5.0.2 --tool-path .tools/wix
+          if ($LASTEXITCODE -ne 0) { throw "WiX installation failed" }
+          ./installer/Build-PanelRC.ps1 -CandidateZip artifacts/ESC-Panel-2016-RC.zip -WixPath .tools/wix/wix.exe
       - uses: actions/upload-artifact@v4
         with:
           name: ESC-Panel-2016-RC
-          path: artifacts/ESC-Panel-2016-RC.zip
+          path: |
+            artifacts/ESC-Panel-2016-RC.zip
+            artifacts/ESC-Panel-2016-RC.msi
           if-no-files-found: error
