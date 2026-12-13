@@ -47,7 +47,7 @@ def build(output):
                 raise RuntimeError(f"Missing published {component} executable.")
         shutil.copytree(web / "dist", payload / "Api" / "wwwroot", dirs_exist_ok=True)
         shutil.copytree(source / "db", payload / "Api" / "db")
-        for name in ("Install-AgentLab.ps1", "Check-Prerequisites.ps1"):
+        for name in ("Install-AgentLab.ps1", "Check-Prerequisites.ps1", "Test-Panel2016.ps1"):
             shutil.copy2(source / "installer" / name, payload)
         shutil.copytree(source / "docs", payload / "docs")
         paths = sorted(p for p in payload.rglob("*") if p.is_file())

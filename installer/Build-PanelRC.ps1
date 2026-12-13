@@ -43,6 +43,15 @@ try {
         }
     }
     Write-Host "PASS MSI payload: $($expected.Count) files verified against SHA-256 manifest"
+    foreach ($component in @('Api','Agent')) {
+        $runtimeFile = Join-Path $root "$component\$component.runtimeconfig.json"
+        $runtime = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
+        $framework = @($runtime.runtimeOptions.includedFrameworks | Where-Object Name -eq 'Microsoft.NETCore.App')
+        if ($framework.Count -ne 1 -or $framework[0].version -ne '10.0.16') {
+            throw "Unexpected bundled .NET runtime in $component"
+        }
+        Write-Host "PASS $component runtime $($framework[0].version)"
+    }
     [IO.File]::Copy($msi, $output, $false)
     Get-FileHash -LiteralPath $output -Algorithm SHA256 | Format-List
 } finally {
