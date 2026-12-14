@@ -90,11 +90,15 @@ try {
  if(noTls.StatusCode != HttpStatusCode.Unauthorized) throw new Exception("Agent endpoint allowed HTTP.");
  using var unknown=MakeHttp(rogue);
  try { var denied=await unknown.PostAsync("https://127.0.0.1:18576/agent/v1/jobs/claim",null); if(denied.StatusCode != HttpStatusCode.Unauthorized) throw new Exception("Unregistered certificate accepted."); } catch (HttpRequestException) { /* handshake rejection is also acceptable */ }
+ var testQueue = new MariaDbJobQueue(db);
+ var firstJob = await testQueue.EnqueueSiteAsync(new QueueSiteRequest("tenant-a", "lab-test", "server-a", "windows",
+    "lab-first-claim-" + Guid.NewGuid().ToString("N"), new SiteRequest("mtlsfirst", "mtls-first.example.com", 80)));
  using var good=MakeHttp(client);
  var result=await good.PostAsync("https://127.0.0.1:18576/agent/v1/jobs/claim",null);
  if(result.StatusCode != HttpStatusCode.OK) throw new Exception("Registered agent did not receive a job: " + result.StatusCode);
  using var payload=JsonDocument.Parse(await result.Content.ReadAsStringAsync());
  var jobId=payload.RootElement.GetProperty("jobId").GetGuid(); var lease=payload.RootElement.GetProperty("leaseToken").GetGuid();
+ if (jobId != firstJob.JobId) throw new Exception("Registered agent claimed an unexpected fixture job.");
  if (!runIis) {
   var pretend=await good.PostAsJsonAsync($"https://127.0.0.1:18576/agent/v1/jobs/{jobId}/complete",new { leaseToken=lease, verifiedSuccess=true });
   if(pretend.StatusCode != HttpStatusCode.Conflict) throw new Exception("Unverified success accepted.");
@@ -102,7 +106,6 @@ try {
  var failure=await good.PostAsJsonAsync($"https://127.0.0.1:18576/agent/v1/jobs/{jobId}/complete",new { leaseToken=lease, verifiedSuccess=false });
  if(failure.StatusCode != HttpStatusCode.OK) throw new Exception("Failed result rejected.");
  Console.WriteLine("PASS local mTLS handshake, certificate enrollment, job claim and fail-closed completion");
- var testQueue = new MariaDbJobQueue(db);
  await testQueue.EnqueueSiteAsync(new QueueSiteRequest("tenant-a", "lab-test", "server-a", "windows", "lab-agent-" + Guid.NewGuid().ToString("N"), new SiteRequest("labsite", "lab.example.com", 80)));
  using var agent = new LocalLabAgentClient(client, root);
  await agent.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(CancellationToken.None), WindowsServiceStatus.Collect()));
@@ -138,6 +141,7 @@ try {
  var workerStart = new ProcessStartInfo(dotnet) { UseShellExecute=false, CreateNoWindow=true, RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true };
  workerStart.ArgumentList.Add(Path.GetFullPath(Path.Combine("src","Agent","bin","Debug","net10.0-windows","Agent.dll")));
  workerStart.Environment["ESC_AGENT_LAB_SERVICE"]="1"; workerStart.Environment["ESC_AGENT_LAB_STDIN_SHUTDOWN"]="1";
+ workerStart.Environment["ESC_AGENT_LAB_CLAIM_ONLY"]="1";
  workerStart.Environment["ESC_AGENT_LAB_CLIENT_PFX"]=clientPath; workerStart.Environment["ESC_AGENT_LAB_CLIENT_PFX_PASSWORD"]=clientPassword; workerStart.Environment["ESC_AGENT_LAB_CA"]=caPath;
  using var worker = Process.Start(workerStart) ?? throw new Exception("Cannot start agent worker.");
  var workerOut=worker.StandardOutput.ReadToEndAsync(); var workerErr=worker.StandardError.ReadToEndAsync();
