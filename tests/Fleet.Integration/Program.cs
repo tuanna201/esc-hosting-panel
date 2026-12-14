@@ -116,6 +116,23 @@ Assert((await automation.GetScheduleAsync(admin,session,tenant,second.JobId))?.E
 Console.WriteLine("PASS backup storage and schedule default/configured roundtrips");
 // Source artifacts stay at their original storage identity during migration.
 await Sql("UPDATE hosting_backup_sets SET state='ready',manifest_sha256=@sha,total_size_bytes=1 WHERE backup_id=@b; INSERT INTO hosting_backup_items(item_id,backup_id,item_kind,state,size_bytes,sha256,storage_key) VALUES(UUID(),@b,'files','succeeded',1,@sha,@key); UPDATE provisioning_jobs SET state='succeeded' WHERE job_id=@target",("@sha",new string('E',64)),("@b",backup.ToString("D")),("@key",site.ToString("N")+"/"+backup.ToString("N")+"/files.zip"),("@target",second.JobId.ToString("D")));
+var backupStore = new MariaDbBackupStore(db);
+var requestedBackup = await backupStore.RequestCreateAsync(admin, session, tenant, second.JobId, "files", 7);
+Assert(requestedBackup.Result == AccountStateResult.Success, "Backup fixture could not be queued.");
+var backupAgent = new AgentIdentity(ids[1], "windows", pins[1]);
+var backupClaims = await Task.WhenAll(backupStore.TryClaimAuthenticatedAsync(backupAgent), backupStore.TryClaimAuthenticatedAsync(backupAgent));
+var claimedBackup = backupClaims.Single(x => x is not null)!;
+Assert(claimedBackup.OperationId == requestedBackup.OperationId && claimedBackup.BackupId == requestedBackup.BackupId,
+    "Backup claim was lost or claimed the wrong operation.");
+var backupRows = await backupStore.ListAsync(admin, session, tenant, second.JobId);
+Assert(backupRows?.Any(x => x.BackupId == requestedBackup.BackupId && x.State == "running" && x.LastOperationState == "leased") == true,
+    "Backup claim did not atomically update both states.");
+var artifact = claimedBackup.Items.Single();
+var artifactSha = new string('B', 64);
+Assert(await backupStore.CompleteAuthenticatedAsync(backupAgent, claimedBackup.OperationId, claimedBackup.LeaseToken,
+    [new BackupItemResult(artifact.ItemId, "files", null, null, 1, artifactSha, "fixture/files.zip", "succeeded", null)],
+    1, artifactSha, true, null), "Backup completion rejected the verified claim.");
+Console.WriteLine("PASS exclusive backup claim updates both operation and backup set");
 Guid targetSubscription;
 await using(var sub=conn.CreateCommand()){sub.CommandText="SELECT subscription_id FROM hosting_websites WHERE site_id=@site";sub.Parameters.AddWithValue("@site",second.JobId.ToString("D"));targetSubscription=Guid.Parse((string)(await sub.ExecuteScalarAsync())!);}
 // Shared storage metadata is synthetic; this test asserts DB contracts, not artifact downloads.

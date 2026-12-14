@@ -81,7 +81,24 @@ ORDER BY o.created_utc,o.operation_id LIMIT 1 FOR UPDATE SKIP LOCKED";select.Par
 FROM hosting_backup_items i
 LEFT JOIN website_databases d ON d.database_id=i.database_id
 WHERE i.backup_id=@backup ORDER BY i.item_kind,i.item_id";itemCmd.Parameters.AddWithValue("@backup",backupId.ToString("D"));await using var r=await itemCmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))items.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.IsDBNull(2)?null:Guid.Parse(r.GetString(2)),r.IsDBNull(3)?null:r.GetString(3),r.IsDBNull(4)?null:r.GetString(4)));}
-        var lease=Guid.NewGuid();await using(var update=conn.CreateCommand()){update.Transaction=tx;update.CommandText=@"UPDATE hosting_backup_operations o JOIN hosting_backup_sets b ON b.backup_id=o.backup_id SET o.state='leased',o.lease_token=@lease,o.lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 MINUTE),b.state='running' WHERE o.operation_id=@op AND o.state='queued' AND b.state='queued'";update.Parameters.AddWithValue("@lease",lease.ToString("D"));update.Parameters.AddWithValue("@op",opId.ToString("D"));if(await update.ExecuteNonQueryAsync(token)!=1)return null;}
+        var lease = Guid.NewGuid();
+        await using (var updateOperation = conn.CreateCommand())
+        {
+            updateOperation.Transaction = tx;
+            updateOperation.CommandText = @"UPDATE hosting_backup_operations
+SET state='leased',lease_token=@lease,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 30 MINUTE)
+WHERE operation_id=@op AND state='queued'";
+            updateOperation.Parameters.AddWithValue("@lease", lease.ToString("D"));
+            updateOperation.Parameters.AddWithValue("@op", opId.ToString("D"));
+            if (await updateOperation.ExecuteNonQueryAsync(token) != 1) return null;
+        }
+        await using (var updateBackup = conn.CreateCommand())
+        {
+            updateBackup.Transaction = tx;
+            updateBackup.CommandText = "UPDATE hosting_backup_sets SET state='running' WHERE backup_id=@backup AND state='queued'";
+            updateBackup.Parameters.AddWithValue("@backup", backupId.ToString("D"));
+            if (await updateBackup.ExecuteNonQueryAsync(token) != 1) return null;
+        }
         await using var expiry=conn.CreateCommand();expiry.Transaction=tx;expiry.CommandText="SELECT lease_until_utc FROM hosting_backup_operations WHERE operation_id=@op";expiry.Parameters.AddWithValue("@op",opId.ToString("D"));var expires=DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token)??throw new InvalidOperationException("Missing backup lease expiry.")),DateTimeKind.Utc);await tx.CommitAsync(token);return new(opId,lease,backupId,siteId,subscriptionId,storageLayoutVersion,scope,documentRoot,storageProvider,storageEndpoint,storageRegion,storageBucket,storagePrefix,items,expires);
     }
 
