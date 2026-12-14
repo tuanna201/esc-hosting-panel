@@ -14,6 +14,7 @@ var db = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_DATABASE") ?? throw 
 var options = new MySqlConnectionStringBuilder(db);
 var vmRoot = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_IIS_ROOT");
 var runIis = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_IIS_VM") == "DISPOSABLE_VM_ONLY" && !string.IsNullOrWhiteSpace(vmRoot) && Path.IsPathFullyQualified(vmRoot);
+var runBackup = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_BACKUP_VM") == "DISPOSABLE_VM_ONLY";
 var testPort = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_PORT") == "23317" ? 23317u : 23316u;
 if (options.Server != "127.0.0.1" || options.Port != testPort || options.Database != "esc_panel_test" || Environment.GetEnvironmentVariable("ESC_PANEL_DISPOSABLE_DB") != "1") throw new Exception("Disposable database required.");
 var rootPath = Path.Combine(Environment.CurrentDirectory, ".tools", "mtls-tests", Guid.NewGuid().ToString("N"));
@@ -65,6 +66,11 @@ start.ArgumentList.Add(api);
 start.Environment["Logging__LogLevel__Microsoft.AspNetCore.Server.Kestrel"]="Debug"; start.Environment["ESC_PANEL_EXPERIMENTAL_AUTH"]="1"; start.Environment["ESC_PANEL_DATABASE"]=db;
 if (testPort == 23317) start.Environment["ESC_PANEL_LAB_TEST_PORT"]="23317";
 if (runIis) start.Environment["ESC_PANEL_LAB_IIS_SUCCESS"]="DISPOSABLE_VM_ONLY";
+if (runBackup)
+{
+ start.Environment["ESC_PANEL_LAB_BACKUP"]="DISPOSABLE_VM_ONLY";
+ start.Environment["ESC_PANEL_LAB_RESTORE"]="DISPOSABLE_VM_ONLY";
+}
 start.Environment["ESC_PANEL_JWT_KEY"]=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 start.Environment["ESC_PANEL_LAB_STDIN_SHUTDOWN"]="1"; start.Environment["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"]="1"; start.Environment["ESC_PANEL_AGENT_CA"]=caPath;
 start.Environment["ESC_PANEL_TLS_PFX"]=serverPath; start.Environment["ESC_PANEL_TLS_PFX_PASSWORD"]=password;
@@ -167,6 +173,11 @@ try {
       "lab-scm-" + Guid.NewGuid().ToString("N"), new SiteRequest("labscm", "scm.example.com", 80)));
   await VerifyWindowsServiceAsync(db, scmJob.JobId, caPath, clientPath, clientPassword);
   Console.WriteLine("PASS Windows Agent lab polling worker (Windows Service under LocalService)");
+ }
+ if (runBackup)
+ {
+  var customerToken=customerJson.RootElement.GetProperty("accessToken").GetString()!;
+  await BackupRestoreVmSmoke.RunAsync(db, health, agent, customerToken);
  }
  if (runIis) {
   var host = "esc-" + Guid.NewGuid().ToString("N") + ".invalid";
