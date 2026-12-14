@@ -40,12 +40,10 @@ if (args.Length == 1 && args[0] == "--iis-vm-smoke")
 if (args.Length == 1 && args[0] == "--lab-check")
 {
     if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ENABLE") != "1") { Console.Error.WriteLine("Local lab mode is disabled."); return 64; }
-    var certPath = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX");
-    var certPassword = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX_PASSWORD");
     var caPath = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
-    if (string.IsNullOrEmpty(certPath) || string.IsNullOrEmpty(certPassword) || string.IsNullOrEmpty(caPath)) { Console.Error.WriteLine("Laboratory certificates are not configured."); return 64; }
+    if (string.IsNullOrWhiteSpace(caPath)) { Console.Error.WriteLine("Laboratory certificates are not configured."); return 64; }
     try {
-        using var cert = X509CertificateLoader.LoadPkcs12FromFile(certPath, certPassword, X509KeyStorageFlags.UserKeySet);
+        using var cert = AgentCertificateSource.LoadClient();
         using var root = X509CertificateLoader.LoadCertificateFromFile(caPath);
         using var client = new LocalLabAgentClient(cert, root);
         Console.WriteLine(await client.CheckOnceAsync());
@@ -85,6 +83,7 @@ var builder = Host.CreateApplicationBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Services.AddWindowsService(options => options.ServiceName = "ESCPanelAgentLab");
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHostedService<Worker>();
 var serviceHost = builder.Build();
 if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") == "1" && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_STDIN_SHUTDOWN") == "1")
@@ -101,22 +100,123 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             try { await Task.Delay(Timeout.InfiniteTimeSpan, token); } catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             return;
         }
-        var path = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX");
-        var password = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX_PASSWORD");
         var ca = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
-        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(ca)) { logger.LogError("Lab certificates are missing. Polling is disabled."); return; }
+        if (string.IsNullOrWhiteSpace(ca)) { logger.LogError("Lab certificates are missing. Polling is disabled."); return; }
         try
         {
-            using var cert = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.UserKeySet);
+            using var cert = AgentCertificateSource.LoadClient();
             using var root = X509CertificateLoader.LoadCertificateFromFile(ca);
-            using var client = new LocalLabAgentClient(cert, root);
+            var remoteEndpoint = Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_QA_ENDPOINT");
+            Uri? remoteUri = null;
+            if (!string.IsNullOrWhiteSpace(remoteEndpoint))
+            {
+                if (Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_QA") != "ISOLATED_QA_ONLY" ||
+                    !Uri.TryCreate(remoteEndpoint, UriKind.Absolute, out remoteUri))
+                    throw new InvalidOperationException("Remote QA endpoint requires explicit isolated QA acknowledgement.");
+            }
+            var remoteExecution=Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_EXECUTION")=="DISPOSABLE_VM_ONLY";
+            using var client = new LocalLabAgentClient(cert, root, remoteUri,remoteExecution);
             var executeIis = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
+            var executeWebsiteOps = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY";
+            var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
+            var executeFileManager = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY";
+            var executeDatabases = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY";
+            var executeBackup = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY";
+            var executeRestore = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY";
+            var executeRetentionProof = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION_VERIFY") == "DISPOSABLE_VM_ONLY";
+            var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
+            var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
+            var collectUsage = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_USAGE") == "DISPOSABLE_VM_ONLY";
+            var executeFsrm = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM") == "DISPOSABLE_VM_ONLY";
+            var executeGithubDeploy = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_GITHUB_DEPLOY") == "DISPOSABLE_VM_ONLY";
+            var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
+            var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
             var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
-            if (executeIis && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
+            var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
+            if (remoteUri is not null && !remoteExecution && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
+                throw new InvalidOperationException("Remote QA permits telemetry only.");
+            if(remoteExecution&&executeRetention)throw new InvalidOperationException("Remote QA backup deletion remains disabled.");
+            if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore || executeRetentionProof || collectUsage || executeFsrm || executeGithubDeploy) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
+            if (executeAcmeStaging && (string.IsNullOrWhiteSpace(acmeEmail) || string.IsNullOrWhiteSpace(acmeKeyFile) || !Path.IsPathFullyQualified(acmeKeyFile)))
+                throw new InvalidOperationException("ACME staging email and protected account key path are required.");
+            if (executeFsrm && Environment.GetEnvironmentVariable("ESC_FSRM_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
+                throw new InvalidOperationException("FSRM disposable-VM acknowledgement is required.");
+            var nextUsageUtc=DateTime.MinValue;
+            var nextFsrmUtc=DateTime.MinValue;
             while (!token.IsCancellationRequested)
             {
-                try { await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()), token); var result = executeIis ? await client.ProvisionOnceAsync(privateRoot!, token) : await client.CheckOnceAsync(token); logger.LogInformation("Lab agent result: {Result}", result); }
+                try
+                {
+                    await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()), token);
+                    if(executeFsrm && DateTime.UtcNow>=nextFsrmUtc)
+                    {
+                        var fsrm=await client.ReconcileFsrmAsync(privateRoot!,token);
+                        logger.LogInformation("FSRM hard quotas reconciled: {Configured}; failed: {Failed}",fsrm.Configured,fsrm.Failed);
+                        nextFsrmUtc=DateTime.UtcNow.AddMinutes(5);
+                    }
+                    if(collectUsage && DateTime.UtcNow>=nextUsageUtc)
+                    {
+                        var usage=await client.PublishWebsiteUsageAsync(privateRoot!,token);
+                        logger.LogInformation("Website quota usage reported: {Reported}; failed: {Failed}",usage.Reported,usage.Failed);
+                        nextUsageUtc=DateTime.UtcNow.AddMinutes(5);
+                    }
+                    if (executeIis || claimWithoutExecution)
+                    {
+                        var result = executeIis ? await client.ProvisionOnceAsync(privateRoot!, token) : await client.CheckOnceAsync(token);
+                        logger.LogInformation("Lab provisioning result: {Result}", result);
+                    }
+                    if (executeWebsiteOps)
+                    {
+                        var operation = await client.RunWebsiteOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab website operation result: {Result}", operation);
+                    }
+                    if (executeFileManager)
+                    {
+                        var files = await client.RunFileOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab File Manager result: {Result}", files);
+                    }
+                    if (executeGithubDeploy)
+                    {
+                        var deployment = await client.RunGithubDeploymentOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab GitHub deployment result: {Result}", deployment);
+                    }
+                    if (executeDatabases)
+                    {
+                        var database = await client.RunDatabaseOperationOnceAsync(token);
+                        logger.LogInformation("Lab database provisioning result: {Result}", database);
+                    }
+                    if (executeBackup)
+                    {
+                        var backup = await client.RunBackupOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab backup result: {Result}", backup);
+                    }
+                    if (executeRestore)
+                    {
+                        var restore = await client.RunRestoreOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab restore result: {Result}", restore);
+                    }
+                    if (executeRetentionProof)
+                    {
+                        var proof=await client.VerifyRetainedBackupOnceAsync(privateRoot!,token);
+                        logger.LogInformation("Lab retained backup verification: {Result}",proof);
+                    }
+                    if (executeRetention)
+                    {
+                        var cleanup = await client.RunRetentionCleanupOnceAsync(token);
+                        logger.LogInformation("Lab retention cleanup result: {Result}", cleanup);
+                    }
+                    if (executeExport)
+                    {
+                        var export = await client.RunBackupExportOnceAsync(token);
+                        logger.LogInformation("Lab backup export result: {Result}", export);
+                    }
+                    if (executeAcmeStaging)
+                    {
+                        var ssl = await client.RunAcmeStagingOnceAsync(privateRoot!, acmeEmail!, acmeKeyFile!, token);
+                        logger.LogInformation("ACME staging result: {Result}", ssl);
+                    }
+                }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
                 catch (Exception) { logger.LogWarning("Local lab polling failed; retrying later. Claimed jobs are never automatically replayed."); }
                 await Task.Delay(TimeSpan.FromSeconds(10), token);
