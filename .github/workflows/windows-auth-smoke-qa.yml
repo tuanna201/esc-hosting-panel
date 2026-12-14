@@ -1,0 +1,31 @@
+name: Windows auth and mTLS QA smoke
+on:
+  push:
+    branches: ['qa/auth-smoke-windows-2016']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify and unpack MariaDB portable
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $ProgressPreference='SilentlyContinue'
+          $target=Join-Path $env:RUNNER_TEMP 'esc-mariadb-10.11.19'
+          $archive=Join-Path $env:RUNNER_TEMP 'esc-mariadb-10.11.19.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://archive.mariadb.org/mariadb-10.11.19/winx64-packages/mariadb-10.11.19-winx64.zip' -OutFile $archive -TimeoutSec 180
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '398ea30e5036010bbebe01d2b1804280424dcc2626e36d8e95155c04d25a0490') { throw 'MariaDB archive checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $target
+      - name: Run auth and mTLS smoke with disposable MariaDB
+        shell: powershell
+        run: |
+          $bin=Join-Path $env:RUNNER_TEMP 'esc-mariadb-10.11.19\mariadb-10.11.19-winx64\bin'
+          ./tests/Run-DisposableMariaDb.ps1 -MariaDbBin $bin
