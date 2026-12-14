@@ -245,9 +245,26 @@ internal static class RestoreExecutionAction
     private static void VerifyFileRestoreSecurity(string path, string expected)
     {
         const AccessControlSections sections = AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group;
-        var actual = new DirectoryInfo(path).GetAccessControl(sections).GetSecurityDescriptorSddlForm(sections);
-        if (!string.Equals(actual, expected, StringComparison.Ordinal))
+        const ControlFlags accessFlags = ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected;
+        var actualDescriptor = new DirectoryInfo(path).GetAccessControl(sections).GetSecurityDescriptorSddlForm(sections);
+        var actual = new RawSecurityDescriptor(actualDescriptor);
+        var original = new RawSecurityDescriptor(expected);
+        // NTFS can set the auto-inherited bookkeeping flag even when the protected DACL is unchanged.
+        if (!Equals(actual.Owner, original.Owner) || !Equals(actual.Group, original.Group) ||
+            (actual.ControlFlags & accessFlags) != (original.ControlFlags & accessFlags) ||
+            !SameAccessRules(actual.DiscretionaryAcl, original.DiscretionaryAcl))
             throw new InvalidOperationException("Restore directory security differs from the original.");
+    }
+
+    private static bool SameAccessRules(RawAcl? left, RawAcl? right)
+    {
+        if (left is null || right is null) return left is null && right is null;
+        if (left.BinaryLength != right.BinaryLength) return false;
+        var leftBytes = new byte[left.BinaryLength];
+        var rightBytes = new byte[right.BinaryLength];
+        left.GetBinaryForm(leftBytes, 0);
+        right.GetBinaryForm(rightBytes, 0);
+        return leftBytes.AsSpan().SequenceEqual(rightBytes);
     }
 
     private static async Task<PreparedRestore> PrepareSqlServerAsync(Guid operationId,Guid databaseId,string databaseName,string loginName,string artifactPath,string backupRoot,CancellationToken token)
