@@ -1024,7 +1024,7 @@ if (experimentalAuth)
         try
         {
             var result = await jobs!.GetAsync(tenantId, jobId, token);
-            await LogDecision(principal.SubjectId, "job.read", result is null ? "not_found" : "success", token);
+            await LogDecision(principal.SubjectId, "job.read", result is null ? "failure" : "success", token);
             return result is null ? Results.NotFound() : Results.Ok(result);
         }
         catch (ArgumentException) { return Results.BadRequest(); }

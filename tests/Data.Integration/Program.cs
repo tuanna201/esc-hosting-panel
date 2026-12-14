@@ -221,6 +221,27 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  fixtureMembership.CommandText = "INSERT INTO account_tenants (account_id,tenant_id) VALUES (@id,'tenant-a')";
  fixtureMembership.Parameters.AddWithValue("@id", fixtureId.ToString("D"));
  await fixtureMembership.ExecuteNonQueryAsync();
+ await using var fixturePlan = conn.CreateCommand();
+ fixturePlan.CommandText = """
+ INSERT INTO panel_tenants (tenant_id,display_name,created_utc)
+ VALUES ('tenant-a','Auth smoke',UTC_TIMESTAMP(6))
+ ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id);
+ UPDATE hosting_servers SET agent_cert_sha256=@fixturePin WHERE server_id='server-b';
+ INSERT INTO hosting_service_plans
+ (plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,
+  max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,
+  disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,
+  cpu_limit_percent,private_memory_mb,created_utc,updated_utc)
+ VALUES ('3bdde8e8-be92-4a8a-8ccc-9c63d1b5db31','auth-smoke','Auth smoke',4,4,4,4,4,4,1000,1000,1000,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ INSERT INTO hosting_subscriptions
+ (subscription_id,tenant_id,plan_id,display_name,starts_utc,created_utc,updated_utc)
+ VALUES ('849a67e5-6fa4-4021-b2e8-62b4b8ff5328','tenant-a','3bdde8e8-be92-4a8a-8ccc-9c63d1b5db31','Auth smoke',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ """;
+ // Reserve server-b for the auth smoke so its queued jobs are not visible
+ // to the mTLS worker enrolled on server-a.
+ fixturePlan.Parameters.AddWithValue("@fixturePin",
+     Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+ await fixturePlan.ExecuteNonQueryAsync();
  Console.WriteLine("PASS local auth test fixture created");
 }
 return 0;
