@@ -226,6 +226,7 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  INSERT INTO panel_tenants (tenant_id,display_name,created_utc)
  VALUES ('tenant-a','Auth smoke',UTC_TIMESTAMP(6))
  ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id);
+ UPDATE hosting_servers SET agent_cert_sha256=@fixturePin WHERE server_id='server-a';
  INSERT INTO hosting_service_plans
  (plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,
   max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,
@@ -236,6 +237,10 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  (subscription_id,tenant_id,plan_id,display_name,starts_utc,created_utc,updated_utc)
  VALUES ('849a67e5-6fa4-4021-b2e8-62b4b8ff5328','tenant-a','3bdde8e8-be92-4a8a-8ccc-9c63d1b5db31','Auth smoke',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
  """;
+ // Placement requires an enrolled lab server. The mTLS suite replaces this
+ // placeholder with the fingerprint of its generated client certificate.
+ fixturePlan.Parameters.AddWithValue("@fixturePin",
+     Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
  await fixturePlan.ExecuteNonQueryAsync();
  Console.WriteLine("PASS local auth test fixture created");
 }
