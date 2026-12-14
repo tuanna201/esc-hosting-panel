@@ -30,7 +30,8 @@ try {
  if($me.role -ne 'Customer' -or @($me.tenants) -notcontains 'tenant-a'){throw 'Principal scope mismatch'}
  $headers=@{ Authorization = "Bearer $($login.accessToken)" }
  $jobResponse=Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-a/jobs" -Headers $headers
- $jobs=@($jobResponse.Content | ConvertFrom-Json)
+ $jobs=$jobResponse.Content | ConvertFrom-Json
+ $jobs=@($jobs)
  if($jobs.Count -lt 1 -or @($jobs | Where-Object { $_.platform -ne 'windows' -or $_.state -notin @('queued','leased','succeeded','needsAttention') }).Count -ne 0){throw 'Unexpected tenant jobs'}
  if (@($jobs | Where-Object { $_.state -eq 'leased' -and $_.leaseExpired -eq $true }).Count -lt 1) { throw 'Expired lease was not exposed for review' }
  try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-b/jobs" -Headers $headers | Out-Null; throw 'Cross-tenant access allowed' }
