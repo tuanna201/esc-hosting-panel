@@ -29,20 +29,23 @@ try {
  $me=Invoke-RestMethod -Uri "$base/api/v1/auth/me" -Headers @{ Authorization = "Bearer $($login.accessToken)" }
  if($me.role -ne 'Customer' -or @($me.tenants) -notcontains 'tenant-a'){throw 'Principal scope mismatch'}
  $headers=@{ Authorization = "Bearer $($login.accessToken)" }
- $jobs=@((Invoke-RestMethod -Uri "$base/api/v1/tenants/tenant-a/jobs" -Headers $headers) | ForEach-Object { $_ })
- if($jobs.Count -lt 1 -or @($jobs | Where-Object { $_.platform -ne 'windows' -or $_.state -notin @('queued','leased','succeeded') }).Count -ne 0){throw 'Unexpected tenant jobs'}
+ $jobResponse=Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-a/jobs" -Headers $headers
+ $jobs=@($jobResponse.Content | ConvertFrom-Json)
+ if($jobs.Count -lt 1 -or @($jobs | Where-Object { $_.platform -ne 'windows' -or $_.state -notin @('queued','leased','succeeded','needsAttention') }).Count -ne 0){throw 'Unexpected tenant jobs'}
  if (@($jobs | Where-Object { $_.state -eq 'leased' -and $_.leaseExpired -eq $true }).Count -lt 1) { throw 'Expired lease was not exposed for review' }
  try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-b/jobs" -Headers $headers | Out-Null; throw 'Cross-tenant access allowed' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 403){throw} }
  CheckStatus "$base/api/v1/tenants/tenant-a/jobs" GET '' 401
  $postHeaders=@{ Authorization = "Bearer $($login.accessToken)"; 'Idempotency-Key' = 'http-test-123456' }
- $createBody = '{"serverId":"server-a","platform":"windows","name":"httpdemo","hostname":"http.example.com","port":80}'
- try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -ContentType 'application/json' -Body $createBody | Out-Null; throw 'Anonymous create accepted' }
+ CheckStatus "$base/api/v1/tenants/tenant-a/jobs" POST '{}' 409
+ $websites="$base/api/v1/tenants/tenant-a/websites"
+ $createBody = '{"serverId":"server-a","platform":"windows","subscriptionId":"849a67e5-6fa4-4021-b2e8-62b4b8ff5328","name":"httpdemo","hostname":"http.example.com","port":80}'
+ try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -ContentType 'application/json' -Body $createBody | Out-Null; throw 'Anonymous create accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 401){throw} }
- try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-a","platform":"windows","name":"../bad","hostname":"bad..example","port":0}' | Out-Null; throw 'Invalid site accepted' }
+ try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-a","platform":"windows","name":"../bad","hostname":"bad..example","port":0}' | Out-Null; throw 'Invalid site accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 400){throw} }
- $created=Invoke-RestMethod -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody
- $again=Invoke-RestMethod -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody
+ $created=Invoke-RestMethod -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody
+ $again=Invoke-RestMethod -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody
  if(-not $created.jobId -or $created.existing -or -not $again.existing -or $again.jobId -ne $created.jobId -or $created.state -ne 'queued'){throw 'Job idempotency failed'}
  $detail=Invoke-RestMethod -Uri "$base/api/v1/tenants/tenant-a/jobs/$($created.jobId)" -Headers $headers
  if($detail.jobId -ne $created.jobId -or $detail.siteName -ne 'httpdemo' -or $detail.hostname -ne 'http.example.com' -or $detail.state -ne 'queued'){throw 'Job detail lookup failed'}
@@ -50,16 +53,17 @@ try {
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404){throw} }
  try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-b/jobs/$($created.jobId)" -Headers $headers | Out-Null; throw 'Cross-tenant job detail allowed' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 403){throw} }
- try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-b","platform":"windows","name":"httpdemo","hostname":"http.example.com","port":80}' | Out-Null; throw 'Conflicting key accepted' }
+ try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-b","platform":"windows","subscriptionId":"849a67e5-6fa4-4021-b2e8-62b4b8ff5328","name":"httpdemo","hostname":"http.example.com","port":80}' | Out-Null; throw 'Conflicting key accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 409){throw} }
  $postHeaders['Idempotency-Key']='http-test-987654'
- try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-a/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"unassigned","platform":"windows","name":"httpdemo","hostname":"http.example.com","port":80}' | Out-Null; throw 'Unassigned server accepted' }
+ try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"unassigned","platform":"windows","subscriptionId":"849a67e5-6fa4-4021-b2e8-62b4b8ff5328","name":"httpdemo","hostname":"http.example.com","port":80}' | Out-Null; throw 'Unassigned server accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 403){throw} }
- try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-b/jobs" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody | Out-Null; throw 'Cross-tenant create accepted' }
+ try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-b/websites" -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody | Out-Null; throw 'Cross-tenant create accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 403){throw} }
 
  if ($env:ESC_PANEL_DISPOSABLE_DB -eq '1') {
-  $client=Join-Path (Split-Path -Parent $PSScriptRoot) '.tools\mariadb\mariadb-11.8.10-winx64\bin\mariadb.exe'
+  $client=$env:ESC_PANEL_TEST_MARIADB_EXE
+  if(-not $client){throw 'Disposable MariaDB client path is required.'}
   & $client --no-defaults --protocol=tcp --skip-ssl -h 127.0.0.1 -P 23316 -u root esc_panel_test -e "UPDATE panel_accounts SET enabled=0 WHERE username='auth-test'"
   if($LASTEXITCODE -ne 0){throw 'Disabling test account failed'}
   try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/auth/me" -Headers $headers | Out-Null; throw 'Disabled account token accepted' }
