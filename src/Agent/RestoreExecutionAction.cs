@@ -42,7 +42,8 @@ internal static class RestoreExecutionAction
         var sourceSite=artifactSiteId??siteId;
         var sourceBackup=artifactBackupId??backupId;
         var backupRoot=RequiredSafeDirectory("ESC_AGENT_LAB_BACKUP_ROOT");
-        var cacheRoot=Path.Combine(backupRoot,".restore-cache",operationId.ToString("N"));
+        // SQL Server 2017 cannot open backup files through a dot-prefixed directory on Windows.
+        var cacheRoot=Path.Combine(backupRoot,"restore-cache",operationId.ToString("N"));
         if(Directory.Exists(cacheRoot))SafeDeleteTree(cacheRoot);
         Directory.CreateDirectory(cacheRoot);EnsureNoReparse(new DirectoryInfo(cacheRoot));
 
@@ -442,7 +443,7 @@ internal static class RestoreExecutionAction
 
     private static async Task<bool> RollbackAppliedAsync(IReadOnlyList<PreparedRestore> applied){var ok=true;for(var i=applied.Count-1;i>=0;i--){try{await applied[i].RollbackAsync(CancellationToken.None);}catch{ok=false;}}return ok;}
     private static async Task CleanupPreparedAsync(IReadOnlyList<PreparedRestore> prepared){for(var i=prepared.Count-1;i>=0;i--)try{await prepared[i].CleanupAsync(CancellationToken.None);}catch{}}
-    private static string EnsureRestoreWork(string backupRoot,Guid op){var root=Path.Combine(backupRoot,".restore-work");Directory.CreateDirectory(root);EnsureNoReparse(new DirectoryInfo(root));var work=Path.Combine(root,op.ToString("N"));Directory.CreateDirectory(work);EnsureNoReparse(new DirectoryInfo(work));return work;}
+    private static string EnsureRestoreWork(string backupRoot,Guid op){var root=Path.Combine(backupRoot,"restore-work");Directory.CreateDirectory(root);EnsureNoReparse(new DirectoryInfo(root));var work=Path.Combine(root,op.ToString("N"));Directory.CreateDirectory(work);EnsureNoReparse(new DirectoryInfo(work));return work;}
     private static async Task<string> Sha256Async(string path,CancellationToken token){await using var s=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1024*1024,FileOptions.Asynchronous|FileOptions.SequentialScan);return Convert.ToHexString(await SHA256.HashDataAsync(s,token));}
     private static bool ValidSha(string? value)=>value is {Length:64}&&value.All(char.IsAsciiHexDigit)&&value==value.ToUpperInvariant();
     private static string RequiredSafeDirectory(string variable){var p=Environment.GetEnvironmentVariable(variable);if(string.IsNullOrWhiteSpace(p)||!Path.IsPathFullyQualified(p)||!Directory.Exists(p))throw new InvalidOperationException(variable+" missing.");var d=new DirectoryInfo(Path.GetFullPath(p));EnsureNoReparse(d);return d.FullName;}
