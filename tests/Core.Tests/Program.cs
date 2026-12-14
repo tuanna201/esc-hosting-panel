@@ -186,4 +186,18 @@ foreach (var check in new[] { ("net.tcp", "808:*", false), ("net.pipe", "*", fal
 trace.Clear();
 var verified = await ProvisioningWorkflow.VerifyAndRemoveAsync([new FakeProvisioningStep("pool", trace), new FakeProvisioningStep("site", trace)]);
 if (verified.Outcome != ProvisioningOutcome.VerifiedAndRemoved || string.Join(",", trace) != "apply:pool,apply:site,undo:site,undo:pool") { failed++; Console.Error.WriteLine("FAIL verification cleanup"); } else Console.WriteLine("PASS verification cleanup");
+trace.Clear();
+var uncertainVerification = await ProvisioningWorkflow.VerifyAndRemoveAsync([
+    new FakeProvisioningStep("pool", trace),
+    new FakeProvisioningStep("directory", trace),
+    new FakeProvisioningStep("site", trace, "unknown-fail")
+]);
+if (uncertainVerification.Outcome != ProvisioningOutcome.NeedsAttention ||
+    !uncertainVerification.FailedCompensations.Contains("unknown-step-state") ||
+    string.Join(",", trace) != "apply:pool,apply:directory,apply:site")
+{
+    failed++;
+    Console.Error.WriteLine("FAIL verification preserves resources after an uncertain site change");
+}
+else Console.WriteLine("PASS verification preserves resources after an uncertain site change");
 return failed == 0 ? 0 : 1;
