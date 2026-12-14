@@ -65,6 +65,7 @@ internal static class BackupRestoreVmSmoke
                 "CREATE TABLE dbo.BackupProbe (id int NOT NULL PRIMARY KEY, marker varchar(32) NOT NULL); " +
                 "INSERT dbo.BackupProbe(id,marker) VALUES (1,@marker);",
                 new SqlParameter("@marker", original));
+            sql.ChangeDatabase("master");
 
             // Build a catalog entry for this disposable, actually-created IIS site and SQL database.
             // Keeping fixture provisioning separate lets this test exercise only the backup and restore queues.
