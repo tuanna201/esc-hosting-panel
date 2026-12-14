@@ -223,6 +223,9 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  await fixtureMembership.ExecuteNonQueryAsync();
  await using var fixturePlan = conn.CreateCommand();
  fixturePlan.CommandText = """
+ INSERT INTO panel_tenants (tenant_id,display_name,created_utc)
+ VALUES ('tenant-a','Auth smoke',UTC_TIMESTAMP(6))
+ ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id);
  INSERT INTO hosting_service_plans
  (plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,
   max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,
