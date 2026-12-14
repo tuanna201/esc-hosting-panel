@@ -5,6 +5,8 @@ $root=Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $bin=if($MariaDbBin){(Resolve-Path -LiteralPath $MariaDbBin).Path}else{Join-Path $root '.tools\mariadb\mariadb-11.8.10-winx64\bin'}
 if (-not (Test-Path -LiteralPath (Join-Path $bin 'mariadbd.exe'))) { throw 'The selected portable MariaDB bin directory must contain mariadbd.exe.' }
+$toolsDirectory=Join-Path $root '.tools'
+if (!(Test-Path -LiteralPath $toolsDirectory -PathType Container)) { New-Item -ItemType Directory -Path $toolsDirectory | Out-Null }
 $data=Join-Path $root ('.tools\mariadb-test-' + [Guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $data) { throw 'Test data directory already exists; refusing to reuse it.' }
 $listener=New-Object System.Net.Sockets.TcpListener ([Net.IPAddress]::Loopback),23316
