@@ -40,10 +40,10 @@ try {
  $postHeaders=@{ Authorization = "Bearer $($login.accessToken)"; 'Idempotency-Key' = 'http-test-123456' }
  CheckStatus "$base/api/v1/tenants/tenant-a/jobs" POST '{}' 409
  $websites="$base/api/v1/tenants/tenant-a/websites"
- $createBody = '{"serverId":"server-a","platform":"windows","subscriptionId":"849a67e5-6fa4-4021-b2e8-62b4b8ff5328","name":"httpdemo","hostname":"http.example.com","port":80}'
+ $createBody = '{"serverId":"server-b","platform":"windows","subscriptionId":"849a67e5-6fa4-4021-b2e8-62b4b8ff5328","name":"httpdemo","hostname":"http.example.com","port":80}'
  try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -ContentType 'application/json' -Body $createBody | Out-Null; throw 'Anonymous create accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 401){throw} }
- try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-a","platform":"windows","name":"../bad","hostname":"bad..example","port":0}' | Out-Null; throw 'Invalid site accepted' }
+ try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-b","platform":"windows","name":"../bad","hostname":"bad..example","port":0}' | Out-Null; throw 'Invalid site accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 400){throw} }
  $created=Invoke-RestMethod -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody
  $again=Invoke-RestMethod -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body $createBody
@@ -54,7 +54,7 @@ try {
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404){throw} }
  try { Invoke-WebRequest -UseBasicParsing -Uri "$base/api/v1/tenants/tenant-b/jobs/$($created.jobId)" -Headers $headers | Out-Null; throw 'Cross-tenant job detail allowed' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 403){throw} }
- try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-b","platform":"windows","subscriptionId":"849a67e5-6fa4-4021-b2e8-62b4b8ff5328","name":"httpdemo","hostname":"http.example.com","port":80}' | Out-Null; throw 'Conflicting key accepted' }
+ try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"server-a","platform":"windows","subscriptionId":"849a67e5-6fa4-4021-b2e8-62b4b8ff5328","name":"httpdemo","hostname":"http.example.com","port":80}' | Out-Null; throw 'Conflicting key accepted' }
  catch { if(-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 409){throw} }
  $postHeaders['Idempotency-Key']='http-test-987654'
  try { Invoke-WebRequest -UseBasicParsing -Uri $websites -Method Post -Headers $postHeaders -ContentType 'application/json' -Body '{"serverId":"unassigned","platform":"windows","subscriptionId":"849a67e5-6fa4-4021-b2e8-62b4b8ff5328","name":"httpdemo","hostname":"http.example.com","port":80}' | Out-Null; throw 'Unassigned server accepted' }
