@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text.Json;
 using Esc.Panel.Agent;
 using Esc.Panel.Core;
@@ -127,8 +128,10 @@ internal static class BackupRestoreVmSmoke
             if (restoreResult != LabAgentResult.Succeeded || after.LastOperationKind != "restore" || after.LastOperationState != "succeeded" ||
                 Hash(markerPath) != markerHash || (string?)await ScalarAsync(sql, $"SELECT marker FROM [{database}].dbo.BackupProbe WHERE id=1") != original)
                 throw new Exception($"Restore {operationId:D} failed: {restoreResult}, {after.LastOperationState}, {after.LastErrorCode}.");
+            var appPoolSid = (SecurityIdentifier)new NTAccount("IIS AppPool", pool).Translate(typeof(SecurityIdentifier));
+            IisSiteCreateStep.VerifyAcl(new DirectoryInfo(documentRoot), appPoolSid);
             completed = true;
-            Console.WriteLine($"PASS confirmed API restore through mTLS Agent, original file and SQL row recovered ({operationId:D})");
+            Console.WriteLine($"PASS confirmed API restore through mTLS Agent, original file, IIS isolation and SQL row recovered ({operationId:D})");
         }
         finally
         {

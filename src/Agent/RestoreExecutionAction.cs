@@ -137,7 +137,12 @@ internal static class RestoreExecutionAction
         var rollbackPath=Path.Combine(workBase,"files-rollback");
         var failedPath=Path.Combine(workBase,"files-failed");
         Directory.CreateDirectory(stage);
-        new DirectoryInfo(stage).SetAccessControl(new DirectoryInfo(target).GetAccessControl());
+        const AccessControlSections securitySections = AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group;
+        var sourceSecurity = new DirectoryInfo(target).GetAccessControl(securitySections);
+        var originalSecurity = sourceSecurity.GetSecurityDescriptorSddlForm(securitySections);
+        var hasProtectedDacl = sourceSecurity.AreAccessRulesProtected;
+        ApplyFileRestoreSecurity(stage, originalSecurity, protectInheritedRules: !hasProtectedDacl);
+        if (hasProtectedDacl) VerifyFileRestoreSecurity(stage, originalSecurity);
 
         var computed=new Dictionary<string,(long Size,string Sha)>(StringComparer.Ordinal);
         byte[]? fileManifestBytes=null;
@@ -189,6 +194,8 @@ internal static class RestoreExecutionAction
                 catch{Directory.Move(rollbackPath,target);throw;}
                 EnsureNoReparse(new DirectoryInfo(target));
                 VerifyManagedSiteRoot(siteId,target);
+                if (!hasProtectedDacl) ApplyFileRestoreSecurity(target, originalSecurity, protectInheritedRules: false);
+                VerifyFileRestoreSecurity(target, originalSecurity);
                 if(wasStarted)await StartManagedSiteAsync(siteId,ct);
                 applied=true;
             }
@@ -223,6 +230,24 @@ internal static class RestoreExecutionAction
         Task Commit(CancellationToken _){if(Directory.Exists(rollbackPath))SafeDeleteTree(rollbackPath);TryDeleteEmpty(workBase);return Task.CompletedTask;}
         Task Cleanup(CancellationToken _){if(!applied&&Directory.Exists(stage))SafeDeleteTree(stage);TryDeleteEmpty(workBase);return Task.CompletedTask;}
         return new(Apply,Rollback,Commit,Cleanup);
+    }
+
+    private static void ApplyFileRestoreSecurity(string path, string descriptor, bool protectInheritedRules)
+    {
+        const AccessControlSections sections = AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group;
+        // Loading the descriptor marks its sections for persistence on a different directory.
+        var security = new DirectorySecurity();
+        security.SetSecurityDescriptorSddlForm(descriptor, sections);
+        if (protectInheritedRules) security.SetAccessRuleProtection(isProtected: true, preserveInheritance: true);
+        new DirectoryInfo(path).SetAccessControl(security);
+    }
+
+    private static void VerifyFileRestoreSecurity(string path, string expected)
+    {
+        const AccessControlSections sections = AccessControlSections.Access | AccessControlSections.Owner | AccessControlSections.Group;
+        var actual = new DirectoryInfo(path).GetAccessControl(sections).GetSecurityDescriptorSddlForm(sections);
+        if (!string.Equals(actual, expected, StringComparison.Ordinal))
+            throw new InvalidOperationException("Restore directory security differs from the original.");
     }
 
     private static async Task<PreparedRestore> PrepareSqlServerAsync(Guid operationId,Guid databaseId,string databaseName,string loginName,string artifactPath,string backupRoot,CancellationToken token)
