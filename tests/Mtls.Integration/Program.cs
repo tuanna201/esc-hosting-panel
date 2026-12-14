@@ -161,6 +161,13 @@ try {
  }
  if(worker.ExitCode != 0) throw new Exception("Agent worker did not stop cleanly.");
  Console.WriteLine("PASS Windows Agent lab polling worker (console host)");
+ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_SERVICE_VM") == "DISPOSABLE_VM_ONLY")
+ {
+  var scmJob = await testQueue.EnqueueSiteAsync(new QueueSiteRequest("tenant-a", "lab-test", "server-a", "windows",
+      "lab-scm-" + Guid.NewGuid().ToString("N"), new SiteRequest("labscm", "scm.example.com", 80)));
+  await VerifyWindowsServiceAsync(db, scmJob.JobId, caPath, clientPath, clientPassword);
+  Console.WriteLine("PASS Windows Agent lab polling worker (Windows Service under LocalService)");
+ }
  if (runIis) {
   var host = "esc-" + Guid.NewGuid().ToString("N") + ".invalid";
   using var enqueue = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:18575/api/v1/tenants/tenant-a/jobs");
@@ -239,4 +246,48 @@ try {
  if (Environment.GetEnvironmentVariable("ESC_MTLS_DEBUG") == "1") { Console.Error.WriteLine(await stdout); Console.Error.WriteLine(await stderr); }
  foreach (var file in new[] { "ca.cer", "server.pfx", "client.pfx" }) File.Delete(Path.Combine(rootPath, file));
  Directory.Delete(rootPath, recursive:false);
+}
+
+static async Task VerifyWindowsServiceAsync(string db, Guid jobId, string caPath, string clientPath, string password)
+{
+ var start = new ProcessStartInfo("powershell.exe")
+ {
+  UseShellExecute = false, CreateNoWindow = true,
+  RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+ };
+ foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-File",
+     Path.GetFullPath(Path.Combine("tests", "Agent-ServiceMtls.ps1")), "-CaPath", caPath, "-ClientPath", clientPath })
+  start.ArgumentList.Add(argument);
+ start.Environment["ESC_PANEL_TEST_CLIENT_PFX_PASSWORD"] = password;
+ using var helper = Process.Start(start) ?? throw new Exception("Could not start the Windows Service smoke helper.");
+ var errorOutput = helper.StandardError.ReadToEndAsync();
+ try
+ {
+  var ready = await helper.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(40));
+  if (ready != "SERVICE_READY") throw new Exception("Windows Service smoke helper did not become ready.");
+  for (var i = 0; i < 120; i++)
+  {
+   if (helper.HasExited) throw new Exception("Windows Service smoke helper exited early.");
+   await using var connection = MariaDbConnections.Create(db);
+   await connection.OpenAsync();
+   await using var command = connection.CreateCommand();
+   command.CommandText = "SELECT state FROM provisioning_jobs WHERE job_id=@id";
+   command.Parameters.AddWithValue("@id", jobId.ToString("D"));
+   if ((string?)await command.ExecuteScalarAsync() == "needsAttention") return;
+   await Task.Delay(250);
+  }
+  throw new Exception("Agent running under Windows Service did not process the mTLS fixture job.");
+ }
+ finally
+ {
+  if (!helper.HasExited)
+  {
+   try { await helper.StandardInput.WriteLineAsync("stop"); }
+   finally { helper.StandardInput.Close(); }
+   await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+  }
+  var diagnostics = await errorOutput;
+  if (helper.ExitCode != 0)
+   throw new Exception($"Windows Service smoke helper failed ({helper.ExitCode}). {diagnostics}");
+ }
 }
