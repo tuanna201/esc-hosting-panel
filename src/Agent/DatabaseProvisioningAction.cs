@@ -8,8 +8,7 @@ internal static class DatabaseProvisioningAction
 
     internal static async Task<Result> ExecuteAsync(Guid databaseId,string engine,string expectedDatabase,string expectedLogin,int quotaMb,CancellationToken token)
     {
-        if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES")!="DISPOSABLE_VM_ONLY")
-            throw new InvalidOperationException("Database lab gate is disabled.");
+        AgentExecutionPolicy.Require("ESC_AGENT_LAB_DATABASES", "Database provisioning");
         if(databaseId==Guid.Empty||engine is not ("sqlserver" or "mysql" or "mariadb")||quotaMb is <64 or >10240)
             throw new ArgumentException("Invalid database provisioning request.");
         var suffix=databaseId.ToString("N");
@@ -19,9 +18,9 @@ internal static class DatabaseProvisioningAction
         var password=CreatePassword();
         if(engine=="sqlserver")
         {
-            if(Environment.GetEnvironmentVariable("ESC_SQL_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY")
+            if(!AgentExecutionPolicy.Allows("ESC_SQL_LAB_CONFIRM"))
                 return new(false,null,"sqlserver-gate-disabled");
-            var connection=Environment.GetEnvironmentVariable("ESC_SQL_LAB_CONNECTION");
+            var connection=AgentExecutionPolicy.Value("ESC_AGENT_PRODUCTION_SQL_CONNECTION","ESC_SQL_LAB_CONNECTION");
             if(string.IsNullOrWhiteSpace(connection))return new(false,null,"sqlserver-connection-missing");
             var result=await SqlServerLabProvisioner.CreateAsync(databaseId,connection,password,true,token);
             if(result.Outcome!=SqlLabOutcome.Created||result.DatabaseName!=expectedDatabase||result.LoginName!=expectedLogin)
@@ -29,9 +28,9 @@ internal static class DatabaseProvisioningAction
             return new(true,password,null);
         }
 
-        if(Environment.GetEnvironmentVariable("ESC_MYSQL_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY")
+        if(!AgentExecutionPolicy.Allows("ESC_MYSQL_LAB_CONFIRM"))
             return new(false,null,"mysql-gate-disabled");
-        var mysqlConnection=Environment.GetEnvironmentVariable("ESC_MYSQL_LAB_CONNECTION");
+        var mysqlConnection=AgentExecutionPolicy.Value("ESC_AGENT_PRODUCTION_MYSQL_CONNECTION","ESC_MYSQL_LAB_CONNECTION");
         if(string.IsNullOrWhiteSpace(mysqlConnection))return new(false,null,"mysql-connection-missing");
         var mysql=await MySqlLabProvisioner.CreateAsync(databaseId,engine,mysqlConnection,password,true,token);
         if(mysql.Outcome!=MySqlLabOutcome.Created||mysql.DatabaseName!=expectedDatabase||mysql.LoginName!=expectedLogin)

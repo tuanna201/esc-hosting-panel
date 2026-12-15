@@ -32,8 +32,7 @@ internal static class RestoreExecutionAction
     internal static async Task<Result> ExecuteAsync(Guid operationId,Guid backupId,Guid siteId,string privateRoot,string documentRoot,string expectedManifestSha,
         BackupStorageConfig storage,IReadOnlyList<RestoreLeaseItem> items,CancellationToken token,Guid? artifactSiteId=null,Guid? artifactBackupId=null)
     {
-        if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE")!="DISPOSABLE_VM_ONLY")
-            throw new InvalidOperationException("Restore lab gate is disabled.");
+        AgentExecutionPolicy.Require("ESC_AGENT_LAB_RESTORE", "Restore execution");
         if(operationId==Guid.Empty||backupId==Guid.Empty||siteId==Guid.Empty||items is null||items.Count is <1 or >101||!ValidSha(expectedManifestSha))
             throw new ArgumentException("Invalid restore plan.");
 
@@ -41,7 +40,7 @@ internal static class RestoreExecutionAction
             throw new ArgumentException("Invalid artifact origin.");
         var sourceSite=artifactSiteId??siteId;
         var sourceBackup=artifactBackupId??backupId;
-        var backupRoot=RequiredSafeDirectory("ESC_AGENT_LAB_BACKUP_ROOT");
+        var backupRoot=RequiredSafeDirectory(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_BACKUP_ROOT","ESC_AGENT_LAB_BACKUP_ROOT"));
         // SQL Server 2017 cannot open backup files through a dot-prefixed directory on Windows.
         var cacheRoot=Path.Combine(backupRoot,"restore-cache",operationId.ToString("N"));
         if(Directory.Exists(cacheRoot))SafeDeleteTree(cacheRoot);
@@ -269,7 +268,7 @@ internal static class RestoreExecutionAction
 
     private static async Task<PreparedRestore> PrepareSqlServerAsync(Guid operationId,Guid databaseId,string databaseName,string loginName,string artifactPath,string backupRoot,CancellationToken token)
     {
-        if(Environment.GetEnvironmentVariable("ESC_SQL_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY")throw new InvalidOperationException("SQL Server lab gate disabled.");
+        if(!AgentExecutionPolicy.Allows("ESC_SQL_LAB_CONFIRM"))throw new InvalidOperationException("SQL Server restore is not enabled.");
         var builder=SqlBuilder();
         var stageName="escrs_"+operationId.ToString("N")[..12]+"_"+databaseId.ToString("N")[..8];
         var rollbackPath=Path.Combine(EnsureRestoreWork(backupRoot,operationId),"rollback-"+databaseId.ToString("N")+".bak");
@@ -316,7 +315,7 @@ internal static class RestoreExecutionAction
 
     private static async Task<PreparedRestore> PrepareMySqlAsync(Guid operationId,Guid databaseId,string engine,string databaseName,string loginName,string artifactPath,string backupRoot,CancellationToken token)
     {
-        if(Environment.GetEnvironmentVariable("ESC_MYSQL_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY")throw new InvalidOperationException("MySQL lab gate disabled.");
+        if(!AgentExecutionPolicy.Allows("ESC_MYSQL_LAB_CONFIRM"))throw new InvalidOperationException("MySQL restore is not enabled.");
         var builder=MySqlBuilder();
         var work=EnsureRestoreWork(backupRoot,operationId);
         var stageName="escr_"+operationId.ToString("N")[..12]+"_"+databaseId.ToString("N")[..8];
@@ -413,9 +412,9 @@ internal static class RestoreExecutionAction
 
     private static async Task<bool> SqlDatabaseExistsAsync(SqlConnection conn,string database,CancellationToken token){await using var c=conn.CreateCommand();c.CommandText="SELECT DB_ID(@db)";c.Parameters.Add("@db",SqlDbType.NVarChar,128).Value=database;return await c.ExecuteScalarAsync(token) is not DBNull and not null;}
     private static async Task DropSqlDatabaseIfExistsAsync(SqlConnection conn,string database,CancellationToken token){if(!await SqlDatabaseExistsAsync(conn,database,token))return;var id=SqlIdentifier(database);await using(var single=conn.CreateCommand()){single.CommandText="ALTER DATABASE ["+id+"] SET SINGLE_USER WITH ROLLBACK IMMEDIATE";await single.ExecuteNonQueryAsync(token);}await using var drop=conn.CreateCommand();drop.CommandText="DROP DATABASE ["+id+"]";await drop.ExecuteNonQueryAsync(token);}
-    private static SqlConnectionStringBuilder SqlBuilder(){var value=Environment.GetEnvironmentVariable("ESC_SQL_LAB_CONNECTION")??throw new InvalidOperationException("SQL connection missing.");var b=new SqlConnectionStringBuilder(value);var source=b.DataSource;if(!(source.Equals("localhost",StringComparison.OrdinalIgnoreCase)||source.StartsWith("localhost\\",StringComparison.OrdinalIgnoreCase)||source=="127.0.0.1"))throw new InvalidOperationException("SQL restore must be local.");b.InitialCatalog="master";b.Pooling=false;b.Enlist=false;b.ConnectTimeout=10;return b;}
+    private static SqlConnectionStringBuilder SqlBuilder(){var value=AgentExecutionPolicy.Value("ESC_AGENT_PRODUCTION_SQL_CONNECTION","ESC_SQL_LAB_CONNECTION")??throw new InvalidOperationException("SQL connection missing.");var b=new SqlConnectionStringBuilder(value);var source=b.DataSource;if(!(source.Equals("localhost",StringComparison.OrdinalIgnoreCase)||source.StartsWith("localhost\\",StringComparison.OrdinalIgnoreCase)||source=="127.0.0.1"))throw new InvalidOperationException("SQL restore must be local.");b.InitialCatalog="master";b.Pooling=false;b.Enlist=false;b.ConnectTimeout=10;return b;}
 
-    private static MySqlConnectionStringBuilder MySqlBuilder(){var value=Environment.GetEnvironmentVariable("ESC_MYSQL_LAB_CONNECTION")??throw new InvalidOperationException("MySQL connection missing.");var b=new MySqlConnectionStringBuilder(value);if(!(b.Server=="127.0.0.1"||b.Server.Equals("localhost",StringComparison.OrdinalIgnoreCase)))throw new InvalidOperationException("MySQL restore must be local.");b.Database="";b.Pooling=false;b.ConnectionTimeout=10;b.SslMode=MySqlSslMode.Required;return b;}
+    private static MySqlConnectionStringBuilder MySqlBuilder(){var value=AgentExecutionPolicy.Value("ESC_AGENT_PRODUCTION_MYSQL_CONNECTION","ESC_MYSQL_LAB_CONNECTION")??throw new InvalidOperationException("MySQL connection missing.");var b=new MySqlConnectionStringBuilder(value);if(!(b.Server=="127.0.0.1"||b.Server.Equals("localhost",StringComparison.OrdinalIgnoreCase)))throw new InvalidOperationException("MySQL restore must be local.");b.Database="";b.Pooling=false;b.ConnectionTimeout=10;b.SslMode=MySqlSslMode.Required;return b;}
     private static async Task<bool> MySqlDatabaseExistsAsync(MySqlConnection conn,string db,CancellationToken token){await using var c=conn.CreateCommand();c.CommandText="SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=@db";c.Parameters.AddWithValue("@db",db);return Convert.ToInt64(await c.ExecuteScalarAsync(token))==1;}
     private static async Task CreateMySqlDatabaseAsync(MySqlConnection conn,string db,CancellationToken token){await using var c=conn.CreateCommand();c.CommandText="CREATE DATABASE `"+MySqlIdentifier(db)+"` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin";await c.ExecuteNonQueryAsync(token);}
     private static async Task DropMySqlDatabaseIfExistsAsync(MySqlConnection conn,string db,CancellationToken token){await using var c=conn.CreateCommand();c.CommandText="DROP DATABASE IF EXISTS `"+MySqlIdentifier(db)+"`";await c.ExecuteNonQueryAsync(token);}
@@ -433,7 +432,7 @@ internal static class RestoreExecutionAction
 
     private static async Task DumpMySqlAsync(string engine,MySqlConnectionStringBuilder builder,string database,string path,string work,CancellationToken token)
     {
-        var exe=RequiredSafeFile(engine=="mariadb"?"ESC_MARIADB_LAB_DUMP_EXE":"ESC_MYSQL_LAB_DUMP_EXE");
+        var exe=RequiredSafeFile(engine=="mariadb"?AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_MARIADB_DUMP_EXE","ESC_MARIADB_LAB_DUMP_EXE"):AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_MYSQL_DUMP_EXE","ESC_MYSQL_LAB_DUMP_EXE"));
         var options=WriteMySqlOptions(builder,work);
         try
         {
@@ -445,7 +444,7 @@ internal static class RestoreExecutionAction
 
     private static async Task ImportMySqlAsync(string engine,MySqlConnectionStringBuilder builder,string database,string dumpPath,string work,CancellationToken token)
     {
-        var exe=RequiredSafeFile(engine=="mariadb"?"ESC_MARIADB_LAB_CLIENT_EXE":"ESC_MYSQL_LAB_CLIENT_EXE");
+        var exe=RequiredSafeFile(engine=="mariadb"?AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_MARIADB_CLIENT_EXE","ESC_MARIADB_LAB_CLIENT_EXE"):AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_MYSQL_CLIENT_EXE","ESC_MYSQL_LAB_CLIENT_EXE"));
         var options=WriteMySqlOptions(builder,work);
         try
         {
