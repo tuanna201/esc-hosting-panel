@@ -361,20 +361,26 @@ app.Use(async (context, next) =>
         var allowedSignIn = PublicPanelSignIn.Allows(signInHost!, context.Request.IsHttps,
             context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value);
         var adminRoute = context.Request.Path.StartsWithSegments("/api/v1/admin");
+        var tenantRoute = context.Request.Path.StartsWithSegments("/api/v1/tenants");
         var adminHost = context.Request.IsHttps &&
             string.Equals(context.Request.Host.Host, signInHost, StringComparison.OrdinalIgnoreCase) &&
             context.Request.Host.Port is null or 443;
-        if (remote is null || (!allowedSignIn && !(productionAdmin && adminHost && adminRoute)))
+        if (remote is null || (!allowedSignIn && !(productionAdmin && adminHost && (adminRoute || tenantRoute))))
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
         }
-        if (adminRoute)
+        if (adminRoute || tenantRoute)
         {
             var session = await ActiveSession(context, context.RequestAborted);
-            var principal = session is null ? null : await principals!.LoadAsync(session.AccountId, context.RequestAborted);
-            if (principal?.Role != PanelRole.Admin)
+            if (session is null)
             { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+            if (adminRoute)
+            {
+                var principal = await principals!.LoadAsync(session.AccountId, context.RequestAborted);
+                if (principal?.Role != PanelRole.Admin)
+                { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+            }
         }
     }
     else if (remoteAgentLab && context.Connection.LocalPort == 18576)
