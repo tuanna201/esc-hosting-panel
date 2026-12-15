@@ -356,7 +356,7 @@ app.Use(async (context, next) =>
             context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
         {
             context.Response.Headers.CacheControl = "no-store";
-            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = true }, context.RequestAborted);
+            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin }, context.RequestAborted);
             return;
         }
         var allowedSignIn = PublicPanelSignIn.Allows(signInHost!, context.Request.IsHttps,
@@ -1639,7 +1639,7 @@ if (accountAuthentication)
         var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) return Results.Unauthorized();
         var principal = await principals!.LoadAsync(id.Value, token);
-        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds, signInOnly = productionSignIn });
+        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds, signInOnly = productionSignIn && !productionAdmin });
     });
 }
 if (agentMtls)
