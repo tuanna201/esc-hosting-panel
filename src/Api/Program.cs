@@ -315,10 +315,35 @@ if (agentMtls)
     else if (database.Server != "127.0.0.1" || database.Port != labPort || database.Database != "esc_panel_test")
         throw new InvalidOperationException("Agent mTLS is limited to the disposable local test database.");
     var rootPath = config["ESC_PANEL_AGENT_CA"] ?? throw new InvalidOperationException("Missing agent CA.");
-    var serverPath = config["ESC_PANEL_TLS_PFX"] ?? throw new InvalidOperationException("Missing local TLS certificate.");
-    var serverPassword = PanelSecretSource.Read(config, "ESC_PANEL_TLS_PFX_PASSWORD") ?? throw new InvalidOperationException("Missing local TLS certificate password.");
     var rootCert = X509CertificateLoader.LoadCertificateFromFile(rootPath);
-    var serverCert = X509CertificateLoader.LoadPkcs12FromFile(serverPath, serverPassword, X509KeyStorageFlags.UserKeySet);
+    X509Certificate2 serverCert;
+    if (productionAgentMtls)
+    {
+        var configuredPin = config["ESC_PANEL_TLS_CERT_SHA256"];
+        if (string.IsNullOrWhiteSpace(configuredPin) || configuredPin.Length != 64 || !configuredPin.All(char.IsAsciiHexDigit))
+            throw new InvalidOperationException("Production Agent requires a machine-store TLS certificate fingerprint.");
+        var expectedPin = Convert.FromHexString(configuredPin);
+        using var store = new X509Store(StoreName.My, StoreLocation.LocalMachine);
+        store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+        var matches = store.Certificates.Cast<X509Certificate2>()
+            .Where(candidate => candidate.HasPrivateKey &&
+                CryptographicOperations.FixedTimeEquals(expectedPin, SHA256.HashData(candidate.RawData)) &&
+                DateTime.UtcNow >= candidate.NotBefore.ToUniversalTime() && DateTime.UtcNow <= candidate.NotAfter.ToUniversalTime())
+            .ToArray();
+        try
+        {
+            if (matches.Length != 1)
+                throw new InvalidOperationException("Production Agent TLS certificate is unavailable.");
+            serverCert = new X509Certificate2(matches[0]);
+        }
+        finally { foreach (var candidate in matches) candidate.Dispose(); }
+    }
+    else
+    {
+        var serverPath = config["ESC_PANEL_TLS_PFX"] ?? throw new InvalidOperationException("Missing local TLS certificate.");
+        var serverPassword = PanelSecretSource.Read(config, "ESC_PANEL_TLS_PFX_PASSWORD") ?? throw new InvalidOperationException("Missing local TLS certificate password.");
+        serverCert = X509CertificateLoader.LoadPkcs12FromFile(serverPath, serverPassword, X509KeyStorageFlags.UserKeySet);
+    }
     builder.Services.AddSingleton(new LabCertificates(rootCert, serverCert));
     agents = new MariaDbAgentStore(db);
     leases = new MariaDbJobLeases(db);
