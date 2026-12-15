@@ -31,6 +31,14 @@ A separate local listener or a restricted private interface must terminate the p
 
 Windows Server 2016 extended support ends January 12, 2027. Confirm how ESC will receive OS security updates on this host after that date as part of release approval. [Microsoft lifecycle](https://learn.microsoft.com/lifecycle/products/windows-server-2016)
 
+## Production sign-in pilot
+
+The sign-in pilot reuses the Panel login form at the site root. Set `ESC_PANEL_SIGNIN_HTTPS_HOST` to the exact approved HTTPS hostname. The pilot admits the login UI and account session routes. Administration, provisioning, Agent, development and MFA enrolment routes remain private. The public process refuses lab modes.
+
+Provision a separate Panel database, a least-privilege application account and protected credential files for `ESC_PANEL_DATABASE_FILE`, `ESC_PANEL_JWT_KEY_FILE` and `ESC_PANEL_MFA_KEY_FILE`. Set `ESC_PANEL_SIGNIN_DATABASE` to the exact application schema name. Apply migrations under an authorised deployment identity, then run the public process under its application account. Enrol the operator in MFA through the private admin setup before enabling the sign-in pilot. Recovery codes are single-use.
+
+Verify sign-in with an enrolled operator, rejection of accounts without MFA, session revocation, and denial of administrative and Agent routes over the public IIS binding. Keep the live health-only release available for rollback until the pilot passes.
+
 ## Deployment and rollback
 
 1. Obtain deployment approval for the signed checksum, first target and change window. Record the approver and who can halt the rollout.

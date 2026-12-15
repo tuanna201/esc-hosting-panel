@@ -217,4 +217,22 @@ if (!PublicHealthEndpoint.Allows(healthHost, true, "PANEL.example.invalid", null
 }
 else Console.WriteLine("PASS public liveness requires explicit host, HTTPS and exact GET route");
 
+const string signInHost = "panel.example.invalid";
+if (!PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "GET", "/assets/index-ab_c.js") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/login") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "DELETE", "/api/v1/auth/sessions/00000000-0000-0000-0000-000000000001") ||
+    PublicPanelSignIn.Allows(signInHost, false, signInHost, null, "GET", "/") ||
+    PublicPanelSignIn.Allows(signInHost, true, "wrong.example.invalid", null, "GET", "/") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, 5000, "GET", "/") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/assets/a/secret.js") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/mfa/begin") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/api/v1/admin/servers") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/agent/v1/telemetry"))
+{
+    failed++;
+    Console.Error.WriteLine("FAIL public panel sign-in route boundary");
+}
+else Console.WriteLine("PASS public panel sign-in route boundary");
+
 return failed == 0 ? 0 : 1;

@@ -64,13 +64,14 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
 
     // Login consumes a TOTP counter and creates its session in the same transaction.
     // An enabled enrollment is never bypassed when the encryption key is unavailable.
-    public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default, string? recoveryCode = null)
+    public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default, string? recoveryCode = null, bool requireMfa = false)
     {
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await LockAccountAsync(conn, tx, accountId, token)) return false;
         var row = await ReadAsync(conn, tx, accountId, token);
+        if (requireMfa && row?.Enabled != true) return false;
         if (row?.Enabled == true)
         {
             if (!string.IsNullOrEmpty(recoveryCode))

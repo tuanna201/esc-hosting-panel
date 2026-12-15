@@ -23,6 +23,15 @@ builder.Services.AddRateLimiter(options => {
 });
 var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
+var signInHost = config["ESC_PANEL_SIGNIN_HTTPS_HOST"];
+var productionSignIn = !string.IsNullOrEmpty(signInHost);
+if (productionSignIn &&
+    (!PublicPanelSignIn.IsHost(signInHost!) || experimentalAuth ||
+     config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" ||
+     config.AsEnumerable().Any(entry => entry.Key.StartsWith("ESC_PANEL_LAB_", StringComparison.OrdinalIgnoreCase) &&
+         !string.IsNullOrWhiteSpace(entry.Value))))
+    throw new InvalidOperationException("Public sign-in requires a dedicated HTTPS host and configuration without lab modes.");
+var accountAuthentication = experimentalAuth || productionSignIn;
 MariaDbAccountStore? accounts = null;
 MariaDbAccountAdminStore? accountAdmin = null;
 MariaDbTenantAdminStore? tenantAdmin = null;
@@ -58,14 +67,33 @@ MariaDbWebsiteRetentionStore? websiteRetention = null;
 MariaDbRetentionVerificationLeases? retentionVerificationLeases = null;
 MariaDbGithubDeploymentStore? githubDeployments = null;
 byte[]? memberWebhookKey = null;
-if (experimentalAuth)
+if (accountAuthentication)
 {
+    if (productionSignIn)
+    {
+        foreach (var setting in new[] { "ESC_PANEL_DATABASE_FILE", "ESC_PANEL_JWT_KEY_FILE", "ESC_PANEL_MFA_KEY_FILE" })
+            if (string.IsNullOrWhiteSpace(config[setting]))
+                throw new InvalidOperationException("Public sign-in requires protected credential files.");
+    }
+
     var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
     var secret = PanelSecretSource.Read(config, "ESC_PANEL_JWT_KEY");
     if (string.IsNullOrWhiteSpace(db) || string.IsNullOrWhiteSpace(secret)) throw new InvalidOperationException("Experimental authentication requires database and JWT key configuration.");
     byte[] key;
     try { key = Convert.FromBase64String(secret); } catch (FormatException) { throw new InvalidOperationException("Invalid JWT key encoding."); }
-    tokens = new SessionTokenService(key, "esc-panel-alpha", "esc-panel-alpha");
+    if (productionSignIn)
+    {
+        var database = new MySqlConnectionStringBuilder(db);
+        if (string.IsNullOrWhiteSpace(database.Database) ||
+            !string.Equals(database.Database, config["ESC_PANEL_SIGNIN_DATABASE"], StringComparison.Ordinal) ||
+            new[] { "esc_panel_test", "mysql", "sys", "information_schema", "performance_schema" }
+                .Contains(database.Database, StringComparer.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(database.UserID) ||
+            string.Equals(database.UserID, "root", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Public sign-in requires a dedicated panel database and application account.");
+    }
+    var tokenScope = productionSignIn ? "esc-panel-signin" : "esc-panel-alpha";
+    tokens = new SessionTokenService(key, tokenScope, tokenScope);
     try
     {
         var mfaKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_MFA_KEY");
@@ -297,7 +325,23 @@ app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
     if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
-    if (remoteAgentLab && context.Connection.LocalPort == 18576)
+    if (productionSignIn)
+    {
+        if (remote is not null && PublicHealthEndpoint.Allows(signInHost, context.Request.IsHttps,
+            context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = true }, context.RequestAborted);
+            return;
+        }
+        if (remote is null || !PublicPanelSignIn.Allows(signInHost!, context.Request.IsHttps,
+            context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+    }
+    else if (remoteAgentLab && context.Connection.LocalPort == 18576)
     {
         if (remote is null || !allowedAgentIps.Contains(remote) || !context.Request.IsHttps ||
             !AgentRemoteAccess.Allowed(context.Request.Method,context.Request.Path.Value??"",remoteAgentExecution))
@@ -357,7 +401,7 @@ app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, 
     log.LogInformation("Site validation completed. TraceId={TraceId} Valid={Valid}", context.TraceIdentifier, errors.Count == 0);
     return errors.Count == 0 ? Results.Ok(new { valid = true }) : Results.ValidationProblem(errors);
 });
-if (experimentalAuth)
+if (accountAuthentication)
 {
     app.MapPost("/api/v1/auth/login", async (LoginRequest request, HttpContext context, CancellationToken token) =>
     {
@@ -374,7 +418,7 @@ if (experimentalAuth)
             return Results.Unauthorized();
         }
         var issued = tokens!.IssueSession(account.Id, TimeSpan.FromMinutes(10));
-        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode))
+        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode, requireMfa: productionSignIn))
         {
             await LogDecision(account.Id.ToString("D"), "auth.login", "denied", token);
             return Results.Unauthorized();
@@ -1549,7 +1593,7 @@ if (experimentalAuth)
         var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) return Results.Unauthorized();
         var principal = await principals!.LoadAsync(id.Value, token);
-        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds });
+        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds, signInOnly = productionSignIn });
     });
 }
 if (agentMtls)

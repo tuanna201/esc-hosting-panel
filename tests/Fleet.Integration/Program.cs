@@ -21,6 +21,16 @@ var admin=await accounts.CreateAsync("fleet-admin-"+Guid.NewGuid().ToString("N")
 var session=Guid.NewGuid();Assert(await new MariaDbSessionStore(db).CreateAsync(admin,session,DateTime.UtcNow.AddMinutes(10)),"Session creation failed.");
 var customer=await accounts.CreateAsync("fleet-customer-"+Guid.NewGuid().ToString("N"),"disposable-fleet-password-12345",PanelRole.Customer,"fleet-tests");
 var customerSession=Guid.NewGuid();await new MariaDbSessionStore(db).CreateAsync(customer,customerSession,DateTime.UtcNow.AddMinutes(10));
+var pilotSession = new SessionTokenService(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32), "signin-test", "signin-test")
+    .IssueSession(customer, TimeSpan.FromMinutes(10));
+var totpStore = new MariaDbTotpStore(db, null);
+Assert(!await totpStore.CreateLoginSessionAsync(customer, pilotSession, null, requireMfa: true),
+    "Public sign-in issued a session without enrolled MFA.");
+Assert(!await new MariaDbSessionStore(db).IsActiveAsync(customer, pilotSession.SessionId),
+    "Public sign-in left an active session after MFA refusal.");
+Assert(await totpStore.CreateLoginSessionAsync(customer, pilotSession, null),
+    "Existing private sign-in behavior changed.");
+Console.WriteLine("PASS public sign-in denies unenrolled MFA and preserves private sign-in behavior");
 var servers=new MariaDbWindowsServerStore(db);var telemetry=new MariaDbTelemetryStore(db);var agentStore=new MariaDbAgentStore(db);
 var tenant="fleet-"+Guid.NewGuid().ToString("N");
 await Sql("INSERT INTO panel_tenants(tenant_id,display_name,created_utc) VALUES(@t,'Fleet test',UTC_TIMESTAMP(6))",("@t",tenant));
