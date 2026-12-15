@@ -4,6 +4,15 @@ Use this checklist to approve a Windows Server 2016 release. Record the operator
 
 ## Release evidence
 
+Current gate (15 December 2026): the public IIS site is the sign-in pilot, not the
+full management panel. The production Agent transport branch is telemetry-only.
+Its IIS, SQL Server, backup and restore executors still require disposable-VM
+settings internally, so those jobs must not be claimed in production. Do not
+enable `ESC_PANEL_PRODUCTION_ADMIN` or route real customer work to this branch
+until the executors and matching API endpoints have been ported and the complete
+Windows Server 2016 pilot passes. The dedicated Agent CA and published CRL have
+not been installed or accepted on `WIN-DQCOBRLHMSQ`.
+
 - Review the protected branch and the exact commit to release. Confirm Build/Core/Fleet results and review open Dependabot alerts with a GitHub account that can read repository security alerts.
 - Verify HTTPS for `panel.esc.vn` from the approved Agent network. Confirm the expected API health response and verify the server certificate, DNS records and chain.
 - Run enrollment, certificate rotation and revoked-certificate rejection with the production mTLS configuration in a test environment. Use disposable data and exercise backup and restore through the same deployment topology.
