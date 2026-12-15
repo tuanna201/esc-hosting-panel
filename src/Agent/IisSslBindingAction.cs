@@ -15,21 +15,12 @@ internal static class IisSslBindingAction
 
         using var certificate = X509CertificateLoader.LoadPkcs12(
             pfx, pfxPassword,
-            X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.PersistKeySet);
+            X509KeyStorageFlags.EphemeralKeySet);
         if (!certificate.HasPrivateKey || certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow.AddDays(1) ||
             !string.Equals(certificate.GetNameInfo(X509NameType.DnsName, false), hostname, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Issued certificate does not match the requested hostname.");
 
         var sha256 = Convert.ToHexString(SHA256.HashData(certificate.RawData));
-        using (var store = new X509Store(StoreName.My, StoreLocation.LocalMachine))
-        {
-            store.Open(OpenFlags.ReadWrite);
-            var existing = store.Certificates.Cast<X509Certificate2>()
-                .FirstOrDefault(c => CryptographicOperations.FixedTimeEquals(SHA256.HashData(c.RawData), SHA256.HashData(certificate.RawData)));
-            if (existing is null) store.Add(certificate);
-            else existing.Dispose();
-        }
-
         var name = IisPoolCreateStep.PoolName(siteId);
         var httpsInfo = "*:443:" + hostname.ToLowerInvariant();
         var hash = certificate.GetCertHash();
@@ -50,6 +41,22 @@ internal static class IisSslBindingAction
             previous = binding is null ? null : new(binding.CertificateHash?.ToArray(), binding.CertificateStoreName, binding.SslFlags);
             if (previous is not null && previous.Flags != SslFlags.Sni)
                 throw new InvalidOperationException("The existing HTTPS binding is not a managed SNI binding.");
+
+            using (var store = new X509Store(StoreName.My, StoreLocation.LocalMachine))
+            {
+                store.Open(OpenFlags.ReadWrite);
+                var existing = store.Certificates.Find(X509FindType.FindByThumbprint, certificate.Thumbprint, validOnly: false);
+                try
+                {
+                    if (!existing.Cast<X509Certificate2>().Any(c => c.HasPrivateKey))
+                    {
+                        using var persistent = X509CertificateLoader.LoadPkcs12(pfx, pfxPassword,
+                            X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.PersistKeySet);
+                        store.Add(persistent);
+                    }
+                }
+                finally { foreach (var entry in existing) entry.Dispose(); }
+            }
 
             if (binding is null) binding = site.Bindings.Add(httpsInfo, hash, storeName);
             else

@@ -10,6 +10,12 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using MySqlConnector;
 using Microsoft.Web.Administration;
+if (args is ["--ssl-vm-smoke", var sslRoot])
+{
+    await WebsiteSslVmSmoke.RunAsync(sslRoot);
+    return 0;
+}
+
 var db = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_DATABASE") ?? throw new Exception("Missing disposable database.");
 var options = new MySqlConnectionStringBuilder(db);
 var vmRoot = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_IIS_ROOT");

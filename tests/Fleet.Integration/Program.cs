@@ -266,4 +266,21 @@ Assert(await ssl.TryClaimAuthenticatedAsync(identity)is null,"Deprovisioned webs
 await Sql("UPDATE website_ssl_orders SET state='cancelled' WHERE order_id=@id",("@id",retiredOrder.ToString("D")));
 Assert(await ssl.ScheduleRenewalsAsync()==0,"Deprovisioned website SSL renewal scheduled.");
 Console.WriteLine("PASS deprovisioned website cannot claim or schedule SSL issuance");
+var currentCertificate = Guid.NewGuid();
+await Sql(@"UPDATE website_ssl_orders SET state='cancelled' WHERE site_id=@site;
+INSERT INTO website_ssl_orders(order_id,site_id,hostname,provider,state,certificate_sha256,not_after_utc,created_utc,updated_utc)
+SELECT @id,site_id,hostname,'acme-http01','issued',@hash,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 45 DAY),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+FROM hosting_domains WHERE site_id=@site AND domain_kind='primary';
+UPDATE website_ssl_policies SET mode='automatic' WHERE site_id=@site",
+    ("@site", site.ToString("D")), ("@id", currentCertificate.ToString("D")), ("@hash", new string('B',64)));
+Assert(await ssl.ScheduleRenewalsAsync()==0,"A certificate outside its renewal window was queued.");
+await Sql("UPDATE website_ssl_orders SET not_after_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 7 DAY) WHERE order_id=@id",
+    ("@id", currentCertificate.ToString("D")));
+Assert(await ssl.ScheduleRenewalsAsync()==1,"The due certificate did not get a renewal order.");
+Assert(await ssl.ScheduleRenewalsAsync()==0,"A second scheduler run queued a duplicate renewal.");
+var renewalView=await ssl.GetAsync(admin,session,tenant,site);
+Assert(renewalView!.Orders.Count(o=>o.State=="queued")==1 &&
+    renewalView.Orders.Any(o=>o.OrderId==currentCertificate&&o.State=="issued"),
+    "Renewal did not preserve the current issued certificate.");
+Console.WriteLine("PASS automatic SSL renewal window, duplicate suppression and current certificate retention");
 return 0;
