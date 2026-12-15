@@ -23,8 +23,15 @@ builder.Services.AddRateLimiter(options => {
 });
 var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
+var productionAgentMtls = config["ESC_PANEL_PRODUCTION_AGENT_MTLS"] == "1";
 var signInHost = config["ESC_PANEL_SIGNIN_HTTPS_HOST"];
 var productionSignIn = !string.IsNullOrEmpty(signInHost);
+if (productionAgentMtls && (productionSignIn || experimentalAuth ||
+    config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" ||
+    !string.IsNullOrWhiteSpace(config["ESC_PANEL_REMOTE_AGENT_LAB"]) ||
+    config.AsEnumerable().Any(entry => entry.Key.StartsWith("ESC_PANEL_LAB_", StringComparison.OrdinalIgnoreCase) &&
+        !string.IsNullOrWhiteSpace(entry.Value))))
+    throw new InvalidOperationException("Production Agent requires a separate service without public or QA modes.");
 if (productionSignIn &&
     (!PublicPanelSignIn.IsHost(signInHost!) || experimentalAuth ||
      config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" ||
@@ -33,7 +40,7 @@ if (productionSignIn &&
      config.AsEnumerable().Any(entry => entry.Key.StartsWith("ESC_PANEL_LAB_", StringComparison.OrdinalIgnoreCase) &&
          !string.IsNullOrWhiteSpace(entry.Value))))
     throw new InvalidOperationException("Public sign-in requires a dedicated HTTPS host and configuration without lab modes.");
-var accountAuthentication = experimentalAuth || productionSignIn;
+var accountAuthentication = experimentalAuth || productionSignIn || productionAgentMtls;
 MariaDbAccountStore? accounts = null;
 MariaDbAccountAdminStore? accountAdmin = null;
 MariaDbTenantAdminStore? tenantAdmin = null;
@@ -71,7 +78,7 @@ MariaDbGithubDeploymentStore? githubDeployments = null;
 byte[]? memberWebhookKey = null;
 if (accountAuthentication)
 {
-    if (productionSignIn)
+    if (productionSignIn || productionAgentMtls)
     {
         foreach (var setting in new[] { "ESC_PANEL_DATABASE_FILE", "ESC_PANEL_JWT_KEY_FILE", "ESC_PANEL_MFA_KEY_FILE" })
             if (string.IsNullOrWhiteSpace(config[setting]))
@@ -83,7 +90,7 @@ if (accountAuthentication)
     if (string.IsNullOrWhiteSpace(db) || string.IsNullOrWhiteSpace(secret)) throw new InvalidOperationException("Experimental authentication requires database and JWT key configuration.");
     byte[] key;
     try { key = Convert.FromBase64String(secret); } catch (FormatException) { throw new InvalidOperationException("Invalid JWT key encoding."); }
-    if (productionSignIn)
+    if (productionSignIn || productionAgentMtls)
     {
         var database = new MySqlConnectionStringBuilder(db);
         if (string.IsNullOrWhiteSpace(database.Database) ||
@@ -94,7 +101,7 @@ if (accountAuthentication)
             string.Equals(database.UserID, "root", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Public sign-in requires a dedicated panel database and application account.");
     }
-    var tokenScope = productionSignIn ? "esc-panel-signin" : "esc-panel-alpha";
+    var tokenScope = productionSignIn || productionAgentMtls ? "esc-panel-signin" : "esc-panel-alpha";
     tokens = new SessionTokenService(key, tokenScope, tokenScope);
     try
     {
@@ -261,7 +268,7 @@ if (accountAuthentication)
     }
     recovery = new MariaDbJobRecoveryStore(db);
 }
-var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
+var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" || productionAgentMtls;
 // Optional isolated multi-VM QA transport. Telemetry is the default; operations
 // require a separate disposable-VM flag, explicit private peers and lab mTLS.
 var remoteAgentLab = config["ESC_PANEL_REMOTE_AGENT_LAB"] == "ISOLATED_QA_ONLY";
@@ -290,12 +297,18 @@ MariaDbFileOperationLeases? fileOperationLeases = null;
 MariaDbDatabaseOperationLeases? databaseOperationLeases = null;
 if (agentMtls)
 {
-    if (!experimentalAuth) throw new InvalidOperationException("Local agent test requires experimental authentication configuration.");
+    if (!accountAuthentication) throw new InvalidOperationException("Agent authentication configuration is required.");
     var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE")!;
     var database = new MySqlConnectionStringBuilder(db);
     var labPort = config["ESC_PANEL_LAB_TEST_PORT"] == "23317" ? 23317u : 23316u;
-    if (database.Server != "127.0.0.1" || database.Port != labPort || database.Database != "esc_panel_test") throw new InvalidOperationException("Agent mTLS is limited to the disposable local test database.");
-    var rootPath = config["ESC_PANEL_AGENT_CA"] ?? throw new InvalidOperationException("Missing agent test CA.");
+    if (productionAgentMtls)
+    {
+        if (database.Server != "127.0.0.1" || database.Database != config["ESC_PANEL_SIGNIN_DATABASE"] || database.Database == "esc_panel_test")
+            throw new InvalidOperationException("Production Agent requires the dedicated local panel database.");
+    }
+    else if (database.Server != "127.0.0.1" || database.Port != labPort || database.Database != "esc_panel_test")
+        throw new InvalidOperationException("Agent mTLS is limited to the disposable local test database.");
+    var rootPath = config["ESC_PANEL_AGENT_CA"] ?? throw new InvalidOperationException("Missing agent CA.");
     var serverPath = config["ESC_PANEL_TLS_PFX"] ?? throw new InvalidOperationException("Missing local TLS certificate.");
     var serverPassword = PanelSecretSource.Read(config, "ESC_PANEL_TLS_PFX_PASSWORD") ?? throw new InvalidOperationException("Missing local TLS certificate password.");
     var rootCert = X509CertificateLoader.LoadCertificateFromFile(rootPath);
@@ -311,7 +324,7 @@ if (agentMtls)
         options.Listen(agentBind, 18576, listen => listen.UseHttps(https => {
             https.ServerCertificate = serverCert;
             https.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
-            https.ClientCertificateValidation = (certificate, _, _) => certificate is not null && AgentCertificateValidator.Validate(certificate, rootCert, Convert.ToHexString(SHA256.HashData(certificate.RawData)), DateTimeOffset.UtcNow, remoteAgentLab);
+            https.ClientCertificateValidation = (certificate, _, _) => certificate is not null && AgentCertificateValidator.Validate(certificate, rootCert, Convert.ToHexString(SHA256.HashData(certificate.RawData)), DateTimeOffset.UtcNow, remoteAgentLab || productionAgentMtls);
         }));
     });
 }
@@ -327,7 +340,13 @@ app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
     if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
-    if (productionSignIn)
+    if (productionAgentMtls && context.Connection.LocalPort == 18576)
+    {
+        if (remote is null || !IPAddress.IsLoopback(remote) || !context.Request.IsHttps ||
+            !AgentRemoteAccess.Allowed(context.Request.Method, context.Request.Path.Value ?? "", true))
+        { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+    }
+    else if (productionSignIn)
     {
         if (remote is not null && PublicHealthEndpoint.Allows(signInHost, context.Request.IsHttps,
             context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
@@ -1146,7 +1165,7 @@ if (accountAuthentication)
                 using var cert = X509CertificateLoader.LoadCertificate(bytes);
                 var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
                 var root = app.Services.GetRequiredService<LabCertificates>().Root;
-                if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab)) return Results.BadRequest();
+                if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab || productionAgentMtls)) return Results.BadRequest();
                 var result = await windowsServers!.SetValidatedCertificateAsync(session.AccountId, session.SessionId, serverId, pin, cert.NotAfter.ToUniversalTime(), token);
                 return ServerStateResponse(result);
             }
@@ -2057,7 +2076,7 @@ async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken toke
     if (cert is null) return null;
     var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
     var root = app.Services.GetRequiredService<LabCertificates>().Root;
-    if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab))
+    if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab || productionAgentMtls))
     {
         await LogDecision("anonymous", "agent.auth", "denied", token);
         return null;
