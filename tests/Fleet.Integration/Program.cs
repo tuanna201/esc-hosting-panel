@@ -34,6 +34,8 @@ for(var i=0;i<3;i++)
     if(i<2)Assert(await servers.SetAssignmentAsync(admin,session,tenant,ids[i],true)==AccountStateResult.Success,"Assign failed.");
     Assert(await servers.SetPlacementPolicyAsync(admin,session,ids[i],"fleet",i==1,1,500,80,80)==AccountStateResult.Success,"Policy failed.");
 }
+await WebsiteFirewallQueueSmoke.RunAsync(db, admin, session, customer, customerSession,
+    new AgentIdentity(ids[0], "windows", pins[0]), new AgentIdentity(ids[1], "windows", pins[1]));
 var now=DateTimeOffset.UtcNow;
 var healthy=new AgentTelemetry(new("synthetic",now,10,new(1000,900),new[]{new DiskSnapshot("C",2000,1500)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")});
 for(var i=0;i<3;i++)Assert(await telemetry.PutAuthenticatedAsync(new(ids[i],"windows",pins[i]),healthy),"Authenticated telemetry rejected.");

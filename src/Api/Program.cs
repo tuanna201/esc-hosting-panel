@@ -1975,6 +1975,11 @@ if (experimentalAuth && configuredMemberWebhookKey is not null && memberIntegrat
 
 if (agentMtls && config["ESC_PANEL_LAB_STDIN_SHUTDOWN"] == "1")
     _ = Task.Run(async () => { await Console.In.ReadLineAsync(); app.Lifetime.StopApplication(); });
+if (agentMtls && config["ESC_PANEL_LAB_FIREWALL"] == "DISPOSABLE_VM_ONLY")
+{
+    var firewallDb = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE")!;
+    WebsiteFirewallEndpoints.Map(app, new MariaDbWebsiteFirewallStore(firewallDb), ActiveSession, FindAgent);
+}
 app.Run();
 async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token)
 {
