@@ -6,12 +6,22 @@ using Esc.Panel.Data;
 
 internal static class WebsiteFirewallVmSmoke
 {
-    internal static async Task RunAsync(HttpClient api, LocalLabAgentClient agent, string adminToken, string localAddress)
+    internal static async Task RunAsync(HttpClient api, LocalLabAgentClient agent, string adminToken, string localAddress, bool useService = false)
     {
         var id = Guid.NewGuid();
         var listUrl = "http://127.0.0.1:18575/api/v1/admin/servers/server-a/website-firewall";
         var url = $"{listUrl}/{id:D}";
         const string remoteAddress = "192.0.2.48/28";
+
+        async Task<WebsiteFirewallRule?> ReadAsync()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, listUrl);
+            request.Headers.Authorization = new("Bearer", adminToken);
+            using var response = await api.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+            var rules = await response.Content.ReadFromJsonAsync<WebsiteFirewallRule[]>();
+            return rules?.SingleOrDefault(x => x.RuleId == id);
+        }
 
         async Task ApplyAsync(string action)
         {
@@ -23,8 +33,22 @@ internal static class WebsiteFirewallVmSmoke
             using var response = await api.SendAsync(request);
             if (response.StatusCode != HttpStatusCode.Accepted)
                 throw new Exception($"Windows firewall request failed for {action}: {response.StatusCode}.");
-            if (await agent.RunFirewallOnceAsync(localAddress) != LabAgentResult.Succeeded)
-                throw new Exception($"Windows firewall Agent failed for {action}.");
+            if (!useService)
+            {
+                if (await agent.RunFirewallOnceAsync(localAddress) != LabAgentResult.Succeeded)
+                    throw new Exception($"Windows firewall Agent failed for {action}.");
+                return;
+            }
+
+            var timer = Stopwatch.StartNew();
+            while (timer.Elapsed < TimeSpan.FromSeconds(55))
+            {
+                var rule = await ReadAsync();
+                if ((action == "remove" && rule is null) || rule?.AppliedAction == action) return;
+                if (rule?.State == "failed") break;
+                await Task.Delay(500);
+            }
+            throw new Exception($"Windows firewall service failed to acknowledge {action}.");
         }
 
         try
@@ -51,7 +75,9 @@ internal static class WebsiteFirewallVmSmoke
             await RuleStateAsync(id, cleanup: true);
         }
 
-        Console.WriteLine("PASS Windows Server 2016 firewall API, mTLS Agent, active policy and removal");
+        Console.WriteLine(useService
+            ? "PASS Windows Server 2016 dedicated firewall service, mTLS, active policy and cleanup"
+            : "PASS Windows Server 2016 firewall API, mTLS Agent, active policy and removal");
     }
 
     private static async Task<string> RuleStateAsync(Guid id, bool cleanup = false)

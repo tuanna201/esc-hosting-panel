@@ -131,7 +131,46 @@ try {
  if(!loginResponse.IsSuccessStatusCode) throw new Exception("Admin lab login failed.");
  using var loginJson=JsonDocument.Parse(await loginResponse.Content.ReadAsStringAsync());
  var adminToken=loginJson.RootElement.GetProperty("accessToken").GetString();
- if (runFirewall) await WebsiteFirewallVmSmoke.RunAsync(health, agent, adminToken!, firewallTestIp!);
+ if (runFirewall)
+ {
+  if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_FIREWALL_SERVICE_VM") == "DISPOSABLE_VM_ONLY")
+  {
+   var firewallPfx = Path.Combine(rootPath, "firewall-client.pfx");
+   await File.WriteAllBytesAsync(firewallPfx, clientSource.Export(X509ContentType.Pfx, clientPassword));
+   try
+   {
+    var serviceStart = new ProcessStartInfo("powershell.exe")
+    {
+     UseShellExecute=false, CreateNoWindow=true, RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true
+    };
+    var agentPath = Path.GetFullPath(Path.Combine("src", "Agent", "bin", "Debug", "net10.0-windows", "Agent.dll"));
+    foreach (var value in new[] { "-NoProfile", "-NonInteractive", "-File", Path.GetFullPath("tests/Firewall-ServiceVm.ps1"),
+        "-CaPath", caPath, "-ClientPath", firewallPfx, "-WebsiteLocalAddress", firewallTestIp!, "-DotnetPath", dotnet, "-AgentPath", agentPath })
+     serviceStart.ArgumentList.Add(value);
+    serviceStart.Environment["ESC_PANEL_TEST_CLIENT_PFX_PASSWORD"] = clientPassword;
+    using var serviceProcess = Process.Start(serviceStart) ?? throw new Exception("Firewall service harness did not start.");
+    var serviceErrors = serviceProcess.StandardError.ReadToEndAsync();
+    try
+    {
+     if (await serviceProcess.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60)) != "FIREWALL_SERVICE_READY")
+      throw new Exception("Firewall QA service did not become ready.");
+     await WebsiteFirewallVmSmoke.RunAsync(health, agent, adminToken!, firewallTestIp!, useService: true);
+    }
+    finally
+    {
+     if (!serviceProcess.HasExited) await serviceProcess.StandardInput.WriteLineAsync("stop");
+     await serviceProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(75));
+     if (serviceProcess.ExitCode != 0)
+     {
+      Console.Error.WriteLine(await serviceErrors);
+      throw new Exception("Firewall service setup or cleanup failed.");
+     }
+    }
+   }
+   finally { File.Delete(firewallPfx); }
+  }
+  else await WebsiteFirewallVmSmoke.RunAsync(health, agent, adminToken!, firewallTestIp!);
+ }
  using var metricsRequest=new HttpRequestMessage(HttpMethod.Get,"http://127.0.0.1:18575/api/v1/tenants/tenant-a/servers/server-a/metrics");
  metricsRequest.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",adminToken);
  var metricsResponse=await health.SendAsync(metricsRequest);

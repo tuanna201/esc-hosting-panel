@@ -51,6 +51,9 @@ if (args.Length == 1 && args[0] == "--lab-check")
     }
     catch (Exception) { Console.Error.WriteLine("Local agent test failed; inspect the test environment."); return 1; }
 }
+if (args.Length == 1 && args[0] == "--firewall-vm-service")
+    return await WebsiteFirewallService.RunAsync();
+
 // Manual, elevated console on the isolated IIS VM.
 if (args.Length == 1 && args[0] == "--firewall-vm-once")
     return await WebsiteFirewallLab.RunOnceAsync();
