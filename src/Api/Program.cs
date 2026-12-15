@@ -28,6 +28,8 @@ var productionSignIn = !string.IsNullOrEmpty(signInHost);
 if (productionSignIn &&
     (!PublicPanelSignIn.IsHost(signInHost!) || experimentalAuth ||
      config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" ||
+     !string.IsNullOrWhiteSpace(config["ESC_PANEL_REMOTE_AGENT_LAB"]) ||
+     !string.IsNullOrWhiteSpace(config["ESC_PANEL_REMOTE_AGENT_EXECUTION"]) ||
      config.AsEnumerable().Any(entry => entry.Key.StartsWith("ESC_PANEL_LAB_", StringComparison.OrdinalIgnoreCase) &&
          !string.IsNullOrWhiteSpace(entry.Value))))
     throw new InvalidOperationException("Public sign-in requires a dedicated HTTPS host and configuration without lab modes.");
