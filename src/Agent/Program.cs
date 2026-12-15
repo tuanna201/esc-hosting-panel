@@ -89,7 +89,8 @@ if (args.Length != 0)
 var builder = Host.CreateApplicationBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
-builder.Services.AddWindowsService(options => options.ServiceName = "ESCPanelAgentLab");
+builder.Services.AddWindowsService(options => options.ServiceName =
+    Environment.GetEnvironmentVariable("ESC_AGENT_PRODUCTION_SERVICE") == "1" ? "ESCPanelAgentProduction" : "ESCPanelAgentLab");
 builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHostedService<Worker>();
 var serviceHost = builder.Build();
@@ -101,13 +102,23 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken token)
     {
-        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") != "1")
+        var production = Environment.GetEnvironmentVariable("ESC_AGENT_PRODUCTION_SERVICE") == "1";
+        var laboratory = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") == "1";
+        if (production && laboratory) throw new InvalidOperationException("Choose one Agent service mode.");
+        if (!production && !laboratory)
         {
             logger.LogWarning("Agent polling is disabled; no IIS operations are enabled.");
             try { await Task.Delay(Timeout.InfiniteTimeSpan, token); } catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             return;
         }
-        var ca = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
+        if (production && Environment.GetEnvironmentVariables().Keys.Cast<string>().Any(key =>
+            key.StartsWith("ESC_AGENT_LAB_", StringComparison.OrdinalIgnoreCase) ||
+            key.StartsWith("ESC_AGENT_REMOTE_QA", StringComparison.OrdinalIgnoreCase) ||
+            key == "ESC_AGENT_REMOTE_EXECUTION"))
+            throw new InvalidOperationException("Production Agent cannot use QA configuration.");
+        if (production && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ESC_AGENT_CLIENT_CERT_SHA256")))
+            throw new InvalidOperationException("Production Agent requires a machine-store client certificate pin.");
+        var ca = Environment.GetEnvironmentVariable(production ? "ESC_AGENT_PRODUCTION_CA" : "ESC_AGENT_LAB_CA");
         if (string.IsNullOrWhiteSpace(ca)) { logger.LogError("Lab certificates are missing. Polling is disabled."); return; }
         try
         {
@@ -122,14 +133,14 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     throw new InvalidOperationException("Remote QA endpoint requires explicit isolated QA acknowledgement.");
             }
             var remoteExecution=Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_EXECUTION")=="DISPOSABLE_VM_ONLY";
-            using var client = new LocalLabAgentClient(cert, root, remoteUri,remoteExecution);
-            var executeIis = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
-            var executeWebsiteOps = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY";
+            using var client = new LocalLabAgentClient(cert, root, remoteUri, remoteExecution, requireOnlineRevocation: production);
+            var executeIis = production || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
+            var executeWebsiteOps = production || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY";
             var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
-            var executeFileManager = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY";
-            var executeDatabases = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY";
-            var executeBackup = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY";
-            var executeRestore = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY";
+            var executeFileManager = production || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY";
+            var executeDatabases = production || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY";
+            var executeBackup = production || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY";
+            var executeRestore = production || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY";
             var executeRetentionProof = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION_VERIFY") == "DISPOSABLE_VM_ONLY";
             var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
             var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
@@ -138,7 +149,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeGithubDeploy = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_GITHUB_DEPLOY") == "DISPOSABLE_VM_ONLY";
             var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
-            var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
+            var privateRoot = Environment.GetEnvironmentVariable(production ? "ESC_AGENT_PRODUCTION_PRIVATE_ROOT" : "ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
             if (remoteUri is not null && !remoteExecution && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
                 throw new InvalidOperationException("Remote QA permits telemetry only.");
