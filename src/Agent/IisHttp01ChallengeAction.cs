@@ -19,36 +19,87 @@ internal static class IisHttp01ChallengeAction
         EnsureDirectory(wellKnown);
         EnsureDirectory(challengeDir);
         var file = Path.Combine(challengeDir, challengeToken);
-        if (File.Exists(file))
+        var config = Path.Combine(challengeDir, "web.config");
+        var createdChallenge = false;
+        var createdConfig = false;
+        try
         {
-            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 || await File.ReadAllTextAsync(file, token) != keyAuthorization)
-                throw new InvalidOperationException("Existing ACME challenge differs.");
-        }
-        else
-        {
-            await File.WriteAllTextAsync(file, keyAuthorization, new System.Text.UTF8Encoding(false), token);
-        }
+            if (File.Exists(file))
+            {
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 ||
+                    await File.ReadAllTextAsync(file, token) != keyAuthorization)
+                    throw new InvalidOperationException("Existing ACME challenge differs.");
+            }
+            else
+            {
+                using var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                createdChallenge = true;
+                output.Write(System.Text.Encoding.ASCII.GetBytes(keyAuthorization));
+            }
 
-        using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false };
-        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5), MaxResponseContentBufferSize = 4096 };
+            using var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5), MaxResponseContentBufferSize = 4096 };
+            var result = await ReadChallengeAsync(http, hostname, challengeToken, keyAuthorization, token);
+            if (result.Status == HttpStatusCode.NotFound && !File.Exists(config) &&
+                Directory.EnumerateFileSystemEntries(challengeDir).All(path => string.Equals(path, file, StringComparison.OrdinalIgnoreCase)))
+            {
+                using (var output = new FileStream(config, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    createdConfig = true;
+                    output.Write(System.Text.Encoding.ASCII.GetBytes(ExtensionlessConfiguration));
+                }
+                result = await ReadChallengeAsync(http, hostname, challengeToken, keyAuthorization, token);
+            }
+
+            if (!result.Matches)
+                throw new InvalidOperationException("ACME HTTP-01 local verification failed.");
+        }
+        catch
+        {
+            if (createdChallenge) DeleteIfMatches(file, keyAuthorization);
+            if (createdConfig && Directory.EnumerateFileSystemEntries(challengeDir)
+                .All(path => string.Equals(path, config, StringComparison.OrdinalIgnoreCase)))
+                DeleteIfMatches(config, ExtensionlessConfiguration);
+            throw;
+        }
+    }
+
+    private const string ExtensionlessConfiguration = """
+        <!-- ESC Hosting Panel ACME HTTP-01 -->
+        <configuration><system.webServer><staticContent><mimeMap fileExtension="." mimeType="text/plain" /></staticContent></system.webServer></configuration>
+        """;
+
+    private static async Task<(HttpStatusCode Status, bool Matches)> ReadChallengeAsync(HttpClient http, string hostname,
+        string challengeToken, string keyAuthorization, CancellationToken token)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get, new Uri("http://127.0.0.1/.well-known/acme-challenge/" + challengeToken));
         request.Headers.Host = hostname;
-        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentLength is > 4096 ||
-            await response.Content.ReadAsStringAsync(token) != keyAuthorization)
-            throw new InvalidOperationException("ACME HTTP-01 local verification failed.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (response.StatusCode != HttpStatusCode.OK) return (response.StatusCode, false);
+        var expected = System.Text.Encoding.ASCII.GetBytes(keyAuthorization);
+        var actual = new byte[expected.Length + 1];
+        await using var body = await response.Content.ReadAsStreamAsync(timeout.Token);
+        var count = await body.ReadAtLeastAsync(actual, actual.Length, throwOnEndOfStream: false, cancellationToken: timeout.Token);
+        return (response.StatusCode, count == expected.Length && actual.AsSpan(0, count).SequenceEqual(expected));
+    }
+
+    private static void DeleteIfMatches(string path, string content)
+    {
+        if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0 &&
+            new FileInfo(path).Length <= 4096 && File.ReadAllText(path) == content)
+            File.Delete(path);
     }
 
     internal static void Cleanup(Guid siteId, string privateRoot, string documentRoot, string hostname, string challengeToken, string keyAuthorization)
     {
         if (!ValidToken(challengeToken) || !ValidKeyAuthorization(keyAuthorization)) return;
         var contentRoot = ValidateSite(siteId, privateRoot, documentRoot, hostname);
-        var file = Path.Combine(contentRoot, ".well-known", "acme-challenge", challengeToken);
-        if (!File.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return;
-        if (File.ReadAllText(file) != keyAuthorization) return;
-        File.Delete(file);
-        TryDeleteEmpty(Path.GetDirectoryName(file)!);
-        TryDeleteEmpty(Path.Combine(contentRoot, ".well-known"));
+        var wellKnown = Path.Combine(contentRoot, ".well-known");
+        var challengeDir = Path.Combine(wellKnown, "acme-challenge");
+        if (!IsRegularDirectory(wellKnown) || !IsRegularDirectory(challengeDir)) return;
+        DeleteIfMatches(Path.Combine(challengeDir, challengeToken), keyAuthorization);
     }
 
     private static string ValidateSite(Guid siteId, string privateRoot, string documentRoot, string hostname)
@@ -101,6 +152,8 @@ internal static class IisHttp01ChallengeAction
     }
 
     private static bool ValidToken(string value) => value is { Length: >= 8 and <= 256 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
-    private static bool ValidKeyAuthorization(string value) => value is { Length: >= 16 and <= 1024 } && !value.Any(char.IsControl);
-    private static void TryDeleteEmpty(string path) { try { if (Directory.Exists(path) && !Directory.EnumerateFileSystemEntries(path).Any()) Directory.Delete(path); } catch { } }
+    private static bool ValidKeyAuthorization(string value) => value is { Length: >= 16 and <= 1024 } &&
+        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+    private static bool IsRegularDirectory(string path) =>
+        Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;
 }
