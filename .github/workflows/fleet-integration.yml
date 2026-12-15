@@ -44,3 +44,27 @@ jobs:
         run: dotnet build src/Api/Api.csproj --configuration Release
       - name: HTTP RBAC and two-agent certificate lifecycle
         run: dotnet run --project tests/Fleet.HttpIntegration/Fleet.HttpIntegration.csproj --configuration Release
+      - name: Bootstrap production-shaped database inside disposable MariaDB
+        env:
+          MARIADB_CONTAINER: ${{ job.services.mariadb.id }}
+        run: |
+          set -euo pipefail
+          output="$(mktemp -d)"
+          dotnet publish installer/Panel.DatabaseBootstrap/Panel.DatabaseBootstrap.csproj --configuration Release --runtime linux-x64 --self-contained true --output "$output"
+          docker exec "$MARIADB_CONTAINER" mkdir -m 700 /tmp/esc-bootstrap
+          docker cp "$output/." "$MARIADB_CONTAINER:/tmp/esc-bootstrap"
+          docker cp db/migrations "$MARIADB_CONTAINER:/tmp/esc-bootstrap/migrations"
+          if [ -d db/migrations.variants ]; then
+            docker cp db/migrations.variants "$MARIADB_CONTAINER:/tmp/esc-bootstrap/migrations.variants"
+          fi
+          docker exec "$MARIADB_CONTAINER" sh -ec '
+            umask 077
+            work=/tmp/esc-bootstrap
+            mkdir "$work/secrets"
+            printf "Server=127.0.0.1;Port=3306;User ID=root;Password=%s;SslMode=None" "$MARIADB_ROOT_PASSWORD" > "$work/admin.db"
+            DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 "$work/Panel.DatabaseBootstrap" "$work/admin.db" "$work/secrets" "$work/migrations"
+            test -s "$work/secrets/panel.db" && test -s "$work/secrets/jwt.key" && test -s "$work/secrets/mfa.key"
+            MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb --protocol=tcp --host=127.0.0.1 --user=root --batch --skip-column-names \
+              --execute="SELECT COUNT(*) FROM mysql.db WHERE User=0x6573635f70616e656c5f617070 AND Host=0x3132372e302e302e31 AND HEX(Db)=UPPER(HEX(CONCAT(0x657363,CHAR(92),0x5f70616e656c,CHAR(92),0x5f70726f64)))" | grep -qx 1
+          '
+
