@@ -12,7 +12,10 @@ using Esc.Panel.Core;
 using Esc.Panel.Data;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddWindowsService(options => options.ServiceName = "ESCPanelApiLab");
+builder.Services.AddWindowsService(options => options.ServiceName =
+    Environment.GetEnvironmentVariable("ESC_PANEL_PRODUCTION_AGENT_MTLS") == "1"
+        ? "ESCPanelApiProduction"
+        : "ESCPanelApiLab");
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 65536);
@@ -360,6 +363,11 @@ if (agentMtls)
     });
 }
 var app = builder.Build();
+// The public IIS deployment serves the compiled Panel SPA from wwwroot.  API
+// routes remain explicit below; this only handles static assets and client-side
+// navigation after a successful production sign-in deployment.
+app.UseDefaultFiles();
+app.UseStaticFiles();
 if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
 if (transferProtector is not null) app.Lifetime.ApplicationStopped.Register(transferProtector.Dispose);
 if (databaseProtector is not null) app.Lifetime.ApplicationStopped.Register(databaseProtector.Dispose);
