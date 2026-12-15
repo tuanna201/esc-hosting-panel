@@ -37,6 +37,10 @@ The sign-in pilot reuses the Panel login form at the site root. Set `ESC_PANEL_S
 
 Provision a separate Panel database, a least-privilege application account and protected credential files for `ESC_PANEL_DATABASE_FILE`, `ESC_PANEL_JWT_KEY_FILE` and `ESC_PANEL_MFA_KEY_FILE`. Set `ESC_PANEL_SIGNIN_DATABASE` to the exact application schema name. Apply migrations under an authorised deployment identity, then run the public process under its application account. Enrol the operator in MFA through the private admin setup before enabling the sign-in pilot. Recovery codes are single-use.
 
+On the selected Windows Server 2016 host, use `installer/Initialize-PanelSignInDatabase.ps1` with a protected administrator connection file for the local MariaDB service. Supply a new credentials output directory under an administrator-controlled parent. The tool creates `esc_panel_prod`, applies the repository migrations and grants a loopback-only application account data access to that schema. It writes `panel.db`, `jwt.key` and `mfa.key` in an Administrators/SYSTEM-only directory. Give the selected production IIS application pool read access to those three files during deployment. Remove any temporary DBA connection file through ESC's credential-handling process after provisioning.
+
+If bootstrap stops after creating the database, inspect the new schema and migration log before attempting recovery. The tool refuses to reuse an existing schema or application account.
+
 Verify sign-in with an enrolled operator, rejection of accounts without MFA, session revocation, and denial of administrative and Agent routes over the public IIS binding. Keep the live health-only release available for rollback until the pilot passes.
 
 ## Deployment and rollback
