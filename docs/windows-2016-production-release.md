@@ -11,6 +11,16 @@ Use this checklist to approve a Windows Server 2016 release. Record the operator
 - Use an authorized website hostname to verify ACME issuance, IIS SNI, certificate renewal, and retention of the working binding when renewal fails.
 - Build a production MSI from the reviewed commit. On the ESC signing machine, sign the approved MSI with the ESC Code Signing certificate and RFC 3161 timestamp service. Verify the signer identity and timestamp, then record the SHA-256 of the signed MSI. Keep the signing key on the signing machine.
 
+## Public API handoff
+
+On the Windows Server 2016 VM, the IIS site for `panel.esc.vn` runs `Api.exe` in process through the ASP.NET Core Module. The separate `ESCPanelApiLab` service listens on loopback port 5000. The IIS health request returned HTTP 403 and the loopback service health request returned HTTP 200. The in-process site and the loopback service must be verified separately.
+
+Before changing the public site, record the approved production API artifact and upstream listener, the IIS site and TLS bindings, the panel database and the Agent mTLS endpoint. Record the IIS configuration and the deployed files required to restore the original site. A production pilot requires a production upstream listening on the intended private interface and serving the expected health response from IIS.
+
+Verify the public HTTPS path against the approved upstream with disposable data. Confirm valid requests reach the application and unauthenticated requests cannot read tenant or administrative data. Confirm Agent endpoints and development endpoints are unavailable over the public site. A proxy runs on the same host as the loopback listener, so loopback checks alone cannot enforce which routes are public.
+
+Keep the Agent mTLS endpoint on its own restricted transport. Confirm certificate revocation, server assignment and lease completion on that transport. Verify backup and restore through the production test configuration before approving a real data pilot.
+
 ## Deployment and rollback
 
 1. Obtain deployment approval for the signed checksum, first target and change window. Record the approver and who can halt the rollout.
