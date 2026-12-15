@@ -14,6 +14,9 @@ var db = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_DATABASE") ?? throw 
 var options = new MySqlConnectionStringBuilder(db);
 var vmRoot = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_IIS_ROOT");
 var runIis = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_IIS_VM") == "DISPOSABLE_VM_ONLY" && !string.IsNullOrWhiteSpace(vmRoot) && Path.IsPathFullyQualified(vmRoot);
+var firewallTestIp = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_FIREWALL_SITE_IP");
+var runFirewall = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FIREWALL") == "DISPOSABLE_VM_ONLY" &&
+    !string.IsNullOrWhiteSpace(firewallTestIp);
 var runBackup = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_BACKUP_VM") == "DISPOSABLE_VM_ONLY";
 var testPort = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_PORT") == "23317" ? 23317u : 23316u;
 if (options.Server != "127.0.0.1" || options.Port != testPort || options.Database != "esc_panel_test" || Environment.GetEnvironmentVariable("ESC_PANEL_DISPOSABLE_DB") != "1") throw new Exception("Disposable database required.");
@@ -66,6 +69,11 @@ start.ArgumentList.Add(api);
 start.Environment["Logging__LogLevel__Microsoft.AspNetCore.Server.Kestrel"]="Debug"; start.Environment["ESC_PANEL_EXPERIMENTAL_AUTH"]="1"; start.Environment["ESC_PANEL_DATABASE"]=db;
 if (testPort == 23317) start.Environment["ESC_PANEL_LAB_TEST_PORT"]="23317";
 if (runIis) start.Environment["ESC_PANEL_LAB_IIS_SUCCESS"]="DISPOSABLE_VM_ONLY";
+if (runFirewall)
+{
+ start.Environment["ESC_PANEL_LAB_FIREWALL"]="DISPOSABLE_VM_ONLY";
+ start.Environment["ESC_PANEL_FIREWALL_SITE_IPS__server-a"]=WebsiteFirewallAddress.Local(firewallTestIp);
+}
 if (runBackup)
 {
  start.Environment["ESC_PANEL_LAB_BACKUP"]="DISPOSABLE_VM_ONLY";
@@ -123,6 +131,7 @@ try {
  if(!loginResponse.IsSuccessStatusCode) throw new Exception("Admin lab login failed.");
  using var loginJson=JsonDocument.Parse(await loginResponse.Content.ReadAsStringAsync());
  var adminToken=loginJson.RootElement.GetProperty("accessToken").GetString();
+ if (runFirewall) await WebsiteFirewallVmSmoke.RunAsync(health, agent, adminToken!, firewallTestIp!);
  using var metricsRequest=new HttpRequestMessage(HttpMethod.Get,"http://127.0.0.1:18575/api/v1/tenants/tenant-a/servers/server-a/metrics");
  metricsRequest.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",adminToken);
  var metricsResponse=await health.SendAsync(metricsRequest);
