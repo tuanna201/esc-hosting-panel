@@ -44,6 +44,13 @@ jobs:
         run: dotnet build src/Api/Api.csproj --configuration Release
       - name: HTTP RBAC and two-agent certificate lifecycle
         run: dotnet run --project tests/Fleet.HttpIntegration/Fleet.HttpIntegration.csproj --configuration Release
+      - name: Build and check the local administrator bootstrap guard
+        run: |
+          dotnet build installer/Panel.AdminBootstrap/Panel.AdminBootstrap.csproj --configuration Release
+          result=0
+          dotnet installer/Panel.AdminBootstrap/bin/Release/net10.0/Panel.AdminBootstrap.dll </dev/null > /tmp/esc-admin-console-check 2>&1 || result=$?
+          test "$result" -eq 64
+          grep -q "interactive console" /tmp/esc-admin-console-check
       - name: Bootstrap production-shaped database inside disposable MariaDB
         env:
           MARIADB_CONTAINER: ${{ job.services.mariadb.id }}

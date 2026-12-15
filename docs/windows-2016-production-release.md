@@ -41,6 +41,8 @@ On the selected Windows Server 2016 host, use `installer/Initialize-PanelSignInD
 
 If bootstrap stops after creating the database, inspect the new schema and migration log before attempting recovery. The tool refuses to reuse an existing schema or application account.
 
+The initial administrator is enrolled from an interactive console on the VM using `installer/Panel.AdminBootstrap`. Supply the protected credentials directory and the approved username. Enter the password directly in the console and complete a live authenticator challenge before the account and MFA enrolment are committed. Save the single-use recovery codes in the approved access vault. The program refuses redirected streams and a schema that already has an administrator.
+
 Verify sign-in with an enrolled operator, rejection of accounts without MFA, session revocation, and denial of administrative and Agent routes over the public IIS binding. Keep the live health-only release available for rollback until the pilot passes.
 
 ## Deployment and rollback
