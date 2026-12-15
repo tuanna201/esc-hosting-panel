@@ -10,8 +10,13 @@ Its IIS, SQL Server, backup and restore executors still require disposable-VM
 settings internally, so those jobs must not be claimed in production. Do not
 enable `ESC_PANEL_PRODUCTION_ADMIN` or route real customer work to this branch
 until the executors and matching API endpoints have been ported and the complete
-Windows Server 2016 pilot passes. The dedicated Agent CA and published CRL have
-not been installed or accepted on `WIN-DQCOBRLHMSQ`.
+Windows Server 2016 pilot passes. On 15 December 2026, ESC installed the
+dedicated standalone Agent CA on `WIN-DQCOBRLHMSQ`. Its CRL and issuing
+certificate are served only to loopback clients on TCP 18577. A disposable
+client certificate passed online CDP validation, then was revoked and rejected
+after CRL publication; its private key and temporary request material were
+removed. Enroll a separate production Agent certificate only as part of the
+reviewed production service deployment.
 
 - Review the protected branch and the exact commit to release. Confirm Build/Core/Fleet results and review open Dependabot alerts with a GitHub account that can read repository security alerts.
 - Verify HTTPS for `panel.esc.vn` from the approved Agent network. Confirm the expected API health response and verify the server certificate, DNS records and chain.
