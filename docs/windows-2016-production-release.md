@@ -19,6 +19,8 @@ Before changing the public site, record the approved production API artifact and
 
 Verify the public HTTPS path against the approved upstream with disposable data. Confirm valid requests reach the application and unauthenticated requests cannot read tenant or administrative data. Confirm Agent endpoints and development endpoints are unavailable over the public site. A proxy runs on the same host as the loopback listener, so loopback checks alone cannot enforce which routes are public.
 
+To opt in to public liveness on the reviewed API build, set `ESC_PANEL_PUBLIC_HEALTH_HOST=panel.esc.vn` in its deployment configuration. This admits only `GET /api/v1/health` for that HTTPS hostname on the standard port and returns only `{"status":"ok"}`. It checks the process is reachable. Validate database access and Agent mTLS separately before approving the release. The setting is disabled by default.
+
 Keep the Agent mTLS endpoint on its own restricted transport. Confirm certificate revocation, server assignment and lease completion on that transport. Verify backup and restore through the production test configuration before approving a real data pilot.
 
 ## Same-host production target
