@@ -18,8 +18,20 @@ internal static class AgentExecutionPolicy
             throw new InvalidOperationException(operation + " is not enabled.");
     }
 
-    internal static string? Value(string productionVariable, string labVariable) =>
-        Environment.GetEnvironmentVariable(ProductionEnabled ? productionVariable : labVariable);
+    internal static string? Value(string productionVariable, string labVariable)
+    {
+        var variable = ProductionEnabled ? productionVariable : labVariable;
+        var file = Environment.GetEnvironmentVariable(variable + "_FILE");
+        if (!string.IsNullOrWhiteSpace(file))
+        {
+            var fullPath = Path.GetFullPath(file);
+            var info = new FileInfo(fullPath);
+            if (!info.Exists || info.Length > 16384 || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("Invalid protected secret file for " + variable + ".");
+            return File.ReadAllText(fullPath).Trim();
+        }
+        return Environment.GetEnvironmentVariable(variable);
+    }
 
     internal static string Variable(string productionVariable, string labVariable) =>
         ProductionEnabled ? productionVariable : labVariable;
