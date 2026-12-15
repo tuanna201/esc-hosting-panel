@@ -103,6 +103,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken token)
     {
         var production = Environment.GetEnvironmentVariable("ESC_AGENT_PRODUCTION_SERVICE") == "1";
+        var productionExecution = AgentExecutionPolicy.ProductionEnabled;
         var laboratory = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") == "1";
         if (production && laboratory) throw new InvalidOperationException("Choose one Agent service mode.");
         if (!production && !laboratory)
@@ -134,17 +135,14 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             }
             var remoteExecution=Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_EXECUTION")=="DISPOSABLE_VM_ONLY";
             using var client = new LocalLabAgentClient(cert, root, remoteUri, remoteExecution, requireOnlineRevocation: production);
-            // Production certificate transport can be accepted independently. The
-            // executors below still contain disposable-VM gates and must not claim
-            // real jobs until their production implementations are reviewed.
-            if (production) logger.LogWarning("Production Agent is telemetry-only; provisioning, SQL, backup and restore are not enabled.");
+            if (production && !productionExecution) logger.LogWarning("Production Agent is telemetry-only; execution is disabled by configuration.");
             var executeIis = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
             var executeWebsiteOps = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY";
             var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
             var executeFileManager = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY";
-            var executeDatabases = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY";
-            var executeBackup = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY";
-            var executeRestore = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY";
+            var executeDatabases = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY");
+            var executeBackup = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY");
+            var executeRestore = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY");
             var executeRetentionProof = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION_VERIFY") == "DISPOSABLE_VM_ONLY";
             var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
             var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
