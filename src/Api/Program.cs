@@ -292,6 +292,7 @@ if (databaseProtector is not null) app.Lifetime.ApplicationStopped.Register(data
 if (memberWebhookKey is { } memberKeyToClear) app.Lifetime.ApplicationStopped.Register(() => CryptographicOperations.ZeroMemory(memberKeyToClear));
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
 var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
+var publicHealthHost = config["ESC_PANEL_PUBLIC_HEALTH_HOST"];
 app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
@@ -303,7 +304,16 @@ app.Use(async (context, next) =>
         { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
     }
     else if (remote is null || !IPAddress.IsLoopback(remote))
-    { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+    {
+        if (remote is not null && PublicHealthEndpoint.Allows(publicHealthHost, context.Request.IsHttps,
+            context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            await context.Response.WriteAsJsonAsync(new { status = "ok" }, context.RequestAborted);
+        }
+        else context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        return;
+    }
     if (context.Request.Path.StartsWithSegments("/api/v1/validate") || context.Request.Path.StartsWithSegments("/api/v1/metrics"))
     {
         var supplied = context.Request.Headers["X-ESC-Dev-Key"].ToString();

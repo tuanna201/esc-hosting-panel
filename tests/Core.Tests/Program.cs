@@ -200,4 +200,21 @@ if (uncertainVerification.Outcome != ProvisioningOutcome.NeedsAttention ||
     Console.Error.WriteLine("FAIL verification preserves resources after an uncertain site change");
 }
 else Console.WriteLine("PASS verification preserves resources after an uncertain site change");
+const string healthHost = "panel.example.invalid";
+if (!PublicHealthEndpoint.Allows(healthHost, true, "PANEL.example.invalid", null, "GET", "/api/v1/health") ||
+    !PublicHealthEndpoint.Allows(healthHost, true, healthHost, 443, "GET", "/api/v1/health") ||
+    PublicHealthEndpoint.Allows(null, true, healthHost, 443, "GET", "/api/v1/health") ||
+    PublicHealthEndpoint.Allows(healthHost, false, healthHost, 443, "GET", "/api/v1/health") ||
+    PublicHealthEndpoint.Allows(healthHost, true, healthHost, 5000, "GET", "/api/v1/health") ||
+    PublicHealthEndpoint.Allows(healthHost, true, "wrong.example.invalid", 443, "GET", "/api/v1/health") ||
+    PublicHealthEndpoint.Allows("127.0.0.1", true, "127.0.0.1", 443, "GET", "/api/v1/health") ||
+    PublicHealthEndpoint.Allows(healthHost, true, healthHost, 443, "POST", "/api/v1/health") ||
+    new[] { "/api/v1/health/", "/api/v1/admin/servers", "/api/v1/validate/site", "/agent/v1/telemetry" }
+        .Any(path => PublicHealthEndpoint.Allows(healthHost, true, healthHost, 443, "GET", path)))
+{
+    failed++;
+    Console.Error.WriteLine("FAIL public liveness requires explicit host, HTTPS and exact GET route");
+}
+else Console.WriteLine("PASS public liveness requires explicit host, HTTPS and exact GET route");
+
 return failed == 0 ? 0 : 1;
