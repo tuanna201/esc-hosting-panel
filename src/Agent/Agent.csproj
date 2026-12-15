@@ -8,6 +8,7 @@
     <PackageReference Include="AWSSDK.S3" Version="4.1.4" />
     <PackageReference Include="Certes" Version="4.1.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.16" />
+    <EmbeddedResource Include="Scripts/Set-WebsiteIpBlock.ps1" LogicalName="Esc.Panel.Agent.WebsiteFirewall.ps1" />
     <ProjectReference Include="../Core/Core.csproj" />
   </ItemGroup>
 </Project>

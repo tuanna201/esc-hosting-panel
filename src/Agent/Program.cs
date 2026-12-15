@@ -51,6 +51,10 @@ if (args.Length == 1 && args[0] == "--lab-check")
     }
     catch (Exception) { Console.Error.WriteLine("Local agent test failed; inspect the test environment."); return 1; }
 }
+// Manual, elevated console on the isolated IIS VM.
+if (args.Length == 1 && args[0] == "--firewall-vm-once")
+    return await WebsiteFirewallLab.RunOnceAsync();
+
 // A local, read-only diagnostic command. It is not exposed over the network.
 if (args.Length == 1 && args[0] == "--inventory")
 {
@@ -76,7 +80,7 @@ if (args.Length == 1 && args[0] == "--inventory")
 }
 if (args.Length != 0)
 {
-    Console.Error.WriteLine("Usage: Agent [--inventory | --lab-check | --iis-vm-smoke | --sql-vm-smoke]");
+    Console.Error.WriteLine("Usage: Agent [--inventory | --lab-check | --iis-vm-smoke | --sql-vm-smoke | --firewall-vm-once]");
     return 64;
 }
 var builder = Host.CreateApplicationBuilder(args);

@@ -10,7 +10,7 @@ public enum LabAgentResult { NoJobs, NeedsAttention, Succeeded }
 internal sealed record UsageCollectionResult(int Reported,int Failed);
 internal sealed record FsrmReconcileResult(int Configured,int Failed);
 // Laboratory transport; IIS execution requires explicit disposable-VM gates.
-public sealed class LocalLabAgentClient : IDisposable
+public sealed partial class LocalLabAgentClient : IDisposable
 {
     private readonly HttpClient http;
     private readonly bool telemetryOnly;

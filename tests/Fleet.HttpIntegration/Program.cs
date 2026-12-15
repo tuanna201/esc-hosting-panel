@@ -51,6 +51,8 @@ start.Environment["ESC_PANEL_EXPERIMENTAL_AUTH"]="1";start.Environment["ESC_PANE
 start.Environment["ESC_PANEL_JWT_KEY"]=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 start.Environment["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"]="1";start.Environment["ESC_PANEL_AGENT_CA"]=caPath;start.Environment["ESC_PANEL_TLS_PFX"]=pfxPath;start.Environment["ESC_PANEL_TLS_PFX_PASSWORD"]=pfxPassword;
 start.Environment["ESC_PANEL_LAB_STDIN_SHUTDOWN"]="1";
+start.Environment["ESC_PANEL_LAB_FIREWALL"]="DISPOSABLE_VM_ONLY";
+start.Environment["ESC_PANEL_FIREWALL_SITE_IPS__"+firstId]="198.51.100.12";
 using var process=Process.Start(start)??throw new Exception("API did not start.");
 var stdout=process.StandardOutput.ReadToEndAsync();var stderr=process.StandardError.ReadToEndAsync();
 HttpClient Agent(X509Certificate2 cert)
@@ -78,6 +80,36 @@ try
     Assert((await api.GetAsync("/api/v1/admin/servers/fleet")).IsSuccessStatusCode,"Admin fleet read failed.");
     var snapshot=new AgentTelemetry(new("http-fixture",DateTimeOffset.UtcNow,20,new(1000,800),new[]{new DiskSnapshot("C",2000,1000)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")});
     using var agentOne=Agent(first);using var agentTwo=Agent(second);using var rogue=Agent(unknown);using var next=Agent(replacement);
+    var firewallId=Guid.NewGuid();
+    var firewallUrl=$"/api/v1/admin/servers/{firstId}/website-firewall/{firewallId:D}";
+    var firewallChange=new {localAddress="198.51.100.12",remoteAddress="192.0.2.18/28",action="enable"};
+    api.DefaultRequestHeaders.Authorization=new("Bearer",customerToken);
+    using (var denied=await api.PutAsJsonAsync(firewallUrl,firewallChange))
+        Assert(denied.StatusCode==HttpStatusCode.Forbidden,"Customer queued a firewall rule over HTTP.");
+    api.DefaultRequestHeaders.Authorization=new("Bearer",adminToken);
+    using (var queued=await api.PutAsJsonAsync(firewallUrl,firewallChange))
+        Assert(queued.StatusCode==HttpStatusCode.Accepted,"Admin could not queue a firewall rule.");
+    using (var rejected=await rogue.PostAsync("/agent/v1/website-firewall/claim",null))
+        Assert(rejected.StatusCode==HttpStatusCode.Unauthorized,"Unregistered Agent reached firewall queue.");
+    using (var otherClaim=await agentTwo.PostAsync("/agent/v1/website-firewall/claim",null))
+        Assert(otherClaim.StatusCode==HttpStatusCode.NoContent,"Wrong server got a firewall rule.");
+    using (var ownerClaim=await agentOne.PostAsync("/agent/v1/website-firewall/claim",null))
+    {
+        Assert(ownerClaim.StatusCode==HttpStatusCode.OK,"Owning Agent could not claim a firewall rule.");
+        var lease=await ownerClaim.Content.ReadFromJsonAsync<WebsiteFirewallLease>() ?? throw new Exception("Firewall lease missing.");
+        Assert(lease.RuleId==firewallId && lease.RemoteAddress=="192.0.2.16/28","Firewall lease did not match.");
+        var complete=new {lease.OperationId,lease.LeaseToken,success=true};
+        using var other=await agentTwo.PostAsJsonAsync($"/agent/v1/website-firewall/{firewallId:D}/complete",complete);
+        Assert(other.StatusCode==HttpStatusCode.Conflict,"Wrong Agent completed firewall action.");
+        using var owner=await agentOne.PostAsJsonAsync($"/agent/v1/website-firewall/{firewallId:D}/complete",complete);
+        Assert(owner.StatusCode==HttpStatusCode.NoContent,"Firewall completion failed.");
+    }
+    using (var listed=await api.GetAsync($"/api/v1/admin/servers/{firstId}/website-firewall"))
+    {
+        var records=await listed.Content.ReadFromJsonAsync<WebsiteFirewallRule[]>();
+        Assert(records?.Single().AppliedAction=="enable","Firewall API did not show acknowledged rule.");
+    }
+    Console.WriteLine("PASS website firewall API permissions, mTLS ownership and result");
     Assert((await agentOne.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"First agent telemetry rejected.");
     Assert((await agentTwo.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"Second agent telemetry rejected.");
     Assert((await rogue.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Unregistered certificate accepted.");
