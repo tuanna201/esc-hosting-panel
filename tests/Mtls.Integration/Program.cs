@@ -313,6 +313,8 @@ try {
  Directory.Delete(rootPath, recursive:false);
 }
 
+return 0;
+
 static async Task VerifyWindowsServiceAsync(string db, Guid jobId, string caPath, string clientPath, string password)
 {
  var start = new ProcessStartInfo("powershell.exe")
