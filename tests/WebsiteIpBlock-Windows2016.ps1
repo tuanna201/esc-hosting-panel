@@ -1,7 +1,10 @@
 #requires -Version 5.1
 #requires -RunAsAdministrator
 [CmdletBinding()]
-param([Parameter(Mandatory)][Net.IPAddress]$WebsiteLocalAddress)
+param(
+    [Parameter(Mandatory)][Net.IPAddress]$WebsiteLocalAddress,
+    [switch]$UseSubnet
+)
 
 $ErrorActionPreference = 'Stop'
 $os = Get-CimInstance Win32_OperatingSystem
@@ -18,6 +21,9 @@ if ($parseErrors.Count -gt 0) { throw ($parseErrors -join "`n") }
 $ruleId = [Guid]::NewGuid()
 $name = 'ESC.WebsiteIpBlock.' + $ruleId.ToString('N')
 $remoteAddress = if ($WebsiteLocalAddress.AddressFamily -eq 'InterNetwork') { '192.0.2.51' } else { '2001:db8::51' }
+if ($UseSubnet) {
+    $remoteAddress = if ($WebsiteLocalAddress.AddressFamily -eq 'InterNetwork') { '192.0.2.48/28' } else { '2001:db8::/64' }
+}
 $mismatchedAddress = if ($WebsiteLocalAddress.AddressFamily -eq 'InterNetwork') { '192.0.2.52' } else { '2001:db8::52' }
 $arguments = @{
     RuleId = $ruleId
