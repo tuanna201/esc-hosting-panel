@@ -10,7 +10,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-function ConvertTo-RuleAddress([string]$Value, [bool]$AllowPrefix) {
+function ConvertTo-RuleAddress([string]$Value, [bool]$AllowPrefix, [bool]$ReadFirewallFilter = $false) {
     $parts = $Value.Split('/')
     if ($parts.Count -gt 2 -or (!$AllowPrefix -and $parts.Count -ne 1) -or
         $parts[0] -notmatch '\A[0-9a-fA-F:.]+\z') {
@@ -31,8 +31,19 @@ function ConvertTo-RuleAddress([string]$Value, [bool]$AllowPrefix) {
     if ($parts.Count -eq 1) { return $address.ToString() }
 
     $maxPrefix = $address.GetAddressBytes().Length * 8
+    $prefixText = $parts[1]
+    if ($ReadFirewallFilter -and $isIpv4 -and $prefixText.Contains('.')) {
+        $mask = $null
+        if (![Net.IPAddress]::TryParse($prefixText, [ref]$mask) -or $prefixText -ne $mask.ToString()) {
+            throw 'Invalid IPv4 subnet mask from Windows Firewall.'
+        }
+        $maskBits = -join ($mask.GetAddressBytes() | ForEach-Object { [Convert]::ToString([int]$_, 2).PadLeft(8, '0') })
+        if ($maskBits -notmatch '\A1+0*\z') { throw 'Invalid IPv4 subnet mask from Windows Firewall.' }
+        $prefixText = $maskBits.TrimEnd('0').Length.ToString()
+    }
+
     $prefix = 0
-    if ($parts[1] -notmatch '\A[0-9]{1,3}\z' -or ![int]::TryParse($parts[1], [ref]$prefix) -or
+    if ($prefixText -notmatch '\A[0-9]{1,3}\z' -or ![int]::TryParse($prefixText, [ref]$prefix) -or
         $prefix -lt 1 -or $prefix -gt $maxPrefix) {
         throw 'Invalid network prefix.'
     }
@@ -57,8 +68,8 @@ function Assert-WebsiteRule($Rule) {
     if ($ports.Protocol -ne 'TCP' -or $localPorts.Count -ne 2 -or
         $localPorts -notcontains '80' -or $localPorts -notcontains '443' -or
         @($addresses.LocalAddress).Count -ne 1 -or @($addresses.RemoteAddress).Count -ne 1 -or
-        (ConvertTo-RuleAddress (@($addresses.LocalAddress)[0]) $true) -ne $localIp -or
-        (ConvertTo-RuleAddress (@($addresses.RemoteAddress)[0]) $true) -ne $remoteIp) {
+        (ConvertTo-RuleAddress (@($addresses.LocalAddress)[0]) $true $true) -ne $localIp -or
+        (ConvertTo-RuleAddress (@($addresses.RemoteAddress)[0]) $true $true) -ne $remoteIp) {
         throw 'Firewall rule filters do not match the requested rule.'
     }
 }
