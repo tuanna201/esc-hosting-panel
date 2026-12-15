@@ -26,6 +26,9 @@ var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
 var productionAgentMtls = config["ESC_PANEL_PRODUCTION_AGENT_MTLS"] == "1";
 var signInHost = config["ESC_PANEL_SIGNIN_HTTPS_HOST"];
 var productionSignIn = !string.IsNullOrEmpty(signInHost);
+var productionAdmin = config["ESC_PANEL_PRODUCTION_ADMIN"] == "1";
+if (productionAdmin && !productionSignIn)
+    throw new InvalidOperationException("Public administration requires the production sign-in host.");
 if (productionAgentMtls && (productionSignIn || experimentalAuth ||
     config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" ||
     !string.IsNullOrWhiteSpace(config["ESC_PANEL_REMOTE_AGENT_LAB"]) ||
@@ -355,11 +358,23 @@ app.Use(async (context, next) =>
             await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = true }, context.RequestAborted);
             return;
         }
-        if (remote is null || !PublicPanelSignIn.Allows(signInHost!, context.Request.IsHttps,
-            context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
+        var allowedSignIn = PublicPanelSignIn.Allows(signInHost!, context.Request.IsHttps,
+            context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value);
+        var adminRoute = context.Request.Path.StartsWithSegments("/api/v1/admin");
+        var adminHost = context.Request.IsHttps &&
+            string.Equals(context.Request.Host.Host, signInHost, StringComparison.OrdinalIgnoreCase) &&
+            context.Request.Host.Port is null or 443;
+        if (remote is null || (!allowedSignIn && !(productionAdmin && adminHost && adminRoute)))
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
+        }
+        if (adminRoute)
+        {
+            var session = await ActiveSession(context, context.RequestAborted);
+            var principal = session is null ? null : await principals!.LoadAsync(session.AccountId, context.RequestAborted);
+            if (principal?.Role != PanelRole.Admin)
+            { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
         }
     }
     else if (remoteAgentLab && context.Connection.LocalPort == 18576)
