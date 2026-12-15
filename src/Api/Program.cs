@@ -24,11 +24,14 @@ builder.Services.AddRateLimiter(options => {
 var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
 var productionAgentMtls = config["ESC_PANEL_PRODUCTION_AGENT_MTLS"] == "1";
+var productionAgentExecution = config["ESC_PANEL_PRODUCTION_AGENT_EXECUTION"] == "1";
 var signInHost = config["ESC_PANEL_SIGNIN_HTTPS_HOST"];
 var productionSignIn = !string.IsNullOrEmpty(signInHost);
 var productionAdmin = config["ESC_PANEL_PRODUCTION_ADMIN"] == "1";
 if (productionAdmin && !productionSignIn)
     throw new InvalidOperationException("Public administration requires the production sign-in host.");
+if (productionAgentExecution && !productionAgentMtls)
+    throw new InvalidOperationException("Production Agent execution requires the production mTLS listener.");
 if (productionAgentMtls && (productionSignIn || experimentalAuth ||
     config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" ||
     !string.IsNullOrWhiteSpace(config["ESC_PANEL_REMOTE_AGENT_LAB"]) ||
@@ -1729,7 +1732,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/backup-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_BACKUP"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_BACKUP"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         await backupAutomation!.EnqueueDueSchedulesAuthenticatedAsync(identity, token);
@@ -1738,7 +1741,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/backup-operations/{operationId:guid}/complete", async (Guid operationId, AgentBackupCompletion request, HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_BACKUP"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_BACKUP"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         var items = (request.Items ?? Array.Empty<AgentBackupItemResult>())
@@ -1749,7 +1752,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/restore-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_RESTORE"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_RESTORE"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         var lease = await backups!.TryClaimRestoreAuthenticatedAsync(identity, token);
@@ -1757,7 +1760,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/restore-operations/{operationId:guid}/complete", async (Guid operationId, AgentRestoreCompletion request, HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_RESTORE"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_RESTORE"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         return await backups!.CompleteRestoreAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, request.ErrorCode, token)
@@ -1848,7 +1851,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/database-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         var lease = await databaseOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
@@ -1856,7 +1859,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/database-operations/{operationId:guid}/credential", async (Guid operationId, AgentDatabaseCredential request, HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY" || databaseProtector is null) return Results.NotFound();
+        if ((!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") || databaseProtector is null) return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         return await websiteDatabases!.StoreGeneratedPasswordAuthenticatedAsync(identity, operationId, request.LeaseToken, request.DatabaseId, request.Password ?? "", token)
@@ -1864,7 +1867,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/database-operations/{operationId:guid}/complete", async (Guid operationId, AgentDatabaseCompletion request, HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         return await databaseOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.VerifiedSuccess, request.ErrorCode, token)
@@ -1931,7 +1934,7 @@ if (agentMtls)
     {
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
-        if (request.VerifiedSuccess && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
+        if (request.VerifiedSuccess && !productionAgentExecution && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
         return await websiteOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.VerifiedSuccess, token)
             ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
@@ -1940,7 +1943,7 @@ if (agentMtls)
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         // Success is only enabled for an explicit local, disposable-VM lab.
-        if (request.VerifiedSuccess && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
+        if (request.VerifiedSuccess && !productionAgentExecution && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
         return await leases!.CompleteAuthenticatedAsync(identity, jobId, request.LeaseToken, request.VerifiedSuccess, token)
             ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
