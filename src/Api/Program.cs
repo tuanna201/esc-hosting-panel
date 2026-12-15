@@ -337,7 +337,8 @@ app.Use(async (context,next) =>
 });
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "1.0.0-rc.1", provisioning = false }));
+var labFirewallEnabled = agentMtls && config["ESC_PANEL_LAB_FIREWALL"] == "DISPOSABLE_VM_ONLY";
+app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "1.0.0-rc.1", provisioning = false, websiteFirewall = labFirewallEnabled }));
 app.MapGet("/api/v1/metrics/services", () => Results.Ok(WindowsServiceStatus.Collect()));
 app.MapGet("/api/v1/metrics/host", async (CancellationToken token) => Results.Ok(await HostMetrics.CollectAsync(token)));
 app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, ILogger<Program> log) =>
@@ -1975,7 +1976,7 @@ if (experimentalAuth && configuredMemberWebhookKey is not null && memberIntegrat
 
 if (agentMtls && config["ESC_PANEL_LAB_STDIN_SHUTDOWN"] == "1")
     _ = Task.Run(async () => { await Console.In.ReadLineAsync(); app.Lifetime.StopApplication(); });
-if (agentMtls && config["ESC_PANEL_LAB_FIREWALL"] == "DISPOSABLE_VM_ONLY")
+if (labFirewallEnabled)
 {
     var firewallDb = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE")!;
     WebsiteFirewallEndpoints.Map(app, new MariaDbWebsiteFirewallStore(firewallDb), ActiveSession, FindAgent);
