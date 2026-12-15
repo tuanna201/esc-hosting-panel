@@ -33,15 +33,7 @@ internal static class WebsiteSslVmSmoke
                 site.Applications["/"].ApplicationPoolName = name;
                 setup.CommitChanges();
             }
-            using (var startup = new ServerManager())
-            {
-                var site = startup.Sites[name] ?? throw new InvalidOperationException("QA IIS site is missing.");
-                if (site.Start() is not (ObjectState.Started or ObjectState.Starting))
-                    throw new InvalidOperationException("Cannot start QA IIS site.");
-            }
-            using (var check = new ServerManager())
-                if (check.Sites[name]?.State != ObjectState.Started)
-                    throw new InvalidOperationException("QA website did not start.");
+            await WaitForSiteStartAsync(name);
 
             var token = "esc-qa-" + siteId.ToString("N");
             var path = Path.Combine(siteRoot, ".well-known", "acme-challenge", token);
@@ -101,6 +93,27 @@ internal static class WebsiteSslVmSmoke
             try { IisSslBindingAction.Install(siteId, hostname, pfx, pass); }
             finally { CryptographicOperations.ZeroMemory(pfx); }
         }
+    }
+
+    private static async Task WaitForSiteStartAsync(string name)
+    {
+        const int appHostNotReady = unchecked((int)0x800710D8);
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            using var manager = new ServerManager();
+            var site = manager.Sites[name];
+            if (site?.State == ObjectState.Started) return;
+            if (site is not null && site.State == ObjectState.Stopped)
+            {
+                try { site.Start(); }
+                catch (System.Runtime.InteropServices.COMException e) when (e.HResult == appHostNotReady)
+                {
+                    // IIS can read the committed config before WAS registers the new site.
+                }
+            }
+            await Task.Delay(500);
+        }
+        throw new InvalidOperationException("QA IIS site did not start.");
     }
 
     private static X509Certificate2 CreateCertificate(string hostname)
