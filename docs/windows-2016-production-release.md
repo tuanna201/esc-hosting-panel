@@ -59,6 +59,22 @@ The initial administrator is enrolled from an interactive console on the VM usin
 
 Verify sign-in with an enrolled operator, rejection of accounts without MFA, session revocation, and denial of administrative and Agent routes over the public IIS binding. Keep the live health-only release available for rollback until the pilot passes.
 
+## Production Agent execution configuration
+
+The production Agent must run as `ESCPanelAgentProduction` with both
+`ESC_AGENT_PRODUCTION_SERVICE=1` and `ESC_AGENT_PRODUCTION_EXECUTION=1` set in
+its service environment. Execution is disabled if the second setting is absent.
+Use dedicated, Administrator/SYSTEM-protected values for
+`ESC_AGENT_PRODUCTION_PRIVATE_ROOT`, `ESC_AGENT_PRODUCTION_BACKUP_ROOT`,
+`ESC_AGENT_PRODUCTION_SQL_CONNECTION` and
+`ESC_AGENT_PRODUCTION_MYSQL_CONNECTION`. Database connections must remain
+loopback-only. When MySQL or MariaDB backup is enabled, configure the production
+dump and client executable paths separately from all lab settings.
+
+Do not enable the execution setting until the production API listener is
+configured with `ESC_PANEL_PRODUCTION_AGENT_MTLS=1` and its corresponding
+production operation endpoints have passed a disposable site acceptance test.
+
 ## Deployment and rollback
 
 1. Obtain deployment approval for the reviewed source commit, bundle checksum, first target and change window. Record the approver and who can halt the rollout.
