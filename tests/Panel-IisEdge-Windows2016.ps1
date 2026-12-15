@@ -1,7 +1,7 @@
 #requires -Version 5.1
 #requires -RunAsAdministrator
 [CmdletBinding()]
-param([ValidateRange(49152, 65535)][int]$TestPort = 49187)
+param([ValidateRange(49152, 65534)][int]$TestPort = 49187)
 
 $ErrorActionPreference = 'Stop'
 $os = Get-CimInstance Win32_OperatingSystem
@@ -23,12 +23,15 @@ Import-Module WebAdministration
 $enabled=Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter 'system.webServer/proxy' -Name enabled
 if (!$enabled.Value) { throw 'ARR is not enabled.' }
 $port=$TestPort
-if (Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue) { throw 'The QA port is already in use.' }
+$tlsPort=$TestPort+1
+if (Get-NetTCPConnection -State Listen -LocalPort $port,$tlsPort -ErrorAction SilentlyContinue) { throw 'A QA port is already in use.' }
 $id='ESC-ARR-QA-'+[Guid]::NewGuid().ToString('N')
 $hostName=$id.ToLowerInvariant()+'.invalid'
 $folder=Join-Path $env:ProgramData $id
 $site=$false
 $pool=$false
+$certificate=$null
+$tlsBound=$false
 function Probe($method,$path,$direct){
  $address=if($direct){'http://127.0.0.1:5000'}else{"http://127.0.0.1:$port"}
  $request=[Net.HttpWebRequest]::Create("$address$path")
@@ -42,6 +45,28 @@ function Probe($method,$path,$direct){
   try { [pscustomobject]@{Status=[int]$response.StatusCode;Edge=$response.Headers['X-ESC-QA-Edge'];Reason=$response.StatusDescription;Body=$reader.ReadToEnd()} }
   finally { $reader.Dispose() }
  } finally { $response.Dispose() }
+}
+function ProbeTls($path) {
+ $tcp=[Net.Sockets.TcpClient]::new()
+ try {
+  if (!$tcp.ConnectAsync('127.0.0.1',$tlsPort).Wait(6000)) { throw 'TLS connect timed out.' }
+  $tcp.ReceiveTimeout=6000
+  $tcp.SendTimeout=6000
+  $pin=$certificate.Thumbprint
+  $verify={param($sender,$presented,$chain,$errors)
+   $presented -and $presented.GetCertHashString() -eq $pin -and
+   !($errors -band [Net.Security.SslPolicyErrors]::RemoteCertificateNameMismatch)
+  }.GetNewClosure()
+  $stream=[Net.Security.SslStream]::new($tcp.GetStream(),$false,[Net.Security.RemoteCertificateValidationCallback]$verify)
+  try {
+   $stream.AuthenticateAsClient($hostName,$null,[Security.Authentication.SslProtocols]::Tls12,$false)
+   $lines=@("GET $path HTTP/1.1","Host: $hostName",'Connection: close','','')
+   $data=[Text.Encoding]::ASCII.GetBytes(($lines -join [Environment]::NewLine))
+   $stream.Write($data,0,$data.Length)
+   $reader=[IO.StreamReader]::new($stream)
+   try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+  } finally { $stream.Dispose() }
+ } finally { $tcp.Dispose() }
 }
 try {
  if((Probe 'GET' '/api/v1/health' $true).Status -ne 200) { throw 'QA Kestrel is not healthy.' }
@@ -91,10 +116,29 @@ try {
  }
  if((Probe 'POST' '/api/v1/health' $false).Status -ne 404){throw 'Unexpected non-GET health access.'}
  'PASS local ARR health and rejection of every non-health route.'
+ $certificate=New-SelfSignedCertificate -DnsName $hostName -CertStoreLocation 'Cert:\LocalMachine\My' -NotAfter (Get-Date).AddDays(1)
+ New-WebBinding -Name $id -Protocol https -IPAddress '127.0.0.1' -Port $tlsPort -HostHeader $hostName -SslFlags 1
+ $tlsBound=$true
+ $binding=@(Get-WebBinding -Name $id -Protocol https | Where-Object bindingInformation -EQ "127.0.0.1:${tlsPort}:$hostName")
+ if ($binding.Count -ne 1) { throw 'The QA TLS binding was not unique.' }
+ $binding[0].AddSslCertificate($certificate.Thumbprint,'My')
+ $tlsHealth=ProbeTls '/api/v1/health'
+ if ($tlsHealth -notmatch '^HTTP/1\.[01] 200 ' -or $tlsHealth -notmatch '"status"\s*:\s*"ok"') { throw 'HTTPS ARR health did not return healthy JSON.' }
+ foreach ($path in '/agent/v1/telemetry','/api/v1/validate/site','/api/v1/admin/servers') {
+  if ((ProbeTls $path) -notmatch '^HTTP/1\.[01] 404 ') { throw "Unexpected HTTPS route accepted: $path" }
+ }
+ 'PASS IIS SNI certificate and HTTPS forwarding with protected routes excluded.'
 } finally {
+ if($tlsBound) {
+  Get-WebBinding -Name $id -Protocol https | Where-Object bindingInformation -EQ "127.0.0.1:${tlsPort}:$hostName" | Remove-WebBinding
+ }
  if($site){ Remove-Website -Name $id }
+ if($certificate){ Remove-Item -LiteralPath "Cert:\LocalMachine\My\$($certificate.Thumbprint)" -DeleteKey }
  if($pool){ Remove-WebAppPool -Name $id }
  if(Test-Path -LiteralPath $folder){ Remove-Item -LiteralPath $folder -Recurse -Force }
+ if ($certificate -and (Test-Path -LiteralPath "Cert:\LocalMachine\My\$($certificate.Thumbprint)")) {
+  throw 'The disposable TLS certificate remains.'
+ }
  if ((Test-Path "IIS:\Sites\$id") -or (Test-Path "IIS:\AppPools\$id") -or (Test-Path -LiteralPath $folder)) {
   throw 'QA fixtures remain.'
  }
