@@ -21,6 +21,14 @@ Verify the public HTTPS path against the approved upstream with disposable data.
 
 Keep the Agent mTLS endpoint on its own restricted transport. Confirm certificate revocation, server assignment and lease completion on that transport. Verify backup and restore through the production test configuration before approving a real data pilot.
 
+## Same-host production target
+
+ESC selected `WIN-DQCOBRLHMSQ` for the production API and IIS site. Use a separate production service identity, deployment directory, listener and panel database on the selected server. The program serving public panel routes needs the production authentication configuration. Bind the production API upstream to loopback and cut IIS over to that upstream only after the signed artifact and isolated pilot have passed. Keep TCP 5000 assigned to the QA service during testing.
+
+A separate local listener or a restricted private interface must terminate the production Agent mTLS connection. Remove exposure of Agent endpoints on the public IIS site by design. Verify invalid and revoked Agent certificates are rejected, tenant and server identities remain bound to their jobs, and the public IIS request cannot reach Agent operations.
+
+Windows Server 2016 extended support ends January 12, 2027. Confirm how ESC will receive OS security updates on this host after that date as part of release approval. [Microsoft lifecycle](https://learn.microsoft.com/lifecycle/products/windows-server-2016)
+
 ## Deployment and rollback
 
 1. Obtain deployment approval for the signed checksum, first target and change window. Record the approver and who can halt the rollout.
