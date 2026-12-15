@@ -343,6 +343,7 @@ app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
     if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
+    var panelAdminAuthorized = false;
     if (productionAgentMtls && context.Connection.LocalPort == 18576)
     {
         if (remote is null || !IPAddress.IsLoopback(remote) || !context.Request.IsHttps ||
@@ -362,24 +363,27 @@ app.Use(async (context, next) =>
             context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value);
         var adminRoute = context.Request.Path.StartsWithSegments("/api/v1/admin");
         var tenantRoute = context.Request.Path.StartsWithSegments("/api/v1/tenants");
+        var adminUtilityRoute = context.Request.Path.StartsWithSegments("/api/v1/metrics") ||
+            context.Request.Path.Value == "/api/v1/validate/site";
         var adminHost = context.Request.IsHttps &&
             string.Equals(context.Request.Host.Host, signInHost, StringComparison.OrdinalIgnoreCase) &&
             context.Request.Host.Port is null or 443;
-        if (remote is null || (!allowedSignIn && !(productionAdmin && adminHost && (adminRoute || tenantRoute))))
+        if (remote is null || (!allowedSignIn && !(productionAdmin && adminHost && (adminRoute || tenantRoute || adminUtilityRoute))))
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
         }
-        if (adminRoute || tenantRoute)
+        if (adminRoute || tenantRoute || adminUtilityRoute)
         {
             var session = await ActiveSession(context, context.RequestAborted);
             if (session is null)
             { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
-            if (adminRoute)
+            if (adminRoute || adminUtilityRoute)
             {
                 var principal = await principals!.LoadAsync(session.AccountId, context.RequestAborted);
                 if (principal?.Role != PanelRole.Admin)
                 { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+                panelAdminAuthorized = true;
             }
         }
     }
@@ -400,7 +404,7 @@ app.Use(async (context, next) =>
         else context.Response.StatusCode = StatusCodes.Status403Forbidden;
         return;
     }
-    if (context.Request.Path.StartsWithSegments("/api/v1/validate") || context.Request.Path.StartsWithSegments("/api/v1/metrics"))
+    if (!panelAdminAuthorized && (context.Request.Path.StartsWithSegments("/api/v1/validate") || context.Request.Path.StartsWithSegments("/api/v1/metrics")))
     {
         var supplied = context.Request.Headers["X-ESC-Dev-Key"].ToString();
         if (string.IsNullOrEmpty(expected) || expected.Length < 32 || !KeyMatches(expected, supplied))
