@@ -1,7 +1,7 @@
 name: Build Windows 2016 acceptance package
 on:
   push:
-    branches: ['acceptance/windows-2016-rc']
+    branches: ['acceptance/windows-2016-rc','development/ui-ai-dashboard-20261219']
   workflow_dispatch:
 permissions:
   contents: read

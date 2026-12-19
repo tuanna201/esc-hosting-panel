@@ -30,3 +30,6 @@ test('freshness and disk aggregation reject invalid values',()=>{
  assert.equal(historyDiskUsed({disks:[{totalBytes:100,availableBytes:50},{totalBytes:900,availableBytes:900}]}),5);
  assert.equal(historyDiskUsed({disks:[{totalBytes:100,availableBytes:120}]}),null);
 });
+
+import {rateLabel,alertReasonLabel} from '../src/monitoring.js';
+test('network rate is distinct from cumulative counter and alert reasons localized',()=>{assert.equal(rateLabel(125000),'1 Mbps');assert.equal(rateLabel(null),'—');assert.equal(rateLabel(-1),'—');assert.equal(alertReasonLabel('backup-overdue','en'),'Backup: overdue');});

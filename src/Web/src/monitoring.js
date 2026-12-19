@@ -59,3 +59,12 @@ export function healthLabel(state,lang){
  };
  return labels[state]?.[lang==='vi'?0:1]??state;
 }
+
+export function rateLabel(bytes){
+ if(!Number.isFinite(bytes)||bytes<0)return '—';
+ return (8*bytes/1000000).toLocaleString(undefined,{maximumFractionDigits:2})+' Mbps';
+}
+export function alertReasonLabel(code,lang){
+ const labels={'ssl-expiry-record':['SSL: gần/hết hạn theo bản ghi','SSL: recorded expiry'],'backup-failed':['Backup: lỗi gần nhất','Backup: latest failure'],'backup-overdue':['Backup: quá lịch','Backup: overdue'],'subscription-quota':['Gói: cảnh báo quota','Subscription: quota flag']};
+ return labels[code]?.[lang==='vi'?0:1]??code;
+}

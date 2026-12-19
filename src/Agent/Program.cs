@@ -168,7 +168,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             {
                 try
                 {
-                    await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()) { Processes = AdvancedHostMetrics.CollectProcesses(), Network = AdvancedHostMetrics.CollectNetwork() }, token);
+                    await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()) { Processes = AdvancedHostMetrics.CollectProcesses(), Network = await AdvancedHostMetrics.CollectNetworkAsync(token) }, token);
                     if(executeFsrm && DateTime.UtcNow>=nextFsrmUtc)
                     {
                         var fsrm=await client.ReconcileFsrmAsync(privateRoot!,token);

@@ -293,4 +293,24 @@ Assert(renewalView!.Orders.Count(o=>o.State=="queued")==1 &&
     renewalView.Orders.Any(o=>o.OrderId==currentCertificate&&o.State=="issued"),
     "Renewal did not preserve the current issued certificate.");
 Console.WriteLine("PASS automatic SSL renewal window, duplicate suppression and current certificate retention");
+// Site alert inventory reuses the configured renewal window and backup cadence.
+await Sql("UPDATE website_ssl_orders SET not_after_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 7 DAY) WHERE order_id=@id",("@id",currentCertificate.ToString("D")));
+await alerts.RefreshAsync();
+var siteAlert=(await alerts.ListAsync(admin,session))!.Single(a=>a.ServerId==ids[0]&&a.ResolvedUtc is null);
+Assert(siteAlert.ReasonCodes.Split(',').Contains("ssl-expiry-record"),"Due recorded SSL not alerted.");
+Assert(await alerts.AcknowledgeAsync(admin,session,siteAlert.AlertId)==AccountStateResult.Success,"Site alert acknowledgement failed.");
+await Sql(@"INSERT INTO website_backup_schedules(site_id,updated_by,scope_kind,cadence_kind,time_utc,retention_days,enabled,updated_utc)
+VALUES(@site,@a,'files','daily','02:00:00',7,1,DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 3 DAY))
+ON DUPLICATE KEY UPDATE enabled=1,cadence_kind='daily',updated_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 3 DAY);
+UPDATE hosting_backup_sets SET retention_until_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 DAY) WHERE site_id=@site;
+INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,state,created_utc,retention_until_utc)
+VALUES(UUID(),@site,@a,'files','failed',UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 7 DAY));",("@site",site.ToString("D")),("@a",admin.ToString("D")));
+await alerts.RefreshAsync();await alerts.RefreshAsync();
+var combined=(await alerts.ListAsync(admin,session))!.Single(a=>a.ServerId==ids[0]&&a.ResolvedUtc is null);
+Assert(combined.AlertId!=siteAlert.AlertId&&combined.AcknowledgedUtc is null&&combined.ReasonCodes.Contains("backup-overdue")&&combined.ReasonCodes.Contains("backup-failed"),"New backup reason hidden by previous acknowledgement.");
+await Sql("UPDATE website_ssl_orders SET not_after_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 90 DAY) WHERE order_id=@id; UPDATE website_backup_schedules SET enabled=0 WHERE site_id=@site",("@id",currentCertificate.ToString("D")),("@site",site.ToString("D")));
+await alerts.RefreshAsync();
+var afterPolicy=(await alerts.ListAsync(admin,session))!.Single(a=>a.ServerId==ids[0]&&a.ResolvedUtc is null);
+Assert(!afterPolicy.ReasonCodes.Contains("ssl-expiry-record")&&!afterPolicy.ReasonCodes.Contains("backup-overdue")&&afterPolicy.ReasonCodes.Contains("backup-failed"),"Recovered expiry or disabled schedule still alerted.");
+Console.WriteLine("PASS site alert inventory, policy windows and new-reason notification");
 return 0;

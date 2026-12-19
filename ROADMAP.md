@@ -34,3 +34,8 @@ This roadmap extends [development progress](docs/development-progress.md). Base:
 - Explicit user approval and signed installer, security review and rollback before production. No automatic release/merge.
 
 Phase 1 evidence: [UI/AI QA](docs/ui-ai-phase1-qa.md).
+
+### Phase 2 follow-up
+- Agent samples network interface counters over one second; rates unknown on interface changes/reset, optional old-agent fields.
+- Scheduled admin alert inventory reuses SSL renewal window, backup schedule cadence, quota state and existing server policy. New reason starts a new incident; existing SMTP transport stays opt-in. No tenant-specific email delivery or independent plan warning threshold yet.
+- Acceptance: disposable Windows Server 2016 only; never replace production services for test deployment.

@@ -52,6 +52,9 @@ if(!AdvancedHostMetrics.IsValid(healthy) || !AdvancedHostMetrics.IsValid(advance
    advanced.ForTenant().Processes is not null || advanced.ForTenant().Network is not null ||
    advanced.ForHistory().Processes is not null || advanced.ForHistory().Network is null)
     throw new Exception("Advanced telemetry validation or redaction failed.");
+if(AdvancedHostMetrics.CounterRate(100,300,2)!=100 || AdvancedHostMetrics.CounterRate(100,0,1)!=null || AdvancedHostMetrics.CounterRate(0,100,0)!=null ||
+   AdvancedHostMetrics.IsValid(advanced with { Network = new NetworkSummary(100,200,1){ReceivedBytesPerSecond=-1} }))
+    throw new Exception("Network counter rate validation failed.");
 Console.WriteLine("PASS advanced telemetry validation, legacy compatibility and redaction");
 var tests = new (string Name, SiteRequest Input, bool Valid)[] {
  ("normal", new("demo", "www.example.com", 80), true),
