@@ -474,7 +474,7 @@ app.Use(async (context,next) =>
 app.UseDefaultFiles();
 app.UseStaticFiles();
 var labFirewallEnabled = agentMtls && config["ESC_PANEL_LAB_FIREWALL"] == "DISPOSABLE_VM_ONLY";
-app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "1.0.0-rc.1", provisioning = false, websiteFirewall = labFirewallEnabled }));
+app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "1.0.0-rc.1", provisioning = false, websiteFirewall = labFirewallEnabled, signInOnly = productionSignIn && !productionAdmin, mfaRequired = productionSignIn }));
 app.MapGet("/api/v1/metrics/services", () => Results.Ok(WindowsServiceStatus.Collect()));
 app.MapGet("/api/v1/metrics/host", async (CancellationToken token) => Results.Ok(await HostMetrics.CollectAsync(token)));
 app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, ILogger<Program> log) =>

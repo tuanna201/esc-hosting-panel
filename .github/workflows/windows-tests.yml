@@ -30,5 +30,7 @@ jobs:
         run: dotnet run --project tests/Core.Tests/Core.Tests.csproj --configuration Release
       - name: Install frontend dependencies
         run: npm ci --prefix src/Web --no-audit --no-fund
+      - name: Run frontend navigation and template tests
+        run: npm test --prefix src/Web
       - name: Build frontend
         run: npm run build --prefix src/Web

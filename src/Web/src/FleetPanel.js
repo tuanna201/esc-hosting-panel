@@ -1,4 +1,5 @@
-import { ref, watch } from 'vue';
+import { ref, watch, computed, onUnmounted } from 'vue';
+import {percentUsed} from './panelNavigation.js';
 export default {
  props: ['token','lang'],
  setup(props) {
@@ -6,7 +7,9 @@ export default {
   const alerts=ref([]);
   const group=ref('default'), maintenance=ref(true), maxSites=ref(100), diskGiB=ref(5), cpu=ref(85), ram=ref(90);
   let generation=0;
-  watch(()=>props.token,()=>{generation++;fleet.value=[];history.value=[];alerts.value=[];selected.value='';error.value='';busy.value=false;});
+  watch(()=>props.token,()=>{generation++;fleet.value=[];history.value=[];alerts.value=[];selected.value='';error.value='';busy.value=false;load();},{immediate:true});
+  onUnmounted(()=>generation++);
+  const recent=computed(()=>history.value.slice(-60));
   async function request(path,options={}) {
    const r=await fetch('/api/v1/admin/'+(path.startsWith('alerts')?path:'servers/'+path),{...options,headers:{Authorization:'Bearer '+props.token,'Content-Type':'application/json'},cache:'no-store'});
    if(!r.ok)throw Error('HTTP '+r.status); return r.status===204?null:r.json();
@@ -18,12 +21,14 @@ export default {
     if(action.startsWith('ack:'))await request('alerts/'+encodeURIComponent(action.slice(4))+'/acknowledge',{method:'POST'});
     if(action==='save')await request(encodeURIComponent(selected.value)+'/placement-policy',{method:'PUT',body:JSON.stringify({group:group.value,maintenance:maintenance.value,maxSites:Number(maxSites.value),minFreeDiskBytes:Math.ceil(Number(diskGiB.value)*1073741824),maxCpuPercent:Number(cpu.value),maxMemoryPercent:Number(ram.value)})});
     const data=await request('fleet');if(current!==generation)return;fleet.value=data;
+    if(!selected.value&&data.length===1) applySelection(data[0]);
     const alertData=await request('alerts');if(current!==generation)return;alerts.value=alertData;
     if(selected.value){const h=await request(encodeURIComponent(selected.value)+'/history?hours='+Number(hours.value));if(current===generation)history.value=h;}
    }catch(e){if(current===generation)error.value=e.message;}finally{if(current===generation)busy.value=false;}
   }
-  function select(s){selected.value=s.serverId;history.value=[];group.value=s.policy?.group||'default';maintenance.value=s.policy?.maintenance??true;maxSites.value=s.policy?.maxSites||100;diskGiB.value=(s.policy?.minFreeDiskBytes??5368709120)/1073741824;cpu.value=s.policy?.maxCpuPercent||85;ram.value=s.policy?.maxMemoryPercent||90;load();}
-  return {alerts,fleet,selected,history,hours,error,busy,group,maintenance,maxSites,diskGiB,cpu,ram,load,select};
+  function applySelection(s){selected.value=s.serverId;history.value=[];group.value=s.policy?.group||'default';maintenance.value=s.policy?.maintenance??true;maxSites.value=s.policy?.maxSites||100;diskGiB.value=(s.policy?.minFreeDiskBytes??5368709120)/1073741824;cpu.value=s.policy?.maxCpuPercent||85;ram.value=s.policy?.maxMemoryPercent||90;}
+  function select(s){applySelection(s);load();}
+  return {recent,percentUsed,alerts,fleet,selected,history,hours,error,busy,group,maintenance,maxSites,diskGiB,cpu,ram,load,select};
  },
  template:`<section class="panel"><h2>{{lang==='vi'?'Sức khỏe & năng lực máy chủ':'Server health & capacity'}}</h2>
  <button :disabled="busy" @click="load()">{{lang==='vi'?'Đọc máy chủ':'Load servers'}}</button><p v-if="error" role="alert">{{error}}</p>
@@ -41,5 +46,5 @@ export default {
  <button :disabled="busy">{{lang==='vi'?'Lưu chính sách':'Save policy'}}</button></form>
  <h3>{{lang==='vi'?'Lịch sử giám sát':'Monitoring history'}}</h3><label>{{lang==='vi'?'Số giờ':'Hours'}}<select v-model.number="hours" :disabled="busy" @change="load()"><option :value="1">1</option><option :value="24">24</option><option :value="168">168</option></select></label>
  <p>{{lang==='vi'?'Mỗi phút một mẫu, lưu 7 ngày.':'One sample per minute, retained for 7 days.'}}</p>
- <div class="table-wrap" style="max-height:24rem;overflow:auto"><table><thead><tr><th>UTC</th><th>CPU %</th><th>RAM %</th><th>Services</th></tr></thead><tbody><tr v-for="h in history" :key="h.receivedUtc"><td>{{h.receivedUtc}}</td><td>{{h.snapshot.host.cpuPercent??'—'}}</td><td>{{h.snapshot.host.memory?Math.round(100*(1-h.snapshot.host.memory.availableBytes/h.snapshot.host.memory.totalBytes)):'—'}}</td><td>{{h.snapshot.services.map(s=>s.name+': '+s.state).join(', ')}}</td></tr></tbody></table></div></div></section>`
+ <p v-if="!busy && !history.length">{{lang==='vi'?'Chưa có mẫu telemetry.':'No telemetry samples.'}}</p><div v-if="recent.length"><p>{{lang==='vi'?'CPU – tối đa 60 mẫu gần nhất trả về (xem bảng để biết giờ UTC)':'CPU – up to 60 most recent returned samples (UTC in table)'}}</p><div class="history-chart" aria-hidden="true"><div v-for="h in recent" :key="h.receivedUtc" class="history-column" :title="h.receivedUtc+' · '+(h.snapshot?.host?.cpuPercent??'—')"><span v-if="Number.isFinite(h.snapshot?.host?.cpuPercent)" :style="{height:Math.max(0,Math.min(100,h.snapshot.host.cpuPercent))+'%'}"></span></div></div></div><div class="table-wrap" style="max-height:24rem;overflow:auto"><table><thead><tr><th>UTC</th><th>CPU %</th><th>RAM %</th><th>Services</th></tr></thead><tbody><tr v-for="h in history" :key="h.receivedUtc"><td>{{h.receivedUtc}}</td><td>{{h.snapshot.host.cpuPercent??'—'}}</td><td>{{h.snapshot.host.memory?(percentUsed(h.snapshot.host.memory.availableBytes,h.snapshot.host.memory.totalBytes)??'—'):'—'}}</td><td>{{h.snapshot.services.map(s=>s.name+': '+s.state).join(', ')}}</td></tr></tbody></table></div></div></section>`
 };
