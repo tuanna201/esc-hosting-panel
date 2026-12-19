@@ -87,7 +87,28 @@ JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded'
 JOIN hosting_backup_sets b ON b.site_id=w.site_id AND b.state IN ('failed','needsAttention')
 WHERE w.deprovisioned_utc IS NULL AND NOT EXISTS(SELECT 1 FROM hosting_backup_sets newer WHERE newer.site_id=b.site_id AND newer.scope_kind=b.scope_kind AND (newer.created_utc>b.created_utc OR (newer.created_utc=b.created_utc AND newer.backup_id>b.backup_id)))
 UNION
-SELECT DISTINCT s.server_id,'subscription-quota' FROM hosting_subscriptions s WHERE s.server_id IS NOT NULL AND s.status='active' AND s.quota_state<>'normal'";
+SELECT DISTINCT s.server_id,'subscription-quota' FROM hosting_subscriptions s WHERE s.server_id IS NOT NULL AND s.status='active' AND s.quota_state<>'normal'
+UNION
+SELECT usage_rows.server_id,CASE warning.kind WHEN 1 THEN 'plan-disk-warning' WHEN 2 THEN 'plan-bandwidth-warning' ELSE 'plan-usage-unknown' END
+FROM (
+ SELECT s.server_id,s.subscription_id,p.disk_warning_percent,p.bandwidth_warning_percent,p.disk_quota_mb,p.bandwidth_quota_mb_month,
+ COUNT(*) AS sites,
+ SUM(CASE WHEN u.measured_utc BETWEEN TIMESTAMPADD(MINUTE,-15,UTC_TIMESTAMP(6)) AND TIMESTAMPADD(MINUTE,2,UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END) AS disk_samples,
+ SUM(CASE WHEN u.measured_utc BETWEEN TIMESTAMPADD(MINUTE,-15,UTC_TIMESTAMP(6)) AND TIMESTAMPADD(MINUTE,2,UTC_TIMESTAMP(6)) AND u.bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') THEN 1 ELSE 0 END) AS bandwidth_samples,
+ SUM(CASE WHEN u.measured_utc BETWEEN TIMESTAMPADD(MINUTE,-15,UTC_TIMESTAMP(6)) AND TIMESTAMPADD(MINUTE,2,UTC_TIMESTAMP(6)) THEN CAST(u.disk_bytes AS DECIMAL(30,0)) ELSE 0 END) AS disk_bytes,
+ SUM(CASE WHEN u.measured_utc BETWEEN TIMESTAMPADD(MINUTE,-15,UTC_TIMESTAMP(6)) AND TIMESTAMPADD(MINUTE,2,UTC_TIMESTAMP(6)) AND u.bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') THEN CAST(u.bandwidth_month_bytes AS DECIMAL(30,0)) ELSE 0 END) AS bandwidth_bytes
+ FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id AND p.enabled=1
+ JOIN hosting_websites w ON w.subscription_id=s.subscription_id AND w.deprovisioned_utc IS NULL
+ JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded'
+ LEFT JOIN website_resource_usage u ON u.site_id=w.site_id
+ WHERE s.server_id IS NOT NULL AND s.status='active' AND s.starts_utc<=UTC_TIMESTAMP(6) AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6))
+ AND (p.disk_warning_percent>0 OR p.bandwidth_warning_percent>0)
+ GROUP BY s.server_id,s.subscription_id,p.disk_warning_percent,p.bandwidth_warning_percent,p.disk_quota_mb,p.bandwidth_quota_mb_month
+) usage_rows
+CROSS JOIN (SELECT 1 AS kind UNION ALL SELECT 2 UNION ALL SELECT 3) warning
+WHERE (warning.kind=1 AND disk_warning_percent>0 AND disk_bytes*100>=CAST(disk_quota_mb AS DECIMAL(30,0))*1048576*disk_warning_percent)
+ OR (warning.kind=2 AND bandwidth_warning_percent>0 AND bandwidth_bytes*100>=CAST(bandwidth_quota_mb_month AS DECIMAL(30,0))*1048576*bandwidth_warning_percent)
+ OR (warning.kind=3 AND ((disk_warning_percent>0 AND disk_samples<sites) OR (bandwidth_warning_percent>0 AND bandwidth_samples<sites)))";
         var result=new Dictionary<string,List<string>>(StringComparer.Ordinal);
         await using var reader=await cmd.ExecuteReaderAsync(token);
         while(await reader.ReadAsync(token))

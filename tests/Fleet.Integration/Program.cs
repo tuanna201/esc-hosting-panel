@@ -145,6 +145,57 @@ Assert(await backupStore.CompleteAuthenticatedAsync(backupAgent, claimedBackup.O
     [new BackupItemResult(artifact.ItemId, "files", null, null, 1, artifactSha, "fixture/files.zip", "succeeded", null)],
     1, artifactSha, true, null), "Backup completion rejected the verified claim.");
 Console.WriteLine("PASS exclusive backup claim updates both operation and backup set");
+
+ // Isolated database only: exercise site alert evaluation without sending mail or doing IIS work.
+ async Task<HashSet<string>> ReasonSet()
+ {
+     await alerts.RefreshAsync();
+     return (await alerts.ListAsync(admin,session))!.Where(a=>a.ServerId==ids[1]&&a.ResolvedUtc is null)
+         .SelectMany(a=>a.ReasonCodes.Split(',')).ToHashSet(StringComparer.Ordinal);
+ }
+ var limits=new ServicePlanLimits(20,10,10,10,10,10,1000,1000,1000,7,0,0,true,true,true,80,90);
+ var defaults=(await servicePlans.ListPlansAsync(admin,session,true))!.Single(p=>p.PlanId==plan);
+ Assert(defaults.DiskWarningPercent==0&&defaults.BandwidthWarningPercent==0,"Existing plan warnings must default off.");
+ Assert(await servicePlans.UpdatePlanAsync(customer,customerSession,plan,tenant,"Fleet",limits,true)==AccountStateResult.Forbidden,"Customer altered warning threshold.");
+ try { await servicePlans.UpdatePlanAsync(admin,session,plan,tenant,"Fleet",limits with{DiskWarningPercent=101},true);throw new Exception("Invalid warning accepted."); }catch(ArgumentException){}
+ Assert(await servicePlans.UpdatePlanAsync(admin,session,plan,tenant,"Fleet",limits,true)==AccountStateResult.Success,"Threshold update failed.");
+ Assert(await servicePlans.UpdatePlanAsync(admin,session,plan,tenant,"Fleet",limits with{DiskWarningPercent=null,BandwidthWarningPercent=null},true)==AccountStateResult.Success,"Legacy update failed.");
+ var configured=(await servicePlans.ListPlansAsync(admin,session,true))!.Single(p=>p.PlanId==plan);
+ Assert(configured.DiskWarningPercent==80&&configured.BandwidthWarningPercent==90,"Legacy update reset warning preferences.");
+ var testSite=second.JobId.ToString("D");
+ await Sql("INSERT INTO website_resource_usage(site_id,disk_bytes,bandwidth_month_bytes,bandwidth_month,measured_utc) VALUES(@s,800*1048576,900*1048576,DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m'),UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE disk_bytes=VALUES(disk_bytes),bandwidth_month_bytes=VALUES(bandwidth_month_bytes),bandwidth_month=VALUES(bandwidth_month),measured_utc=VALUES(measured_utc)",("@s",testSite));
+ var warningReasons=await ReasonSet();
+ Assert(warningReasons.Contains("plan-disk-warning")&&warningReasons.Contains("plan-bandwidth-warning"),"Exact inclusive threshold did not alert.");
+ Assert(!warningReasons.Contains("subscription-quota"),"Warning unexpectedly triggered quota suspension.");
+ await Sql("UPDATE website_resource_usage SET measured_utc=TIMESTAMPADD(MINUTE,-16,UTC_TIMESTAMP(6)) WHERE site_id=@s",("@s",testSite));
+ warningReasons=await ReasonSet();
+ Assert(warningReasons.Contains("plan-usage-unknown")&&!warningReasons.Contains("plan-disk-warning")&&!warningReasons.Contains("plan-bandwidth-warning"),"Stale sample treated as current.");
+ await Sql("UPDATE website_resource_usage SET measured_utc=UTC_TIMESTAMP(6),disk_bytes=799*1048576,bandwidth_month_bytes=899*1048576,bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') WHERE site_id=@s",("@s",testSite));
+ warningReasons=await ReasonSet();
+ Assert(!warningReasons.Any(r=>r.StartsWith("plan-",StringComparison.Ordinal)),"Warnings did not clear below threshold.");
+ await Sql("UPDATE website_resource_usage SET bandwidth_month=DATE_FORMAT(TIMESTAMPADD(MONTH,-1,UTC_TIMESTAMP()),'%Y-%m') WHERE site_id=@s",("@s",testSite));
+ warningReasons=await ReasonSet();
+ Assert(warningReasons.Contains("plan-usage-unknown")&&!warningReasons.Contains("plan-bandwidth-warning"),"Previous month bandwidth treated as current.");
+ Assert(await servicePlans.UpdatePlanAsync(admin,session,plan,tenant,"Fleet",limits with{DiskWarningPercent=0,BandwidthWarningPercent=0},true)==AccountStateResult.Success,"Disable warnings failed.");
+ await Sql("DELETE FROM website_resource_usage WHERE site_id=@s",("@s",testSite));
+ Assert(!(await ReasonSet()).Any(r=>r.StartsWith("plan-",StringComparison.Ordinal)),"Disabled warning still emitted.");
+ Console.WriteLine("PASS per-plan warnings, RBAC, legacy updates, exact threshold, staleness, rollover and recovery");
+ // Independent SSL and backup fixtures are cleaned before the migration scenario.
+ var alertOrder=Guid.NewGuid().ToString("D");var alertBackup=Guid.NewGuid().ToString("D");
+ await Sql("INSERT INTO website_ssl_policies(site_id,mode,renew_before_days,updated_utc) VALUES(@s,'automatic',30,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE mode='automatic',renew_before_days=30; INSERT INTO website_ssl_orders(order_id,site_id,hostname,provider,state,created_utc,updated_utc,not_after_utc) VALUES(@o,@s,'alert-fixture.invalid','letsencrypt-staging','issued',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),TIMESTAMPADD(DAY,5,UTC_TIMESTAMP(6))); INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,state,created_utc,retention_until_utc) VALUES(@b,@s,@a,'files','failed',TIMESTAMPADD(SECOND,2,UTC_TIMESTAMP(6)),TIMESTAMPADD(DAY,7,UTC_TIMESTAMP(6)))",("@s",testSite),("@o",alertOrder),("@b",alertBackup),("@a",admin.ToString("D")));
+ warningReasons=await ReasonSet();
+ Assert(warningReasons.Contains("ssl-expiry-record")&&warningReasons.Contains("backup-failed"),"Site warning missing.");
+ await Sql("UPDATE website_ssl_orders SET not_after_utc=TIMESTAMPADD(DAY,90,UTC_TIMESTAMP(6)) WHERE order_id=@o; DELETE FROM hosting_backup_sets WHERE backup_id=@b; UPDATE website_ssl_policies SET mode='off' WHERE site_id=@s",("@o",alertOrder),("@b",alertBackup),("@s",testSite));
+ warningReasons=await ReasonSet();
+ Assert(!warningReasons.Contains("ssl-expiry-record")&&!warningReasons.Contains("backup-failed"),"Site warnings did not clear.");
+ await Sql("DELETE FROM website_ssl_orders WHERE order_id=@o",("@o",alertOrder));
+ // An enabled daily schedule without a matching recent ready backup is overdue.
+ await Sql("UPDATE website_backup_schedules SET updated_utc=TIMESTAMPADD(DAY,-3,UTC_TIMESTAMP(6)) WHERE site_id=@s; UPDATE hosting_backup_sets SET created_utc=TIMESTAMPADD(DAY,-3,UTC_TIMESTAMP(6)) WHERE backup_id=@b",("@s",testSite),("@b",requestedBackup.BackupId.ToString("D")));
+ Assert((await ReasonSet()).Contains("backup-overdue"),"Overdue backup warning missing.");
+ await Sql("UPDATE website_backup_schedules SET updated_utc=UTC_TIMESTAMP(6) WHERE site_id=@s; UPDATE hosting_backup_sets SET created_utc=UTC_TIMESTAMP(6) WHERE backup_id=@b",("@s",testSite),("@b",requestedBackup.BackupId.ToString("D")));
+ Assert(!(await ReasonSet()).Contains("backup-overdue"),"Overdue backup did not recover.");
+ Console.WriteLine("PASS recorded SSL expiry and latest failed backup alert lifecycle");
+
 Guid targetSubscription;
 await using(var sub=conn.CreateCommand()){sub.CommandText="SELECT subscription_id FROM hosting_websites WHERE site_id=@site";sub.Parameters.AddWithValue("@site",second.JobId.ToString("D"));targetSubscription=Guid.Parse((string)(await sub.ExecuteScalarAsync())!);}
 // Shared storage metadata is synthetic; this test asserts DB contracts, not artifact downloads.

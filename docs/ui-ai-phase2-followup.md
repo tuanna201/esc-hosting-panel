@@ -18,3 +18,13 @@ Operator authorized a non-customer-data pilot on the existing Windows Server 201
 - Agent reported fresh telemetry (40 readable processes; non-null RX and TX rates; fixed disk). Recent DB history held network rate, with process list redacted. Existing inventory counts unchanged. IIS site HTTP 200, local SQL Server integrated SELECT 1 succeeds, MariaDB and API/Agent services running.
 - Alert worker enabled on the API service; no recent warning events observed; SMTP deliberately disabled (no approved SMTP parameters). Test environment had no open alerts, so end-to-end live email and forced warning recurrence were not asserted. Automated disposable Fleet tests verify alert lifecycle.
 - Remaining: authenticated browser checks with operator MFA; controlled SSL/backup/quota alert scenario and SMTP delivery; independent per-plan warning percentage; repeat full IIS/SQL backup/restore and reboot acceptance before release. No deployment to VibeHost.
+
+## Phase 2 — plan warning follow-up (candidate)
+
+Migration 047 adds two independent warning percentages (0 disables; 1–100 enables). Existing rows and old create clients default to off. Old update clients omitting the fields preserve settings. Only the existing Admin plan write path changes them; no quota enforcement, suspension, automatic writes, or external email configuration is changed.
+
+Alert Center evaluates only active, assigned subscriptions, enabled plans and succeeded non-deprovisioned websites. The sum of fresh (15 minutes, up to 2 minutes clock skew) samples is a lower bound; a warning can be emitted even with partial data if that bound reaches the threshold. Missing/stale samples generate a distinct incomplete-usage reason. Bandwidth uses the current UTC month only; this is based on agent-reported usage, not an independent traffic meter. Alerts remain aggregated by server.
+
+Disposable integration tests cover migrated defaults, customer denial, invalid input, legacy update preservation, exact thresholds, stale data, prior month, recovery, disabling, recorded SSL and failed backup lifecycle. Real email and actual restore remain separate acceptance gates.
+
+Deployment gate: verify CI and disposable DB first, back up database and binaries, apply all checksum-verified migrations with an authorized DBA connection (not the application credentials), verify completed migration 047, then deploy matched binaries/UI. Keep warnings disabled until the administrator explicitly configures each plan. Existing schema/backup must be recoverable; never downgrade migrations by hand. No VibeHost or customer production rollout.

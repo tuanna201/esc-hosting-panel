@@ -65,6 +65,6 @@ export function rateLabel(bytes){
  return (8*bytes/1000000).toLocaleString(undefined,{maximumFractionDigits:2})+' Mbps';
 }
 export function alertReasonLabel(code,lang){
- const labels={'ssl-expiry-record':['SSL: gần/hết hạn theo bản ghi','SSL: recorded expiry'],'backup-failed':['Backup: lỗi gần nhất','Backup: latest failure'],'backup-overdue':['Backup: quá lịch','Backup: overdue'],'subscription-quota':['Gói: cảnh báo quota','Subscription: quota flag']};
+ const labels={'ssl-expiry-record':['SSL: gần/hết hạn theo bản ghi','SSL: recorded expiry'],'backup-failed':['Backup: lỗi gần nhất','Backup: latest failure'],'backup-overdue':['Backup: quá lịch','Backup: overdue'],'subscription-quota':['Gói: cảnh báo quota','Subscription: quota flag'],'plan-disk-warning':['Gói: đến ngưỡng cảnh báo Disk','Plan: disk warning threshold'],'plan-bandwidth-warning':['Gói: đến ngưỡng cảnh báo băng thông','Plan: bandwidth warning threshold'],'plan-usage-unknown':['Gói: thiếu số liệu quota mới','Plan: incomplete current usage']};
  return labels[code]?.[lang==='vi'?0:1]??code;
 }

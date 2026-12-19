@@ -2200,9 +2200,9 @@ public record PartnerApiClientStateRequest(bool Enabled);
 public record PartnerWebsiteCreateRequest(Guid SubscriptionId,string? ServerId,string? Name,string? Hostname,int Port=80);
 public record MemberProductMapRequest(string? ProductId, Guid PlanId, bool Enabled);
 public record MemberServiceSyncRequest(string? EventId,string? ServiceId,string? ProductId,string? TenantId,string? DisplayName,string? State,string? ServerId,string? SiteName,string? Hostname,int Port=80);
-public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,bool Enabled,int MaxWebsites,int MaxDomainsPerSite,int MaxDatabasesPerSite,int MaxBackupSetsPerSite,int MaxScheduledTasksPerSite,int MaxTransferAccountsPerSite,int DiskQuotaMb,int BandwidthQuotaMbMonth,int DatabaseQuotaMb,int BackupRetentionDays,int CpuLimitPercent,int PrivateMemoryMb,bool AllowPhp,bool AllowAspnet,bool AllowSsl)
+public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,bool Enabled,int MaxWebsites,int MaxDomainsPerSite,int MaxDatabasesPerSite,int MaxBackupSetsPerSite,int MaxScheduledTasksPerSite,int MaxTransferAccountsPerSite,int DiskQuotaMb,int BandwidthQuotaMbMonth,int DatabaseQuotaMb,int BackupRetentionDays,int CpuLimitPercent,int PrivateMemoryMb,bool AllowPhp,bool AllowAspnet,bool AllowSsl,int? DiskWarningPercent=null,int? BandwidthWarningPercent=null)
 {
-    public ServicePlanLimits ToLimits()=>new(MaxWebsites,MaxDomainsPerSite,MaxDatabasesPerSite,MaxBackupSetsPerSite,MaxScheduledTasksPerSite,MaxTransferAccountsPerSite,DiskQuotaMb,BandwidthQuotaMbMonth,DatabaseQuotaMb,BackupRetentionDays,CpuLimitPercent,PrivateMemoryMb,AllowPhp,AllowAspnet,AllowSsl);
+    public ServicePlanLimits ToLimits()=>new(MaxWebsites,MaxDomainsPerSite,MaxDatabasesPerSite,MaxBackupSetsPerSite,MaxScheduledTasksPerSite,MaxTransferAccountsPerSite,DiskQuotaMb,BandwidthQuotaMbMonth,DatabaseQuotaMb,BackupRetentionDays,CpuLimitPercent,PrivateMemoryMb,AllowPhp,AllowAspnet,AllowSsl,DiskWarningPercent,BandwidthWarningPercent);
 }
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
