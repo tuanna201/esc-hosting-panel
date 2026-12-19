@@ -28,3 +28,12 @@ Alert Center evaluates only active, assigned subscriptions, enabled plans and su
 Disposable integration tests cover migrated defaults, customer denial, invalid input, legacy update preservation, exact thresholds, stale data, prior month, recovery, disabling, recorded SSL and failed backup lifecycle. Real email and actual restore remain separate acceptance gates.
 
 Deployment gate: verify CI and disposable DB first, back up database and binaries, apply all checksum-verified migrations with an authorized DBA connection (not the application credentials), verify completed migration 047, then deploy matched binaries/UI. Keep warnings disabled until the administrator explicitly configures each plan. Existing schema/backup must be recoverable; never downgrade migrations by hand. No VibeHost or customer production rollout.
+
+### Operator-only migration tooling
+The Windows acceptance ZIP includes a separately hashed `DatabaseMaintenance/Panel.DatabaseBootstrap.exe` (not installed as a service or in the lab MSI). After verifying the candidate and taking a protected, verified database dump, stop API writers (including IIS and service API) and Agent while leaving MariaDB running. An authorized administrator runs:
+
+```powershell
+& "$candidate\DatabaseMaintenance\Panel.DatabaseBootstrap.exe" --upgrade-existing "$protectedDbaConnectionFile" "$candidate\Api\db\migrations"
+```
+
+The command requires a local protected DBA connection file for the existing production-named pilot schema; it rejects the app user, missing/unsupported schemas, and incomplete migrations. It does not write secrets or create accounts. Inspect migration state on any nonzero exit; never blindly rerun an interrupted DDL. Verify every hash and actual DB migration before starting the matched services. This is a pilot-only manual maintenance command, not an automatic deployment from CI.

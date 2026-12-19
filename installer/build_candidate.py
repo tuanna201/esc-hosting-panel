@@ -45,6 +45,12 @@ def build(output):
                            cwd=source, check=True)
             if not (payload / component / (component + ".exe")).is_file():
                 raise RuntimeError(f"Missing published {component} executable.")
+        subprocess.run([dotnet, "publish", "installer/Panel.DatabaseBootstrap/Panel.DatabaseBootstrap.csproj",
+                        "-c", "Release", "-r", "win-x64", "--self-contained", "true",
+                        "-p:RuntimeFrameworkVersion=10.0.16", "-o", payload / "DatabaseMaintenance"],
+                       cwd=source, check=True)
+        if not (payload / "DatabaseMaintenance" / "Panel.DatabaseBootstrap.exe").is_file():
+            raise RuntimeError("Missing operator database maintenance executable.")
         shutil.copytree(web / "dist", payload / "Api" / "wwwroot", dirs_exist_ok=True)
         shutil.copytree(source / "db", payload / "Api" / "db")
         for name in ("Install-AgentLab.ps1", "Check-Prerequisites.ps1", "Test-Panel2016.ps1"):

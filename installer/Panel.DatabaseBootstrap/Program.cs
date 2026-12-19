@@ -3,6 +3,10 @@ using System.Text;
 using Esc.Panel.Data;
 using MySqlConnector;
 
+// Separate operator-only upgrade mode: do not create accounts or rotate application secrets.
+if (args is ["--upgrade-existing", var upgradeAdminFile, var upgradeMigrations])
+    return await UpgradeExistingAsync(upgradeAdminFile, upgradeMigrations);
+
 if (args is not [var administratorFile, var secretsDirectory, var migrationsDirectory])
 {
     Console.Error.WriteLine("Expected the administrator connection file, protected output directory and migration directory.");
@@ -98,6 +102,45 @@ catch (Exception)
     return 1;
 }
 return 0;
+
+static async Task<int> UpgradeExistingAsync(string adminFile, string migrations)
+{
+    const string schema = "esc_panel_prod";
+    try
+    {
+        RequireRegularPath(adminFile, directory: false);
+        RequireRegularPath(migrations, directory: true);
+        if (new FileInfo(adminFile).Length is <1 or >16384)
+            throw new InvalidOperationException("Invalid connection file.");
+        var admin = new MySqlConnectionStringBuilder(File.ReadAllText(adminFile).TrimEnd('\r','\n'));
+        if (admin.Server != "127.0.0.1" || admin.Port == 0 || string.IsNullOrEmpty(admin.UserID)
+            || string.IsNullOrEmpty(admin.Password) || admin.UserID.Equals("esc_panel_app",StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(admin.Database) && admin.Database != schema))
+            throw new InvalidOperationException("Expected a dedicated local database administrator connection.");
+        admin.Database=schema;admin.Pooling=false;
+        await using var conn=MariaDbConnections.Create(admin.ConnectionString);
+        await conn.OpenAsync();
+        var locked=Convert.ToInt32(await ScalarAsync(conn,"SELECT GET_LOCK('esc-panel-prod-bootstrap',0)"))==1;
+        if(!locked)throw new InvalidOperationException("Database maintenance already running.");
+        try
+        {
+            // Refuse an empty or unrelated schema. MigrationRunner validates every existing checksum
+            // and stops on a non-completed record; DDL is not retried automatically.
+            if(Convert.ToInt64(await ScalarAsync(conn,"SELECT COUNT(*) FROM schema_migrations WHERE state='completed'"))<46)
+                throw new InvalidOperationException("Existing supported schema required.");
+            if(Convert.ToInt64(await ScalarAsync(conn,"SELECT COUNT(*) FROM schema_migrations WHERE state<>'completed'"))!=0)
+                throw new InvalidOperationException("Incomplete migration requires administrator inspection.");
+            await new MariaDbMigrationRunner(admin.ConnectionString).ApplyAsync(migrations);
+            if(Convert.ToInt32(await ScalarAsync(conn,"SELECT COUNT(*) FROM schema_migrations WHERE state='completed'"))!=Directory.GetFiles(migrations,"*.sql").Length)
+                throw new InvalidOperationException("Migration completion count mismatch.");
+            Console.WriteLine("PASS existing Panel schema migrations; accounts and secrets unchanged.");
+        }
+        finally { await ScalarAsync(conn,"SELECT RELEASE_LOCK('esc-panel-prod-bootstrap')"); }
+        return 0;
+    }
+    catch(MySqlException e) { Console.Error.WriteLine($"Existing schema upgrade stopped. MariaDB error {e.Number}; inspect migration state before retry.");return 1; }
+    catch(Exception) { Console.Error.WriteLine("Existing schema upgrade stopped; inspect protected backup and migration state before retry.");return 1; }
+}
 
 static void RequireRegularPath(string path, bool directory)
 {
