@@ -44,6 +44,15 @@ AssertHealth("memory-unknown",healthy with{Host=healthy.Host with{Memory=new(100
 AssertHealth("WAS-unavailable",healthy with{Services=new[]{new ServiceSnapshot("W3SVC","running")}});
 AssertHealth("telemetry-incomplete",null);
 Console.WriteLine("PASS server health freshness, capacity, maintenance and incomplete metrics");
+var advanced = healthy with { Processes = new[] { new ProcessSummary(12,"w3wp",100,4.2) }, Network = new NetworkSummary(100,200,1) };
+if(!AdvancedHostMetrics.IsValid(healthy) || !AdvancedHostMetrics.IsValid(advanced) ||
+   AdvancedHostMetrics.IsValid(advanced with { Processes = new[] { new ProcessSummary(12,"w3wp",100,4), new ProcessSummary(12,"duplicate",100,4) } }) ||
+   AdvancedHostMetrics.IsValid(advanced with { Processes = new[] { new ProcessSummary(12,"bad",100,double.NaN) } }) ||
+   AdvancedHostMetrics.IsValid(advanced with { Network = new NetworkSummary(-1,200,1) }) ||
+   advanced.ForTenant().Processes is not null || advanced.ForTenant().Network is not null ||
+   advanced.ForHistory().Processes is not null || advanced.ForHistory().Network is null)
+    throw new Exception("Advanced telemetry validation or redaction failed.");
+Console.WriteLine("PASS advanced telemetry validation, legacy compatibility and redaction");
 var tests = new (string Name, SiteRequest Input, bool Valid)[] {
  ("normal", new("demo", "www.example.com", 80), true),
  ("minimum port", new("a", "a.b", 1), true),

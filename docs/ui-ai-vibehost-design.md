@@ -19,3 +19,7 @@ Verify canonical ESC product page, docs, MCP endpoint and API before publication
 
 ## Testing
 Unit tests: navigation RBAC filtering, server selection, unknown metrics, auto-read scope. Browser tests: 320/768/1440px, hidden optional code and mandatory MFA, recovery, focus/menu/search, no body overflow, tenant switching and sign-out during requests, no extra writes. Backend CI and Windows Server 2016 VM acceptance required; no production rollout.
+
+## Phase 2 implementation checkpoint
+
+ESC Hosting Panel review branch adds optional read-only process/network metrics with admin-only visibility, historical disk view, bounded tenant-scoped SSL/backup review, quota flags and system dark mode. See [Phase 2 release notes and QA](ui-ai-phase2-qa.md). This does not imply VibeHost runtime or product deployment; VibeHost source requires independent review and regression testing. Scheduled inventory and persisted notification delivery remain planned, not production-ready.

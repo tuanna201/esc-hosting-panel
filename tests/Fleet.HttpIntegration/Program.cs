@@ -78,7 +78,7 @@ try
     Assert((await api.GetAsync("/api/v1/admin/servers/fleet")).StatusCode==HttpStatusCode.Forbidden,"Customer fleet access allowed.");
     api.DefaultRequestHeaders.Authorization=new("Bearer",adminToken);
     Assert((await api.GetAsync("/api/v1/admin/servers/fleet")).IsSuccessStatusCode,"Admin fleet read failed.");
-    var snapshot=new AgentTelemetry(new("http-fixture",DateTimeOffset.UtcNow,20,new(1000,800),new[]{new DiskSnapshot("C",2000,1000)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")});
+    var snapshot=new AgentTelemetry(new("http-fixture",DateTimeOffset.UtcNow,20,new(1000,800),new[]{new DiskSnapshot("C",2000,1000)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")}) { Processes = new[]{new ProcessSummary(17,"w3wp-fixture",12345,2.1)}, Network = new NetworkSummary(123,456,1) };
     using var agentOne=Agent(first);using var agentTwo=Agent(second);using var rogue=Agent(unknown);using var next=Agent(replacement);
     var firewallId=Guid.NewGuid();
     var firewallUrl=$"/api/v1/admin/servers/{firstId}/website-firewall/{firewallId:D}";
@@ -114,7 +114,22 @@ try
     Assert((await agentTwo.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"Second agent telemetry rejected.");
     Assert((await rogue.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Unregistered certificate accepted.");
     Assert((await api.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Plain HTTP agent accepted.");
-    Assert((await api.GetAsync("/api/v1/admin/servers/"+firstId+"/history?hours=1")).IsSuccessStatusCode,"History route failed.");
+    using(var fleetJson=JsonDocument.Parse(await api.GetStringAsync("/api/v1/admin/servers/fleet")))
+    {
+        var agentSnapshot=fleetJson.RootElement.EnumerateArray().Single(x=>x.GetProperty("serverId").GetString()==firstId).GetProperty("snapshot");
+        Assert(agentSnapshot.GetProperty("processes")[0].GetProperty("name").GetString()=="w3wp-fixture","Admin process summary missing.");
+        Assert(agentSnapshot.GetProperty("network").GetProperty("sentBytes").GetInt64()==456,"Admin network summary missing.");
+    }
+    using(var historyJson=JsonDocument.Parse(await api.GetStringAsync("/api/v1/admin/servers/"+firstId+"/history?hours=1")))
+    {
+        Assert(historyJson.RootElement.GetArrayLength()>0,"History missing.");
+        foreach(var row in historyJson.RootElement.EnumerateArray())
+        {
+            var historical=row.GetProperty("snapshot");
+            Assert(!historical.TryGetProperty("processes",out var list)||list.ValueKind==JsonValueKind.Null,"Process data persisted in history.");
+        }
+    }
+    Assert((await agentOne.PostAsJsonAsync("/agent/v1/telemetry",snapshot with { Processes = new[]{new ProcessSummary(1,"invalid",-1,1)} })).StatusCode==HttpStatusCode.BadRequest,"Invalid process data accepted.");
     Assert((await api.PutAsJsonAsync("/api/v1/admin/servers/"+firstId+"/certificate",new{certificateBase64=Convert.ToBase64String(replacement.RawData)})).IsSuccessStatusCode,"Public certificate rotation failed.");
     Assert((await agentOne.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Revoked certificate reused an existing TLS connection.");
     Assert((await next.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Replacement activated automatically.");

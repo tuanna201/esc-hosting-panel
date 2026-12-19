@@ -9,9 +9,9 @@ This roadmap extends [development progress](docs/development-progress.md). Base:
 | UI-03 | Auto-read on entry; sole eligible server selection; no automatic writes | Phase 1 catalog and selected-site reads; preserve explicit auto/multiple choice and tenant scope; validate real-data and manual-read race scenarios in Phase 2 |
 | UI-04 | Conditional MFA field; optional TOTP and recovery access preserved | Phase 1; production must require MFA, no account enumeration; confirm via existing auth smoke |
 | MON-01 | Fleet auto-read, history chart and alert center | Phase 1; use existing API; data timestamps and error states |
-| MON-02 | Process list, network I/O, disk/CPU/RAM charts | Phase 2; agent telemetry, admin-only process summary, redacted command lines; no kill action initially |
-| OPS-01 | SSL expiry dashboard, verified last backup per site, resource-overuse drill-down | Partial Phase 1: single-site ready backup/manifest and recorded SSL expiry; Phase 2: bounded multi-site aggregation, scheduled inventory, stale/missing and unknown states |
-| OPS-02 | Release notes, notification center, dark mode, responsive data grids | Phase 2; accessibility, localization and audit review |
+| MON-02 | Process list, network I/O, disk/CPU/RAM charts | Phase 2 implemented in review branch: top 40 readable processes by RAM, cumulative CPU seconds/network bytes, disk history; admin-only, no command lines or kill; Windows 2016 acceptance pending |
+| OPS-01 | SSL expiry dashboard, last backup per site, quota drill-down | Phase 2 implemented: paginated 20 sites per selected tenant, up to 4 simultaneous GETs; metadata only, 30-day SSL/7-day backup review, unknown states and quota flags. Scheduled inventory, configurable thresholds, restore proof remain pending |
+| OPS-02 | Release notes, notification center, dark mode, responsive data grids | Phase 2: system dark mode, scrollable tables, existing server Alert Center retained, release notes; unified persistent website alerts/email not yet implemented |
 | AI-01 | MCP Connection settings and client guides | Phase 3; status display only until service exists; separate credentials |
 | AI-02 | Remote MCP + OAuth, scopes, consent, audit, tool catalog | Phase 3; read-only MVP; see technical design |
 | AI-03 | AI discovery (SEO/GEO/AEO, public docs, llms.txt) | Phase 3; publish only verified features/URLs, no secrets; no guarantee of AI search inclusion |

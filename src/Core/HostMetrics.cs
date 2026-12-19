@@ -3,7 +3,14 @@ namespace Esc.Panel.Core;
 public record MemorySnapshot(ulong TotalBytes, ulong AvailableBytes);
 public record DiskSnapshot(string Name, long TotalBytes, long AvailableBytes);
 public record HostSnapshot(string MachineName, DateTimeOffset CollectedAtUtc, double? CpuPercent, MemorySnapshot? Memory, IReadOnlyList<DiskSnapshot> Disks);
-public sealed record AgentTelemetry(HostSnapshot Host, IReadOnlyList<ServiceSnapshot> Services);
+public sealed record AgentTelemetry(HostSnapshot Host, IReadOnlyList<ServiceSnapshot> Services)
+{
+    // Optional extension: older agents and stored snapshots remain valid.
+    public IReadOnlyList<ProcessSummary>? Processes { get; init; }
+    public NetworkSummary? Network { get; init; }
+    public AgentTelemetry ForTenant() => this with { Processes = null, Network = null };
+    public AgentTelemetry ForHistory() => this with { Processes = null };
+}
 public static class HostMetrics
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]

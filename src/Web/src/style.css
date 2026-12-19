@@ -130,3 +130,23 @@ th { background: #edf2f7; font-weight: 600; color: #405970; }
  .table-wrap { max-width:100%; }
  button, input, select { min-height:40px; }
 }
+
+/* Phase 2: native OS dark-mode preference, readable status tables and keyboard focus. */
+.dashboard-resources + .dashboard-resources { margin-top:16px; }
+.dashboard-resources h3:not(:first-child) { margin-top:20px; }
+.table-wrap:focus-visible { outline:2px solid var(--esc-blue); outline-offset:2px; }
+@media (prefers-color-scheme: dark) {
+ :root { color-scheme:dark; color:#e1e9f4; background:#101b29; --esc-blue:#84baff; --border:#3c4f65; --muted:#afc0d4; --sidebar:#14273d; }
+ .panel-topbar,section,.page-help,.nav-results,.nav-results button { background:#192b3e; }
+ h1,h2,section h2,h3,label,th,.summary-tile strong { color:#e0eaf5; }
+ section h2 { border-color:var(--border); }
+ input,select,textarea,.language { background:#21364c; color:#e3edf7; border-color:#526b85; }
+ button:not(.language):not(.menu-toggle) { color:#10243a; }
+ button:not(.language):not(.menu-toggle):hover:not(:disabled) { background:#a9cfff; }
+ .panel-sidebar nav button,.panel-sidebar nav button:hover,.nav-results button,.nav-results button:hover { color:#e0eaf5; }
+ .panel-sidebar nav button:hover:not(:disabled),.nav-results button:hover:not(:disabled),.language:hover:not(:disabled) { background:#31516e; }
+ .menu-toggle,.dashboard-note,pre,th,.history-column { background:#263b50; color:#e1e9f4; }
+ .brand-mark { background:#1656a0; }
+ .notice { background:#473a1d; color:#ffe6a6; border-color:#846b36; }
+ [role=alert] { color:#ffb2bc; }
+}

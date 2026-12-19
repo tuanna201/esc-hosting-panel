@@ -1,20 +1,21 @@
 import {ref, watch, computed} from 'vue';
 import {percentUsed} from './panelNavigation.js';
+import {SITE_PAGE_SIZE,loadSitePage,healthLabel} from './monitoring.js';
 export default {
  props:['principal','token','tenant','lang','status'],
  emits:['navigate'],
  setup(props){
-  const fleet=ref(null), alerts=ref(null), sites=ref(null), subs=ref(null), backups=ref(null), ssl=ref(null), error=ref([]), busy=ref(false), chosen=ref('');
+  const fleet=ref(null), alerts=ref(null), sites=ref(null), subs=ref(null), rows=ref([]), page=ref(0), error=ref([]), busy=ref(false), chosen=ref('');
   const server=computed(()=>fleet.value?.find(s=>s.serverId===chosen.value));
   const host=computed(()=>server.value?.snapshot?.host);
   const ram=computed(()=>host.value?.memory?percentUsed(host.value.memory.availableBytes,host.value.memory.totalBytes):null);
   const overuse=computed(()=>subs.value?.filter(s=>s.quotaState && s.quotaState!=='normal').length??null);
   const openAlerts=computed(()=>alerts.value?.filter(a=>!a.resolvedUtc).length??null);
   let generation=0, controller;
-  async function refresh(){
+  async function refresh(keepPage=false){
    controller?.abort(); controller=new AbortController();
    const signal=controller.signal, current=++generation, token=props.token, tenant=props.tenant, admin=props.principal?.role==='Admin';
-   fleet.value=alerts.value=sites.value=subs.value=backups.value=ssl.value=null;error.value=[];busy.value=true;chosen.value='';
+   fleet.value=alerts.value=sites.value=subs.value=null;rows.value=[];if(!keepPage)page.value=0;error.value=[];busy.value=true;chosen.value='';
    const get=async(path,assign,label,array=true)=>{
     try {const r=await fetch(path,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal}); if(!r.ok)throw Error('HTTP '+r.status);const data=await r.json();if(current===generation&&!signal.aborted){if(array?!Array.isArray(data):(!data||typeof data!=='object'||!Array.isArray(data.orders)))throw Error('Invalid response');assign(data);}}
     catch(e){if(current===generation&&!signal.aborted)error.value.push(label+': '+e.message);}
@@ -24,25 +25,37 @@ export default {
    if(tenant){const base='/api/v1/tenants/'+encodeURIComponent(tenant);tasks.push(get(base+'/websites',d=>sites.value=d,'Websites'),get(base+'/subscriptions',d=>subs.value=d,'Subscriptions'));}
    await Promise.all(tasks);
    if(current!==generation||signal.aborted)return;
-   if(sites.value?.length===1){const base='/api/v1/tenants/'+encodeURIComponent(tenant)+'/websites/'+encodeURIComponent(sites.value[0].siteId);await Promise.all([get(base+'/backups',d=>backups.value=d,'Backups'),get(base+'/ssl',d=>ssl.value=d,'SSL',false)]);}
+   if(sites.value?.length){
+    page.value=Math.min(page.value,Math.ceil(sites.value.length/SITE_PAGE_SIZE)-1);
+    const base='/api/v1/tenants/'+encodeURIComponent(tenant)+'/websites/';
+    const read=async(id,kind)=>{const r=await fetch(base+encodeURIComponent(id)+'/'+kind,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal});if(!r.ok)throw Error('HTTP '+r.status);return r.json();};
+    const result=await loadSitePage(sites.value,page.value,read,signal);
+    if(current===generation&&!signal.aborted)rows.value=result;
+   }
    if(current===generation&&!signal.aborted)busy.value=false;
   }
   watch(()=>[props.token,props.tenant,props.principal?.role],(_,__,onCleanup)=>{refresh();onCleanup(()=>{generation++;controller?.abort();});},{immediate:true});
-  const latestBackup=computed(()=>backups.value?.slice().sort((a,b)=>String(b.createdUtc).localeCompare(String(a.createdUtc)))[0]);
-  const latestReady=computed(()=>backups.value?.filter(b=>b.state==='ready'&&b.manifestSha256).sort((a,b)=>String(b.createdUtc).localeCompare(String(a.createdUtc)))[0]);
-  const certificates=computed(()=>{if(!ssl.value)return null;const byHost=new Map();for(const o of ssl.value.orders){if(o.state!=='issued'||!Number.isFinite(Date.parse(o.notAfterUtc)))continue;const prev=byHost.get(o.hostname);if(!prev||Date.parse(o.notAfterUtc)>Date.parse(prev.notAfterUtc))byHost.set(o.hostname,o);}return [...byHost.values()];});
-  return {fleet,alerts,sites,subs,backups,ssl,certificates,latestReady,error,busy,chosen,server,host,ram,overuse,openAlerts,latestBackup,refresh,percentUsed};
+  const quotaFlags=computed(()=>subs.value?.filter(s=>s.quotaState&&s.quotaState!=='normal')||[]);
+  function changePage(delta){page.value+=delta;refresh(true);}
+  return {fleet,alerts,sites,subs,rows,page,SITE_PAGE_SIZE,quotaFlags,changePage,healthLabel,error,busy,chosen,server,host,ram,overuse,openAlerts,refresh,percentUsed};
  },
  template:`<section class="home-overview">
- <div class="dashboard-heading"><div><h2>{{lang==='vi'?'Tình trạng hosting':'Hosting overview'}}</h2><p>{{tenant ? (lang==='vi'?'Tenant đang chọn: ':'Selected tenant: ')+tenant : (lang==='vi'?'Chưa chọn tenant':'No tenant selected')}}</p></div><button type="button" class="language" :disabled="busy" @click="refresh">{{busy?(lang==='vi'?'Đang tải…':'Loading…'):(lang==='vi'?'Làm mới':'Refresh')}}</button></div>
+ <div class="dashboard-heading"><div><h2>{{lang==='vi'?'Tình trạng hosting':'Hosting overview'}}</h2><p>{{tenant ? (lang==='vi'?'Tenant đang chọn: ':'Selected tenant: ')+tenant : (lang==='vi'?'Chưa chọn tenant':'No tenant selected')}}</p></div><button type="button" class="language" :disabled="busy" @click="refresh()">{{busy?(lang==='vi'?'Đang tải…':'Loading…'):(lang==='vi'?'Làm mới':'Refresh')}}</button></div>
  <p v-for="e in error" :key="e" role="alert">{{e}}</p>
  <div class="dashboard-grid">
  <article class="summary-tile"><small>API</small><strong>{{status}}</strong><p>{{lang==='vi'?'Kết nối API, không phải trạng thái IIS.':'API connection, not IIS readiness.'}}</p></article>
  <article class="summary-tile"><small>{{lang==='vi'?'Website đã đăng ký':'Registered websites'}}</small><strong>{{sites?.length??'—'}}</strong><button @click="$emit('navigate','websites')">{{lang==='vi'?'Quản lý website':'Manage websites'}}</button></article>
  <article class="summary-tile"><small>{{lang==='vi'?'Gói có cảnh báo quota':'Subscriptions with quota flags'}}</small><strong>{{overuse??'—'}}</strong><button @click="$emit('navigate','subscriptions')">{{lang==='vi'?'Xem gói':'View subscriptions'}}</button></article>
  <article v-if="principal.role==='Admin'" class="summary-tile"><small>{{lang==='vi'?'Máy chủ / Cảnh báo mở':'Servers / Open alerts'}}</small><strong>{{fleet?.length??'—'}} / {{openAlerts??'—'}}</strong><button @click="$emit('navigate','monitoring')">{{lang==='vi'?'Giám sát':'Monitoring'}}</button></article>
- <article class="summary-tile"><small>{{lang==='vi'?'Backup gần nhất (khi có đúng một website)':'Latest backup (single-site tenant)'}}</small><strong class="small-value">{{latestBackup?.state??'—'}}</strong><p>{{latestBackup?.createdUtc??(lang==='vi'?'Xem theo website trong Backup Manager.':'View individual sites in Backup Manager.')}}</p><p v-if="latestReady">{{lang==='vi'?'Backup ready có manifest: ':'Ready backup with manifest: '}}{{latestReady.createdUtc}}</p><button @click="$emit('navigate','backup')">Backup Manager</button></article>
- <article class="summary-tile"><small>SSL/TLS</small><template v-if="certificates!==null"><strong>{{certificates.length}}</strong><p>{{lang==='vi'?'Chứng chỉ ghi nhận theo hostname (một website; không xác minh binding trực tiếp).':'Recorded certificates by hostname (single site; not live binding verification).'}}</p><p v-for="cert in certificates.slice(0,3)" :key="cert.hostname">{{cert.hostname}} · {{new Date(cert.notAfterUtc).toLocaleDateString(lang==='vi'?'vi-VN':'en-US')}}</p></template><p v-else>{{lang==='vi'?'Xem chứng chỉ và trạng thái cấp SSL theo từng website.':'Review certificates and issuance status per website.'}}</p><button @click="$emit('navigate','websites')">{{lang==='vi'?'Quản lý SSL':'Manage SSL'}}</button></article>
+ <article class="summary-tile"><small>{{lang==='vi'?'Backup cần xem (trang hiện tại)':'Backup review (current page)'}}</small><strong>{{busy||sites===null?'—':rows.filter(r=>r.backup!=='ready').length}}</strong><button @click="$emit('navigate','backup')">Backup Manager</button></article>
+ <article class="summary-tile"><small>{{lang==='vi'?'SSL cần xem (trang hiện tại)':'SSL review (current page)'}}</small><strong>{{busy?'—':rows.filter(r=>r.ssl!=='issued-record').length}}</strong><button @click="$emit('navigate','websites')">{{lang==='vi'?'Quản lý SSL':'Manage SSL'}}</button></article>
+ </div>
+ <div v-if="tenant" class="dashboard-resources"><h3>{{lang==='vi'?'Kiểm tra SSL & backup theo website':'Website SSL & backup review'}}</h3>
+ <p>{{lang==='vi'?'Chỉ dữ liệu ghi nhận từ API; SSL không xác minh binding trực tiếp. Backup ready có manifest và còn retention, không thay thế kiểm tra restore. Mốc xem xét: SSL 30 ngày, backup 7 ngày (không phải SLA).':'Recorded API metadata only; no live SSL binding verification. Ready backup with manifest and retention is not a restore test. Review thresholds: SSL 30 days, backups 7 days (not SLA).'}} </p>
+ <p v-if="sites">{{Math.min(page*SITE_PAGE_SIZE+1,sites.length)}}–{{Math.min((page+1)*SITE_PAGE_SIZE,sites.length)}} / {{sites.length}}</p>
+ <div v-if="rows.length" class="table-wrap" tabindex="0" :aria-label="lang==='vi'?'Bảng SSL và backup':'SSL and backup table'"><table><thead><tr><th>Website</th><th>SSL</th><th>{{lang==='vi'?'Chứng chỉ':'Certificates'}}</th><th>Backup</th><th>{{lang==='vi'?'Backup ready gần nhất':'Latest ready backup'}}</th></tr></thead><tbody><tr v-for="r in rows" :key="r.siteId"><td>{{r.name}}</td><td>{{healthLabel(r.ssl,lang)}}</td><td>{{r.ssl==='unknown'?'—':r.certificates}}</td><td>{{healthLabel(r.backup,lang)}}</td><td>{{r.backupDate??'—'}}</td></tr></tbody></table></div>
+ <button :disabled="busy||page===0" @click="changePage(-1)">{{lang==='vi'?'Trang trước':'Previous'}}</button> <button :disabled="busy||!sites||(page+1)*SITE_PAGE_SIZE>=sites.length" @click="changePage(1)">{{lang==='vi'?'Trang sau':'Next'}}</button>
+ <h3>{{lang==='vi'?'Gói có cờ quota':'Subscriptions with quota flags'}}</h3><p v-if="subs===null">—</p><p v-else-if="!quotaFlags.length">{{lang==='vi'?'Không có cờ quota ghi nhận.':'No recorded quota flags.'}}</p><ul v-else><li v-for="q in quotaFlags" :key="q.subscriptionId">{{q.subscriptionId}} · {{q.quotaState}}</li></ul>
  </div>
  <div v-if="principal.role==='Admin'" class="dashboard-resources"><h3>{{lang==='vi'?'Tài nguyên máy chủ Windows':'Windows server resources'}}</h3><label>{{lang==='vi'?'Máy chủ':'Server'}}<select v-model="chosen"><option value="">—</option><option v-for="s in fleet||[]" :key="s.serverId" :value="s.serverId">{{s.serverId}}</option></select></label><div v-if="server"><p>{{host?.machineName??server.serverId}} · {{server.receivedUtc??'—'}}</p><p>{{lang==='vi'?'Đủ điều kiện cấp phát:':'Placement eligibility:'}} {{server.health?.eligible===true?(lang==='vi'?'Có':'Yes'):(server.health?.reasons?.join(', ')||'—')}}</p><div v-for="r in [{n:'CPU',v:host?.cpuPercent},{n:'RAM',v:ram}]" :key="r.n" class="resource-row"><span>{{r.n}}</span><progress v-if="Number.isFinite(r.v)" :value="r.v" max="100" :aria-label="r.n"></progress><span>{{Number.isFinite(r.v)?r.v+'%':'—'}}</span></div><div v-for="d in host?.disks||[]" :key="d.name" class="resource-row"><span>{{d.name}}</span><progress v-if="percentUsed(d.availableBytes,d.totalBytes)!==null" :value="percentUsed(d.availableBytes,d.totalBytes)" max="100" :aria-label="d.name"></progress><span>{{percentUsed(d.availableBytes,d.totalBytes)??'—'}}%</span></div></div></div>
  <div class="dashboard-note"><h3>MCP Connection</h3><p>{{lang==='vi'?'Đang thiết kế kết nối AI riêng của ESC. Chưa cấp endpoint/token MCP; không gửi khóa quản trị cho AI.':'ESC AI connection is planned. No MCP endpoint or token is available; never send admin credentials to AI.'}}</p></div>

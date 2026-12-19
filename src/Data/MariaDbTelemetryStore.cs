@@ -31,10 +31,11 @@ public sealed class MariaDbTelemetryStore(string connectionString)
             await using var history=conn.CreateCommand();
             history.Transaction=tx;
             history.CommandText=@"INSERT INTO server_telemetry_history(server_id,bucket_utc,received_utc,snapshot_json)
-SELECT server_id,CAST(DATE_FORMAT(received_utc,'%Y-%m-%d %H:%i:00') AS DATETIME),received_utc,snapshot_json
+SELECT server_id,CAST(DATE_FORMAT(received_utc,'%Y-%m-%d %H:%i:00') AS DATETIME),received_utc,@historyJson
 FROM server_telemetry WHERE server_id=@server
 ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc),snapshot_json=VALUES(snapshot_json)";
             history.Parameters.AddWithValue("@server",serverId);
+            history.Parameters.AddWithValue("@historyJson",JsonSerializer.Serialize(snapshot.ForHistory(), new JsonSerializerOptions(JsonSerializerDefaults.Web)));
             await history.ExecuteNonQueryAsync(token);
             await using var cleanup=conn.CreateCommand();
             cleanup.Transaction=tx;
@@ -55,11 +56,12 @@ ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc),snapshot_json=VALUES(s
         await using var rows=await command.ExecuteReaderAsync(token);
         if(!await rows.ReadAsync(token)) return null;
         var snapshot=JsonSerializer.Deserialize<AgentTelemetry>(rows.GetString(1),new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new InvalidOperationException("Invalid stored telemetry.");
-        return new(DateTime.SpecifyKind(rows.GetDateTime(0),DateTimeKind.Utc),snapshot);
+        return new(DateTime.SpecifyKind(rows.GetDateTime(0),DateTimeKind.Utc),snapshot.ForTenant());
     }
     private static bool ValidId(string? value) => value is { Length: >0 and <=128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
     private static bool Valid(AgentTelemetry telemetry)
     {
+        if (!AdvancedHostMetrics.IsValid(telemetry)) return false;
         if (telemetry.Host is null || telemetry.Services is null || telemetry.Services.Count != 2) return false;
         var allowedStates = new HashSet<string>(StringComparer.Ordinal) { "running", "stopped", "startPending", "stopPending", "continuePending", "pausePending", "paused", "notInstalled", "accessDenied", "unavailable", "unknown", "unsupported" };
         var serviceNames = new HashSet<string>(StringComparer.Ordinal);
