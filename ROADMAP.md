@@ -6,11 +6,11 @@ This roadmap extends [development progress](docs/development-progress.md). Base:
 | --- | --- | --- |
 | UI-01 | Responsive layout, role-filtered search, contextual help, VI/EN | Phase 1; keyboard, 320/768/1440px QA |
 | UI-02 | Home dashboard: real API, registered websites, quota flags, backups, SSL links, server resources | Phase 1; distinguish unknown, stale, and healthy; no fake status |
-| UI-03 | Auto-read on entry; sole eligible server selection; no automatic writes | Phase 1; preserve explicit auto/multiple choice, selected-tenant checks; expand scoped site lists in Phase 2 |
+| UI-03 | Auto-read on entry; sole eligible server selection; no automatic writes | Phase 1 catalog and selected-site reads; preserve explicit auto/multiple choice and tenant scope; validate real-data and manual-read race scenarios in Phase 2 |
 | UI-04 | Conditional MFA field; optional TOTP and recovery access preserved | Phase 1; production must require MFA, no account enumeration; confirm via existing auth smoke |
 | MON-01 | Fleet auto-read, history chart and alert center | Phase 1; use existing API; data timestamps and error states |
 | MON-02 | Process list, network I/O, disk/CPU/RAM charts | Phase 2; agent telemetry, admin-only process summary, redacted command lines; no kill action initially |
-| OPS-01 | SSL expiry dashboard, verified last backup per site, resource-overuse drill-down | Phase 2; bounded tenant-scoped aggregation, scheduled inventory, explicit stale/missing and unknown states |
+| OPS-01 | SSL expiry dashboard, verified last backup per site, resource-overuse drill-down | Partial Phase 1: single-site ready backup/manifest and recorded SSL expiry; Phase 2: bounded multi-site aggregation, scheduled inventory, stale/missing and unknown states |
 | OPS-02 | Release notes, notification center, dark mode, responsive data grids | Phase 2; accessibility, localization and audit review |
 | AI-01 | MCP Connection settings and client guides | Phase 3; status display only until service exists; separate credentials |
 | AI-02 | Remote MCP + OAuth, scopes, consent, audit, tool catalog | Phase 3; read-only MVP; see technical design |
@@ -32,3 +32,5 @@ This roadmap extends [development progress](docs/development-progress.md). Base:
 - Log out or switch tenant while a read is in flight: no previous tenant's data; server authorization always authoritative.
 - On isolated Windows Server 2016 snapshot: agent/SSL/backup restore including checksum and rollback, IIS/SQL, FSRM, services after reboot; no customer data.
 - Explicit user approval and signed installer, security review and rollback before production. No automatic release/merge.
+
+Phase 1 evidence: [UI/AI QA](docs/ui-ai-phase1-qa.md).
