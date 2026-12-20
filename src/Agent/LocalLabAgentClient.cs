@@ -269,8 +269,14 @@ public sealed partial class LocalLabAgentClient : IDisposable
                         lease.HttpRules.Select(r => new IisWebRulesAction.Rule(r.RuleId, r.Kind, r.SourcePath, r.TargetValue, r.StatusCode)).ToArray());
                 else if (lease.Kind == "syncTransfer")
                 {
-                    WindowsSftpAccessAction.Apply(lease.SiteId, siteParent, lease.DocumentRoot,
-                        lease.TransferAccess.Select(a => new WindowsSftpAccessAction.Profile(a.AccessId, a.Protocol, a.LoginName, a.SshPublicKey, a.Enabled)).ToArray());
+                    if (lease.TransferAccess.Count is < 1 or > 2 ||
+                        lease.TransferAccess.Any(a => a.Protocol is not ("ftp" or "sftp")) ||
+                        lease.TransferAccess.Select(a => a.Protocol).Distinct().Count() != lease.TransferAccess.Count)
+                        throw new InvalidOperationException("Invalid transfer profiles.");
+                    var sftp = lease.TransferAccess.SingleOrDefault(a => a.Protocol == "sftp");
+                    if (sftp is not null)
+                        WindowsSftpAccessAction.Apply(lease.SiteId, siteParent, lease.DocumentRoot,
+                            [new WindowsSftpAccessAction.Profile(sftp.AccessId, sftp.Protocol, sftp.LoginName, sftp.SshPublicKey, sftp.Enabled)]);
                     var ftp = lease.TransferAccess.SingleOrDefault(a => a.Protocol == "ftp");
                     if (ftp is not null)
                     {

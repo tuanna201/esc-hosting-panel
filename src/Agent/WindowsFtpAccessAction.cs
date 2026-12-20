@@ -76,15 +76,18 @@ internal static class WindowsFtpAccessAction
         }
 
         var password = CreatePassword();
-        EnsureManagedUser(profile.LoginName, marker, siteId, password);
-        SetPassword(profile.LoginName, password);
-        SetEnabled(profile.LoginName, true);
-        ApplyDocumentAcl(contentRoot, profile.LoginName, true);
-        ConfigureIisFtps(name, primaryHostname, profile.LoginName, profile.ListenPort);
+        // Validate the certificate, binding and authorization before changing the account.
+        ConfigureIisFtps(name, primaryHostname, profile.LoginName, profile.ListenPort, () =>
+        {
+            EnsureManagedUser(profile.LoginName, marker, siteId, password);
+            SetPassword(profile.LoginName, password);
+            SetEnabled(profile.LoginName, true);
+            ApplyDocumentAcl(contentRoot, profile.LoginName, true);
+        });
         return new(profile.AccessId, password);
     }
 
-    private static void ConfigureIisFtps(string siteName, string hostname, string login, int port)
+    private static void ConfigureIisFtps(string siteName, string hostname, string login, int port, Action prepareAccount)
     {
         using var manager = new ServerManager();
         var site = manager.Sites[siteName] ?? throw new InvalidOperationException("Managed IIS site is missing.");
@@ -136,6 +139,7 @@ internal static class WindowsFtpAccessAction
         allow["users"] = login;
         allow["permissions"] = "Read, Write";
         authorization.Add(allow);
+        prepareAccount();
 
         manager.CommitChanges();
 
