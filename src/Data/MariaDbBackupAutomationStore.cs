@@ -90,8 +90,8 @@ ORDER BY s.next_run_utc,s.site_id LIMIT 10 FOR UPDATE SKIP LOCKED";cmd.Parameter
         {
             await using(var siteLock=conn.CreateCommand()){siteLock.Transaction=tx;siteLock.CommandText="SELECT tenant_id FROM hosting_websites WHERE site_id=@site AND server_id=@server FOR UPDATE";siteLock.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));siteLock.Parameters.AddWithValue("@server",identity.ServerId);var tenant=await siteLock.ExecuteScalarAsync(token) as string;if(tenant is null)continue;
                 var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenant,schedule.SiteId,token);
-                if(quota is not null&&!await MariaDbHostingQuota.CanAddBackupAsync(conn,tx,schedule.SiteId,quota,schedule.Retention,token)){await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,token);continue;}}
-            await using(var active=conn.CreateCommand()){active.Transaction=tx;active.CommandText="SELECT COUNT(*) FROM hosting_backup_operations WHERE site_id=@site AND operation_kind='create' AND state IN('queued','leased')";active.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));if(Convert.ToInt64(await active.ExecuteScalarAsync(token))!=0){await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,token);continue;}}
+                if(quota is not null&&!await MariaDbHostingQuota.CanAddBackupAsync(conn,tx,schedule.SiteId,quota,schedule.Retention,token)){await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,false,token);continue;}}
+            await using(var active=conn.CreateCommand()){active.Transaction=tx;active.CommandText="SELECT COUNT(*) FROM hosting_backup_operations WHERE site_id=@site AND operation_kind='create' AND state IN('queued','leased')";active.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));if(Convert.ToInt64(await active.ExecuteScalarAsync(token))!=0){await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,false,token);continue;}}
             var storage=await ReadStorageAsync(conn,tx,identity.ServerId,token);
             var backupId=Guid.NewGuid();var operationId=Guid.NewGuid();
             await using(var set=conn.CreateCommand()){set.Transaction=tx;set.CommandText=@"INSERT INTO hosting_backup_sets(backup_id,site_id,requested_by,scope_kind,storage_provider,storage_endpoint,storage_region,storage_bucket,storage_prefix,state,created_utc,retention_until_utc)
@@ -104,12 +104,12 @@ VALUES(@backup,@site,@actor,@scope,@provider,@endpoint,@region,@bucket,@prefix,'
                 if(schedule.Scope=="databases"&&dbs.Count==0)
                 {
                     await using var skip=conn.CreateCommand();skip.Transaction=tx;skip.CommandText="DELETE FROM hosting_backup_sets WHERE backup_id=@backup";skip.Parameters.AddWithValue("@backup",backupId.ToString("D"));await skip.ExecuteNonQueryAsync(token);
-                    await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,token);continue;
+                    await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,false,token);continue;
                 }
                 foreach(var db in dbs){await using var item=conn.CreateCommand();item.Transaction=tx;item.CommandText="INSERT INTO hosting_backup_items(item_id,backup_id,item_kind,database_id,engine,state) VALUES(@item,@backup,'database',@db,@engine,'queued')";item.Parameters.AddWithValue("@item",Guid.NewGuid().ToString("D"));item.Parameters.AddWithValue("@backup",backupId.ToString("D"));item.Parameters.AddWithValue("@db",db.Id.ToString("D"));item.Parameters.AddWithValue("@engine",db.Engine);await item.ExecuteNonQueryAsync(token);}
             }
             await using(var op=conn.CreateCommand()){op.Transaction=tx;op.CommandText="INSERT INTO hosting_backup_operations(operation_id,backup_id,site_id,actor_id,operation_kind,state,created_utc) VALUES(@op,@backup,@site,@actor,'create','queued',UTC_TIMESTAMP(6))";op.Parameters.AddWithValue("@op",operationId.ToString("D"));op.Parameters.AddWithValue("@backup",backupId.ToString("D"));op.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));op.Parameters.AddWithValue("@actor",schedule.Actor.ToString("D"));await op.ExecuteNonQueryAsync(token);}
-            await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,token);count++;
+            await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,true,token);count++;
         }
         await tx.CommitAsync(token);return count;
     }
@@ -262,9 +262,19 @@ SET e.state='expired',e.download_token_hash=NULL,e.download_token_expires_utc=NU
 WHERE e.export_id=@export AND e.expires_utc<=UTC_TIMESTAMP(6)";cmd.Parameters.AddWithValue("@export",exportId.ToString("D"));await cmd.ExecuteNonQueryAsync(token);await tx.CommitAsync(token);
     }
 
-    private static async Task AdvanceScheduleAsync(MySqlConnection conn,MySqlTransaction tx,Guid siteId,string cadence,int? day,TimeOnly time,CancellationToken token)
+    private static async Task AdvanceScheduleAsync(MySqlConnection conn, MySqlTransaction tx, Guid siteId,
+        string cadence, int? day, TimeOnly time, bool enqueued, CancellationToken token)
     {
-        var next=NextRun(DateTime.UtcNow.AddSeconds(1),cadence,day,time);await using var update=conn.CreateCommand();update.Transaction=tx;update.CommandText="UPDATE website_backup_schedules SET last_enqueued_utc=UTC_TIMESTAMP(6),next_run_utc=@next WHERE site_id=@site";update.Parameters.AddWithValue("@next",next);update.Parameters.AddWithValue("@site",siteId.ToString("D"));await update.ExecuteNonQueryAsync(token);
+        var next = NextRun(DateTime.UtcNow.AddSeconds(1), cadence, day, time);
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = @"UPDATE website_backup_schedules
+SET last_enqueued_utc=IF(@enqueued,UTC_TIMESTAMP(6),last_enqueued_utc),next_run_utc=@next
+WHERE site_id=@site";
+        update.Parameters.AddWithValue("@enqueued", enqueued);
+        update.Parameters.AddWithValue("@next", next);
+        update.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        await update.ExecuteNonQueryAsync(token);
     }
     private static DateTime NextRun(DateTime nowUtc,string cadence,int? day,TimeOnly time)
     {
