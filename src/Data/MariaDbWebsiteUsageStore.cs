@@ -18,7 +18,14 @@ JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.state='succeeded'
 WHERE w.server_id=@server
 ORDER BY w.site_id LIMIT 200";cmd.Parameters.AddWithValue("@server",identity.ServerId);
-        var result=new List<AgentUsageSite>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.IsDBNull(1)?null:Guid.Parse(r.GetString(1)),r.GetByte(2),r.GetString(3)));
+        var result = new List<AgentUsageSite>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+        {
+            while (await reader.ReadAsync(token))
+                result.Add(new(Guid.Parse(reader.GetString(0)),
+                    reader.IsDBNull(1) ? null : Guid.Parse(reader.GetString(1)),
+                    reader.GetByte(2), reader.GetString(3)));
+        }
         await tx.CommitAsync(token);return result;
     }
 
