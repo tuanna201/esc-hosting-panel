@@ -1,3 +1,4 @@
+import {explain,stateLabel} from './feedback.js';
 import { ref, watch, computed, onUnmounted } from 'vue';
 import {percentUsed} from './panelNavigation.js';
 import {isFresh,bytesLabel,rateLabel,historyDiskUsed,alertReasonLabel} from './monitoring.js';
@@ -47,11 +48,11 @@ export default {
     if(props.view==='processes')return;
     const alertData=await request('alerts');if(current!==generation)return;alerts.value=alertData;
     if(props.view!=='alerts'&&selected.value&&action!=='poll'){const h=await request(encodeURIComponent(selected.value)+'/history?hours='+Number(hours.value));if(current===generation)history.value=h;}
-   }catch(e){if(current===generation)error.value=e.message;}finally{if(current===generation)busy.value=false;}
+   }catch(e){if(current===generation)error.value=explain(e,props.lang);}finally{if(current===generation)busy.value=false;}
   }
   function applySelection(s){selected.value=s.serverId;history.value=[];group.value=s.policy?.group||'default';maintenance.value=s.policy?.maintenance??true;maxSites.value=s.policy?.maxSites||100;diskGiB.value=(s.policy?.minFreeDiskBytes??5368709120)/1073741824;cpu.value=s.policy?.maxCpuPercent||85;ram.value=s.policy?.maxMemoryPercent||90;}
   function select(s){applySelection(s);load();}
-  return {query,order,matches,alertServer,alertServers,selectedServer,fresh,processRows,network,bytesLabel,rateLabel,alertReasonLabel,visibleAlerts,alertFilter,historyDiskUsed,recent,percentUsed,alerts,fleet,selected,history,hours,error,busy,group,maintenance,maxSites,diskGiB,cpu,ram,load,select};
+  return {stateLabel,query,order,matches,alertServer,alertServers,selectedServer,fresh,processRows,network,bytesLabel,rateLabel,alertReasonLabel,visibleAlerts,alertFilter,historyDiskUsed,recent,percentUsed,alerts,fleet,selected,history,hours,error,busy,group,maintenance,maxSites,diskGiB,cpu,ram,load,select};
  },
  template:`<section class="panel"><h2 v-if="view==='monitoring'">{{lang==='vi'?'Sức khỏe & năng lực máy chủ':'Server health & capacity'}}</h2>
  <button :disabled="busy" @click="load()">{{lang==='vi'?'Làm mới':'Refresh'}}</button><p v-if="error" role="alert">{{error}}</p>
@@ -63,7 +64,7 @@ export default {
  <div class="fields"><label>{{lang==='vi'?'Máy chủ':'Server'}}<select v-model="alertServer"><option value="">{{lang==='vi'?'Tất cả':'All'}}</option><option v-for="id in alertServers" :key="id">{{id}}</option></select></label>
  <label>{{lang==='vi'?'Lọc thông báo':'Filter notifications'}} <select v-model="alertFilter"><option value="unread">{{lang==='vi'?'Chưa xác nhận':'Unacknowledged'}}</option><option value="open">{{lang==='vi'?'Đang mở':'Open'}}</option><option value="resolved">{{lang==='vi'?'Đã kết thúc':'Resolved'}}</option><option value="all">{{lang==='vi'?'Tất cả':'All'}}</option></select></label>
  </div><p v-if="!busy&&!error&&!visibleAlerts.length">{{lang==='vi'?'Không có cảnh báo phù hợp.':'No matching alerts.'}}</p>
- <div class="table-wrap"><table><thead><tr><th>Server</th><th>{{lang==='vi'?'Nguyên nhân':'Reasons'}}</th><th>{{lang==='vi'?'Trạng thái':'State'}}</th><th>Email</th><th></th></tr></thead><tbody><tr v-for="a in visibleAlerts" :key="a.alertId"><td>{{a.serverId}}</td><td>{{a.reasonCodes.split(',').map(c=>alertReasonLabel(c,lang)).join(' · ')}}</td><td>{{a.resolvedUtc?'resolved':a.acknowledgedUtc?'acknowledged':'open'}}</td><td>{{a.emailState}}</td><td><button v-if="!a.acknowledgedUtc&&!a.resolvedUtc" :disabled="busy" @click="load('ack:'+a.alertId)">{{lang==='vi'?'Đã xem':'Acknowledge'}}</button></td></tr></tbody></table></div>
+ <div class="table-wrap"><table><thead><tr><th>Server</th><th>{{lang==='vi'?'Nguyên nhân':'Reasons'}}</th><th>{{lang==='vi'?'Trạng thái':'State'}}</th><th>Email</th><th></th></tr></thead><tbody><tr v-for="a in visibleAlerts" :key="a.alertId"><td>{{a.serverId}}</td><td>{{a.reasonCodes.split(',').map(c=>alertReasonLabel(c,lang)).join(' · ')}}</td><td>{{stateLabel(a.resolvedUtc?'resolved':a.acknowledgedUtc?'acknowledged':'open',lang)}}</td><td>{{stateLabel(a.emailState,lang)}}</td><td><button v-if="!a.acknowledgedUtc&&!a.resolvedUtc" :disabled="busy" @click="load('ack:'+a.alertId)">{{lang==='vi'?'Đã xem':'Acknowledge'}}</button></td></tr></tbody></table></div>
  </template>
  <div v-if="selected"><h3>{{selected}}</h3>
  <p role="status">{{fresh?(lang==='vi'?'Telemetry mới (≤120 giây)':'Fresh telemetry (≤120 sec)'):(lang==='vi'?'Telemetry cũ / chưa nhận; ẩn số liệu tiến trình và mạng.':'Stale / missing telemetry; process and network values hidden.')}}</p>

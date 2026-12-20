@@ -220,3 +220,5 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .domain-tools+.actions button:nth-child(4) {color:#c44343}
 .domain-tools+.actions button:hover:not(:disabled) {border-color:currentColor}
 #new-website {scroll-margin-top:160px}
+.panel-content [role="alert"]:not(:empty),.receipt {padding:12px 15px;border-left:4px solid #ba3434;background:#fff1ee;color:#842424;line-height:1.55;overflow-wrap:anywhere;border-radius:4px}
+.receipt {position:sticky;top:8px;z-index:4;display:flex;align-items:center;justify-content:space-between;background:#dcf5e8;color:#165438;border-color:#227550}

@@ -1,3 +1,4 @@
+import {explain} from './feedback.js';
 import { computed, onMounted, ref } from 'vue';
 
 const copy = {
@@ -44,7 +45,7 @@ export default {
       error.value = '';
       notice.value = '';
       try { await request(); }
-      catch (err) { error.value = text.value.failure + ' · ' + err.message; }
+      catch (err) { error.value = err.message===text.value.conflict?err.message:explain(err,props.lang); }
       finally { busy.value = false; }
     }
 

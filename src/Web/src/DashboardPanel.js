@@ -1,3 +1,4 @@
+import {explain} from './feedback.js';
 import {ref, watch, computed} from 'vue';
 import {percentUsed} from './panelNavigation.js';
 import {SITE_PAGE_SIZE,loadSitePage,healthLabel} from './monitoring.js';
@@ -21,7 +22,7 @@ export default {
    fleet.value=alerts.value=sites.value=subs.value=null;rows.value=[];if(!keepPage)page.value=0;error.value=[];busy.value=true;
    const get=async(path,assign,label,array=true)=>{
     try {const r=await fetch(path,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal}); if(!r.ok)throw Error('HTTP '+r.status);const data=await r.json();if(current===generation&&!signal.aborted){if(array?!Array.isArray(data):(!data||typeof data!=='object'||!Array.isArray(data.orders)))throw Error('Invalid response');assign(data);}}
-    catch(e){if(current===generation&&!signal.aborted)error.value.push(label+': '+e.message);}
+    catch(e){if(current===generation&&!signal.aborted)error.value.push(label+': '+explain(e,props.lang));}
    };
    const tasks=[];
    if(admin){tasks.push(get('/api/v1/admin/servers/fleet',d=>{fleet.value=d;if(!d.some(s=>s.serverId===chosen.value))chosen.value=d[0]?.serverId||'';},'Fleet'),get('/api/v1/admin/alerts',d=>alerts.value=d,'Alerts'));}

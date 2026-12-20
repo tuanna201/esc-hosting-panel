@@ -1,3 +1,4 @@
+import {stateLabel} from './feedback.js';
 import {computed,ref,watch} from 'vue';
 import {Globe,Folder,Database,Archive,ShieldCheck,Settings,ChartColumn,Clock,GitBranch,Cable,CornerUpRight} from 'lucide-vue-next';
 
@@ -20,16 +21,16 @@ export default {
   const visible=computed(()=>props.sites.filter(w=>(!state.value||status(w)===state.value)&&
    [w.hostname,w.siteName,w.serverId].some(v=>v?.toLowerCase().includes(query.value.trim().toLowerCase()))));
   watch(()=>props.sites,()=>{if(!states.value.includes(state.value))state.value='';});
-  return {query,state,states,visible,active,tool,tools,status};
+  return {stateLabel,query,state,states,visible,active,tool,tools,status};
  },
  template:`<div class="site-catalog">
  <div class="site-filter"><input type="search" v-model="query" :placeholder="lang==='vi'?'Tìm tên miền, website hoặc máy chủ':'Search domains, websites or servers'" :aria-label="lang==='vi'?'Tìm website':'Find websites'">
- <select v-model="state" :aria-label="lang==='vi'?'Trạng thái':'Status'"><option value="">{{lang==='vi'?'Tất cả trạng thái':'All states'}}</option><option v-for="s in states" :key="s">{{s}}</option></select>
+ <select v-model="state" :aria-label="lang==='vi'?'Trạng thái':'Status'"><option value="">{{lang==='vi'?'Tất cả trạng thái':'All states'}}</option><option v-for="s in states" :key="s" :value="s">{{stateLabel(s,lang)}}</option></select>
  <span role="status">{{visible.length}} / {{sites.length}} websites</span></div>
  <p v-if="!visible.length">{{lang==='vi'?'Không có website phù hợp.':'No matching websites.'}}</p>
  <article v-for="w in visible" :key="w.siteId" class="domain-card">
  <div class="domain-heading"><Globe :size="27"/><div><h3>{{w.hostname}}</h3><small>{{w.siteName}} · {{w.serverId}} · Port {{w.port}}</small></div>
- <span :class="{done:status(w)==='succeeded'}">Job · {{status(w)}}</span></div>
+ <span :class="{done:status(w)==='succeeded'}">{{lang==='vi'?'Tác vụ':'Job'}} · {{stateLabel(status(w),lang)}}</span></div>
  <details :open="sites.length<=5 || visible.length===1 || active===w.siteId">
  <summary>{{lang==='vi'?'Công cụ quản trị':'Management tools'}}</summary>
  <div class="domain-tools" v-if="!w.deprovisionedUtc">

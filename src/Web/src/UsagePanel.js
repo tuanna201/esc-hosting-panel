@@ -1,3 +1,4 @@
+import {explain} from './feedback.js';
 import {ref,watch} from 'vue';
 export default {
  props:['tenant','token','subscriptions','lang'],
@@ -12,7 +13,7 @@ export default {
     if(!r.ok)throw Error('HTTP '+r.status);
     const data=await r.json();
     if(!c.signal.aborted)usage.value=data;
-   }catch(e){if(!c.signal.aborted)error.value=e.message;}
+   }catch(e){if(!c.signal.aborted)error.value=explain(e,props.lang);}
   });
   return {selected,usage,error};
  },
