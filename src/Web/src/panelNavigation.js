@@ -32,6 +32,8 @@ export function helpText(page,lang) {
     redirects:['Chọn website; kiểm tra chuyển hướng trước khi lưu.','Choose a site; verify redirects before saving.'],
     scheduled:['Chọn website; kiểm tra lịch UTC và hành động được hỗ trợ.','Choose a site; check UTC schedule and supported actions.'],
     github:['Chọn website; kiểm tra kho và nhánh trước khi triển khai.','Choose a site; check repository and branch before deployment.'],
+    processes:['Chọn máy chủ rồi tìm theo tên hoặc PID. CPU là tổng số giây đã dùng.','Select a server and search by name or PID. CPU is cumulative seconds.'],
+    alerts:['Lọc theo máy chủ và trạng thái. Đánh dấu đã xem không đóng sự cố.','Filter by server and state. Acknowledging an alert does not resolve it.'],
     monitoring:['Xem telemetry có thời điểm nhận; dữ liệu cũ không chứng minh máy chủ khỏe.','Review telemetry timestamps; stale data does not establish server health.'],
     servers:['Kiểm tra đăng ký, kết nối Agent và quyền gán tenant trước thay đổi.','Check enrollment, Agent connection and tenant assignments before changes.'],
     accounts:['Xem danh sách tài khoản và vai trò; thay đổi quyền có thể thu hồi phiên.','Review accounts and roles; permission changes may revoke sessions.'],
