@@ -50,8 +50,7 @@ internal static class WindowsSftpAccessAction
 
     internal static void Apply(Guid siteId, string privateRoot, string documentRoot, IReadOnlyList<Profile> profiles)
     {
-        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SFTP") != "DISPOSABLE_VM_ONLY")
-            throw new InvalidOperationException("SFTP lab gate is disabled.");
+        AgentExecutionPolicy.Require("ESC_AGENT_LAB_SFTP", "SFTP");
         if (siteId == Guid.Empty || profiles is null || profiles.Count > 2) throw new ArgumentException("Invalid transfer profiles.");
         var sftp = profiles.SingleOrDefault(x => x.Protocol == "sftp");
         if (profiles.Any(x => x.Protocol == "ftp" && x.Enabled))
@@ -65,9 +64,9 @@ internal static class WindowsSftpAccessAction
         if (string.Equals(siteRoot.TrimEnd(Path.DirectorySeparatorChar), contentRoot.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("SFTP requires a document root below the site root, for example httpdocs.");
 
-        var configPath = RequiredSafeFile("ESC_AGENT_LAB_SSHD_CONFIG");
-        var sshdExe = RequiredSafeFile("ESC_AGENT_LAB_SSHD_EXE");
-        var keyRoot = RequiredSafeDirectory("ESC_AGENT_LAB_SFTP_KEYS_ROOT");
+        var configPath = RequiredSafeFile(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_SSHD_CONFIG", "ESC_AGENT_LAB_SSHD_CONFIG"));
+        var sshdExe = RequiredSafeFile(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_SSHD_EXE", "ESC_AGENT_LAB_SSHD_EXE"));
+        var keyRoot = RequiredSafeDirectory(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_SFTP_KEYS_ROOT", "ESC_AGENT_LAB_SFTP_KEYS_ROOT"));
         var identityRoot = Path.Combine(Path.GetFullPath(privateRoot), ".esc-identities");
         Directory.CreateDirectory(identityRoot);
         EnsureNoReparse(new DirectoryInfo(identityRoot));

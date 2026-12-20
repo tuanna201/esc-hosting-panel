@@ -137,7 +137,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             using var client = new LocalLabAgentClient(cert, root, remoteUri, remoteExecution, requireOnlineRevocation: production);
             if (production && !productionExecution) logger.LogWarning("Production Agent is telemetry-only; execution is disabled by configuration.");
             var executeIis = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
-            var executeWebsiteOps = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY";
+            var executeWebsiteOps = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY");
             var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
             var executeFileManager = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY");
             var executeDatabases = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY");

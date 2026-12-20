@@ -50,8 +50,7 @@ internal static class WindowsFtpAccessAction
 
     internal static Result? Apply(Guid siteId, string primaryHostname, string privateRoot, string documentRoot, Profile? profile)
     {
-        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FTP") != "DISPOSABLE_VM_ONLY")
-            throw new InvalidOperationException("FTP lab gate is disabled.");
+        AgentExecutionPolicy.Require("ESC_AGENT_LAB_FTP", "FTPS");
         if (profile is null) return null;
         if (siteId == Guid.Empty || profile.AccessId == Guid.Empty || profile.ListenPort is < 20000 or > 29999 || !ValidLogin(profile.LoginName))
             throw new ArgumentException("Invalid FTP profile.");
