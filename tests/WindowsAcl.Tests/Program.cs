@@ -46,4 +46,29 @@ if (weak.Outcome != SqlLabOutcome.Rejected || weak.Stage != "input") throw new E
 var attached = await SqlServerLabProvisioner.CreateAsync(sqlId, "Server=127.0.0.1;AttachDbFilename=C:\\not-allowed.mdf;User ID=test;Password=test", "long-test-password-123", true);
 if (attached.Outcome != SqlLabOutcome.Rejected || attached.Stage != "connection") throw new Exception("AttachDbFilename accepted.");
 Console.WriteLine("PASS SQL Server lab gate, remote target and password preflight (no SQL executed)");
+var sftpBin = Directory.CreateDirectory(Path.Combine(parent, "OpenSSH Test")).FullName;
+var sshdPath = Path.Combine(sftpBin, "sshd.exe");
+var serverPath = Path.Combine(sftpBin, "sftp-server.exe");
+try
+{
+    void MustReject(string root)
+    {
+        try { WindowsSftpAccessAction.BuildSftpCommand(sshdPath, root); }
+        catch (InvalidOperationException) { return; }
+        throw new Exception("Invalid SFTP configuration accepted.");
+    }
+    MustReject("files");
+    File.WriteAllBytes(serverPath, []);
+    var expectedCommand = "\"" + serverPath.Replace('\\', '/') + "\" -d \"/web files\"";
+    if (WindowsSftpAccessAction.BuildSftpCommand(sshdPath, "web files") != expectedCommand)
+        throw new Exception("Incorrect SFTP executable or start directory.");
+    foreach (var invalid in new[] { ".", "../files", "a//b", "a%TEMP%", "a\"b", "a\nb", "a&b" })
+        MustReject(invalid);
+}
+finally
+{
+    File.Delete(serverPath);
+    Directory.Delete(sftpBin);
+}
+Console.WriteLine("PASS Windows SFTP executable and directory validation");
 return 0;

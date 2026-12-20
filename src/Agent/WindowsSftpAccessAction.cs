@@ -75,17 +75,18 @@ internal static class WindowsSftpAccessAction
         var marker = Path.Combine(identityRoot, sftp.LoginName + ".sftp");
         if (sftp.Enabled)
         {
+            var command = BuildSftpCommand(sshdExe, documentRoot);
             EnsureEscUser(sftp.LoginName, marker, siteId);
             ApplyDocumentAcl(contentRoot, sftp.LoginName, enabled: true);
             var keyFile = WriteAuthorizedKey(keyRoot, sftp.LoginName, sftp.SshPublicKey!);
-            UpdateSshdConfig(configPath, sshdExe, sftp.LoginName, siteRoot, documentRoot, keyFile, enabled: true);
+            UpdateSshdConfig(configPath, sshdExe, sftp.LoginName, siteRoot, command, keyFile);
             SetUserEnabled(sftp.LoginName, true);
         }
         else
         {
             if (File.Exists(marker))
             {
-                UpdateSshdConfig(configPath, sshdExe, sftp.LoginName, siteRoot, documentRoot, Path.Combine(keyRoot, sftp.LoginName), enabled: false);
+                UpdateSshdConfig(configPath, sshdExe, sftp.LoginName, siteRoot, null, null);
                 var keyFile = Path.Combine(keyRoot, sftp.LoginName);
                 if (File.Exists(keyFile) && (File.GetAttributes(keyFile) & FileAttributes.ReparsePoint) == 0) File.Delete(keyFile);
                 ApplyDocumentAcl(contentRoot, sftp.LoginName, enabled: false);
@@ -177,24 +178,41 @@ internal static class WindowsSftpAccessAction
         directory.SetAccessControl(acl);
     }
 
-    private static void UpdateSshdConfig(string configPath, string sshdExe, string login, string siteRoot, string documentRoot, string keyFile, bool enabled)
+    // Windows OpenSSH can launch internal-sftp via cmd without the service PATH.
+    // Resolve the companion binary before provisioning an account or granting ACLs.
+    internal static string BuildSftpCommand(string sshdExe, string documentRoot)
+    {
+        var server = Path.Combine(Path.GetDirectoryName(sshdExe)!, "sftp-server.exe");
+        if (!Path.IsPathFullyQualified(server) || !File.Exists(server) ||
+            (File.GetAttributes(server) & FileAttributes.ReparsePoint) != 0 ||
+            server.Any(c => char.IsControl(c) || "\"%&|<>^!".Contains(c)))
+            throw new InvalidOperationException("Missing or unsafe SFTP server executable.");
+
+        foreach (var segment in documentRoot.Split('/'))
+            if (segment is "" or "." or ".." || segment.Any(c => !char.IsLetterOrDigit(c) && !"._- ".Contains(c)))
+                throw new InvalidOperationException("Invalid SFTP start directory.");
+        return $"\"{server.Replace('\\', '/')}\" -d \"/{documentRoot}\"";
+    }
+
+    private static void UpdateSshdConfig(string configPath, string sshdExe, string login, string siteRoot, string? command, string? keyFile)
     {
         var original = File.ReadAllText(configPath);
         var begin = "# BEGIN ESC-HOSTING-SFTP " + login;
         var end = "# END ESC-HOSTING-SFTP " + login;
         var stripped = RemoveManagedBlock(original, begin, end).TrimEnd() + Environment.NewLine;
-        if (enabled)
+        if (command is not null && keyFile is not null)
         {
             var chroot = siteRoot.Replace('\\', '/');
             var key = keyFile.Replace('\\', '/');
-            var start = "/" + documentRoot.Replace('\\', '/').Trim('/');
             stripped += $@"{begin}
 Match User {login}
     AuthenticationMethods publickey
     PasswordAuthentication no
     PubkeyAuthentication yes
     ChrootDirectory ""{chroot}""
-    ForceCommand internal-sftp -d ""{start}""
+    ForceCommand {command}
+    DisableForwarding yes
+    PermitTTY no
     AuthorizedKeysFile ""{key}""
     AllowTcpForwarding no
     X11Forwarding no
