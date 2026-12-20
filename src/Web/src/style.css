@@ -43,4 +43,3 @@ li { margin: 8px 0; line-height: 1.5; }
   .fields { grid-template-columns: 1fr; }
   .actions button { flex: 1 1 100%; }
 }
-.job-detail { background: #f1f5fa; padding: 12px 16px; margin-top: 8px; border-radius: 8px; overflow-wrap: anywhere; }
