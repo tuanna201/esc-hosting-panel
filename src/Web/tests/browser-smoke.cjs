@@ -21,7 +21,7 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
    else if(path.endsWith('/auth/me'))data={id:'demo',role:'Admin',tenants:['demo'],signInOnly:false};
    else if(path.endsWith('/website-servers'))data=[{serverId:'win2016-lab',enabled:true}];
    else if(path.endsWith('/subscriptions'))data=[{subscriptionId:'sub1',planCode:'Basic',displayName:'Demo',status:'active'}];
-   else if(path.endsWith('/usage'))data={planName:'Basic',websiteCount:2,diskBytes:1048576,diskQuotaMb:100,bandwidthMonthBytes:2097152,bandwidthQuotaMbMonth:500,measuredUtc:now};
+   else if(path.endsWith('/usage'))data={planName:'Basic',websiteCount:2,diskBytes:61,diskQuotaMb:100,bandwidthMonthBytes:1206,bandwidthQuotaMbMonth:500,measuredUtc:now};
    else if(path.endsWith('/files')&&req.method()==='POST'){
     assert.equal(req.postDataJSON().kind,'list');
     assert.equal(req.postDataJSON().relativePath,'.');
@@ -85,8 +85,9 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   await tool('ssl');
   await cards.getByText('automatic',{exact:true}).waitFor();
   await tool('stats');
-  await cards.locator('select').selectOption('sub1');
-  await cards.getByText(/2.0 . 500 MB/).waitFor();
+  await cards.getByText('61 B / 100 MB').waitFor();
+  await cards.getByText('1206 B / 500 MB').waitFor();
+  assert.equal(await cards.locator('select').inputValue(),'sub1');
   assert.equal(await cards.locator('[data-tool=dns],[data-tool=mail],[data-tool=wp]').count(),0);
   await tool('files');
   await p.getByRole('button',{name:'Document Root',exact:true}).click();
