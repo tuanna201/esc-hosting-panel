@@ -139,14 +139,14 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeIis = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
             var executeWebsiteOps = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY";
             var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
-            var executeFileManager = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY";
+            var executeFileManager = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY");
             var executeDatabases = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY");
             var executeBackup = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY");
             var executeRestore = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY");
             var executeRetentionProof = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION_VERIFY") == "DISPOSABLE_VM_ONLY";
             var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
             var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
-            var collectUsage = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_USAGE") == "DISPOSABLE_VM_ONLY";
+            var collectUsage = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_USAGE") == "DISPOSABLE_VM_ONLY";
             var executeFsrm = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM") == "DISPOSABLE_VM_ONLY";
             var executeGithubDeploy = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_GITHUB_DEPLOY") == "DISPOSABLE_VM_ONLY";
             var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
@@ -175,12 +175,6 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                         logger.LogInformation("FSRM hard quotas reconciled: {Configured}; failed: {Failed}",fsrm.Configured,fsrm.Failed);
                         nextFsrmUtc=DateTime.UtcNow.AddMinutes(5);
                     }
-                    if(collectUsage && DateTime.UtcNow>=nextUsageUtc)
-                    {
-                        var usage=await client.PublishWebsiteUsageAsync(privateRoot!,token);
-                        logger.LogInformation("Website quota usage reported: {Reported}; failed: {Failed}",usage.Reported,usage.Failed);
-                        nextUsageUtc=DateTime.UtcNow.AddMinutes(5);
-                    }
                     if (executeIis || claimWithoutExecution)
                     {
                         var result = executeIis ? await client.ProvisionOnceAsync(privateRoot!, token) : await client.CheckOnceAsync(token);
@@ -190,11 +184,6 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var operation = await client.RunWebsiteOperationOnceAsync(privateRoot!, token);
                         logger.LogInformation("Lab website operation result: {Result}", operation);
-                    }
-                    if (executeFileManager)
-                    {
-                        var files = await client.RunFileOperationOnceAsync(privateRoot!, token);
-                        logger.LogInformation("Lab File Manager result: {Result}", files);
                     }
                     if (executeGithubDeploy)
                     {
@@ -235,6 +224,17 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var ssl = await client.RunAcmeStagingOnceAsync(privateRoot!, acmeEmail!, acmeKeyFile!, token);
                         logger.LogInformation("ACME staging result: {Result}", ssl);
+                    }
+                    if (executeFileManager)
+                    {
+                        var files = await client.RunFileOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("File Manager result: {Result}", files);
+                    }
+                    if(collectUsage && DateTime.UtcNow>=nextUsageUtc)
+                    {
+                        var usage=await client.PublishWebsiteUsageAsync(privateRoot!,token);
+                        logger.LogInformation("Website quota usage reported: {Reported}; failed: {Failed}",usage.Reported,usage.Failed);
+                        nextUsageUtc=DateTime.UtcNow.AddMinutes(5);
                     }
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }

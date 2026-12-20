@@ -1937,7 +1937,7 @@ if (agentMtls)
         if (identity is null) return Results.Unauthorized();
         var lease = await fileOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
         return lease is null ? Results.NoContent() : Results.Ok(new {
-            lease.OperationId, lease.LeaseToken, lease.SiteId, lease.Kind, lease.RelativePath, lease.DestinationPath,
+            lease.OperationId, lease.LeaseToken, lease.SiteId, lease.SubscriptionId, lease.StorageLayoutVersion, lease.Kind, lease.RelativePath, lease.DestinationPath,
             contentBase64 = lease.ContentPayload is null ? null : Convert.ToBase64String(lease.ContentPayload),
             lease.DocumentRoot, lease.ExpiresUtc
         });

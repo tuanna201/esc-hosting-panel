@@ -11,8 +11,9 @@ internal static class ManagedFileAction
     internal static async Task<Result> ExecuteAsync(Guid siteId, string privateRoot, string documentRoot, string kind,
         string relativePath, string? destinationPath, byte[]? content, CancellationToken token)
     {
-        if (Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
-            throw new InvalidOperationException("Disposable VM acknowledgement required.");
+        AgentExecutionPolicy.Require("ESC_IIS_LAB_CONFIRM", "File Manager");
+        if (relativePath == "." && kind != "list" || destinationPath == ".")
+            throw new ArgumentException("Document root is list-only.");
         if (siteId == Guid.Empty || kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename"))
             throw new ArgumentException("Unsupported file operation.");
 
