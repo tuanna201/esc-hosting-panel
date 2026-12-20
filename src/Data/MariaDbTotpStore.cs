@@ -64,7 +64,8 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
 
     // Login consumes a TOTP counter and creates its session in the same transaction.
     // An enabled enrollment is never bypassed when the encryption key is unavailable.
-    public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default, string? recoveryCode = null, bool requireMfa = false)
+    public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default, string? recoveryCode = null, bool requireMfa = false,
+        BrowserMfa? browser = null, string? proof = null, Action<long, DateTime>? verified = null)
     {
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
@@ -72,7 +73,10 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
         if (!await LockAccountAsync(conn, tx, accountId, token)) return false;
         var row = await ReadAsync(conn, tx, accountId, token);
         if (requireMfa && row?.Enabled != true) return false;
-        if (row?.Enabled == true)
+        long? verifiedCounter = null;
+        var remembered = requireMfa && row?.Enabled == true && string.IsNullOrEmpty(code)
+            && string.IsNullOrEmpty(recoveryCode) && browser?.Matches(accountId, proof, row.LastCounter, row.CreatedUtc) == true;
+        if (row?.Enabled == true && !remembered)
         {
             if (!string.IsNullOrEmpty(recoveryCode))
             {
@@ -82,6 +86,7 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
             {
             var counter = Match(accountId, row, code);
             if (counter is null) return false;
+            verifiedCounter = counter;
             await using var consume = conn.CreateCommand();
             consume.Transaction = tx;
             consume.CommandText = "UPDATE account_totp SET last_counter=@counter WHERE account_id=@account AND enabled=1 AND last_counter<@counter";
@@ -98,6 +103,11 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
         cmd.Parameters.AddWithValue("@expires", issued.ExpiresUtc);
         if (await cmd.ExecuteNonQueryAsync(token) != 1) return false;
         await tx.CommitAsync(token);
+        if (!remembered && browser is not null)
+        {
+            browser.Forget(accountId);
+            if (verifiedCounter.HasValue) verified?.Invoke(verifiedCounter.Value, row!.CreatedUtc);
+        }
         return true;
     }
 

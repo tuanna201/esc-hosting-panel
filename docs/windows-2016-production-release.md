@@ -83,3 +83,20 @@ production operation endpoints have passed a disposable site acceptance test.
 4. Install on the approved pilot with test data. Verify API health, Agent identity, IIS/SQL reachability, firewall access and backup/restore. Expand to real data only after the approved pilot meets the release criteria.
 5. If health, permissions, data integrity or access checks fail, stop the rollout and pause new work on the affected pilot. Roll back the package and configuration together. If schema changes prevent an in-place downgrade, restore the matching database backup using the agreed recovery procedure and reconcile writes made after the backup.
 6. Verify the restored version, API and Agent health, site traffic, database access and audited recovery before reopening the target.
+
+### Existing administrator with no enrollment
+
+From a private elevated console on the Windows host run the new Panel.AdminBootstrap
+with `--enroll-existing <protected-folder> <username>`. Enter the current password,
+enroll the displayed key locally and confirm with one fresh code. This mode requires
+an active administrator without TOTP or recovery records. It revokes existing
+sessions on successful registration and leaves the password unchanged. Store the
+single-use recovery codes privately, close the console and wait for a fresh code.
+
+On HTTPS a verified TOTP login can opt into remembering that browser for ten
+minutes. Password verification is always required. This proof is bound to the
+account, enrollment and accepted counter and kept in the IIS worker's memory
+using a digest of a secure HttpOnly cookie. New OTP logins, explicit forget and
+worker restarts revoke it. Regular logout ends the session but retains browser
+trust until expiry. Use the forget-and-sign-out button on the account page
+to revoke early. Expiry affects new logins, not existing sessions.

@@ -9,6 +9,8 @@ if (Console.IsInputRedirected || Console.IsOutputRedirected || Console.IsErrorRe
     Console.Error.WriteLine("Run in an interactive console on the VM. This setup displays MFA secrets.");
     return 64;
 }
+var existing = args is ["--enroll-existing", _, _];
+if (existing) args = args[1..];
 if (args is not [var folder, var username] || !Path.IsPathFullyQualified(folder) ||
     username.Length is < 3 or > 64 ||
     !username.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '_' or '-'))
@@ -30,21 +32,36 @@ try
     CryptographicOperations.ZeroMemory(key);
     await using var conn = MariaDbConnections.Create(connFile);
     await conn.OpenAsync();
-    if (await HasAdministratorAsync(conn))
+    string? passwordHash = null;
+    string? currentPassword = null;
+    VerifiedAccount? account = null;
+    if (existing)
     {
-        Console.Error.WriteLine("The production database already has an administrator.");
-        return 1;
+        if (!await new MariaDbLoginLimiter(connFile).TryReserveAsync(username, default)) return 1;
+        currentPassword = ReadPassword("Current administrator password: ");
+        account = await new MariaDbAccountStore(connFile).VerifyAsync(username, currentPassword);
+        if (account?.Role != PanelRole.Admin)
+        {
+            Console.Error.WriteLine("Administrator verification failed.");
+            return 1;
+        }
     }
-
-    var password = ReadPassword("New administrator password: ");
-    var confirmation = ReadPassword("Re-enter the password: ");
-    if (password != confirmation)
+    else
     {
-        Console.Error.WriteLine("The password confirmation did not match.");
-        return 1;
+        if (await HasAdministratorAsync(conn))
+        {
+            Console.Error.WriteLine("The production database already has an administrator.");
+            return 1;
+        }
+        var password = ReadPassword("New administrator password: ");
+        var confirmation = ReadPassword("Re-enter the password: ");
+        if (password != confirmation)
+        {
+            Console.Error.WriteLine("The password confirmation did not match.");
+            return 1;
+        }
+        passwordHash = new PasswordCredentials().Hash(password);
     }
-
-    var passwordHash = new PasswordCredentials().Hash(password);
     var secret = TotpAuthenticator.CreateSecret();
     try
     {
@@ -66,15 +83,32 @@ try
         var issuedCodes = new List<string>(10);
         try
         {
-            if (await HasAdministratorAsync(conn))
+            if (!existing && await HasAdministratorAsync(conn))
                 throw new InvalidOperationException("The production database already has an administrator.");
 
-            var id = Guid.NewGuid().ToString("D");
+            var id = (account?.Id ?? Guid.NewGuid()).ToString("D");
             await using var transaction = await conn.BeginTransactionAsync();
+            if (existing)
+            {
+                await using var check = conn.CreateCommand();
+                check.Transaction = transaction;
+                check.CommandText = """
+                    SELECT password_hash FROM panel_accounts a WHERE a.account_id=@id AND enabled=1 AND role_name='Admin'
+                    AND NOT EXISTS (SELECT 1 FROM account_totp t WHERE t.account_id=a.account_id)
+                    AND NOT EXISTS (SELECT 1 FROM account_recovery_codes r WHERE r.account_id=a.account_id)
+                    FOR UPDATE
+                    """;
+                check.Parameters.AddWithValue("@id", id);
+                if (await check.ExecuteScalarAsync() is not string hash ||
+                    new PasswordCredentials().Verify(hash, currentPassword) == Microsoft.AspNetCore.Identity.PasswordVerificationResult.Failed)
+                    throw new InvalidOperationException("Account changed or MFA already configured.");
+                await WriteAsync(conn, transaction, "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@account AND revoked_utc IS NULL", ("@account", id));
+            }
+            else
             await WriteAsync(conn, transaction, """
                 INSERT INTO panel_accounts(account_id,username,password_hash,role_name,enabled,created_utc)
                 VALUES(@account,@user,@hash,'Admin',1,UTC_TIMESTAMP(6))
-                """, ("@account", id), ("@user", username), ("@hash", passwordHash));
+                """, ("@account", id), ("@user", username), ("@hash", passwordHash!));
             await WriteAsync(conn, transaction, """
                 INSERT INTO account_totp(account_id,encrypted_secret,key_version,enabled,last_counter,created_utc)
                 VALUES(@account,@secret,1,1,@counter,UTC_TIMESTAMP(6))
@@ -91,8 +125,8 @@ try
             }
             await WriteAsync(conn, transaction, """
                 INSERT INTO audit_events(event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id)
-                VALUES(@event,UTC_TIMESTAMP(6),'local-bootstrap','account.create-mfa',@account,'success',@correlation)
-                """, ("@event", Guid.NewGuid().ToString("D")), ("@account", id), ("@correlation", Guid.NewGuid().ToString("D")));
+                VALUES(@event,UTC_TIMESTAMP(6),'local-bootstrap',@action,@account,'success',@correlation)
+                """, ("@action", existing ? "account.enroll-mfa" : "account.create-mfa"), ("@event", Guid.NewGuid().ToString("D")), ("@account", id), ("@correlation", Guid.NewGuid().ToString("D")));
             await transaction.CommitAsync();
         }
         finally
@@ -102,7 +136,7 @@ try
             await release.ExecuteScalarAsync();
         }
 
-        Console.WriteLine("Administrator created with MFA. Save these single-use recovery codes now.");
+        Console.WriteLine("Administrator MFA enabled. Save these single-use recovery codes now.");
         foreach (var recovery in issuedCodes) Console.WriteLine(recovery);
     }
     finally { CryptographicOperations.ZeroMemory(secret); }

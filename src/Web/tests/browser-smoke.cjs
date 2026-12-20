@@ -16,7 +16,7 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   let pending=0,required=false;const now=new Date().toISOString(), future=new Date(Date.now()+60*86400000).toISOString();
   await p.route('**/api/**',async route=>{
    const req=route.request(), path=new URL(req.url()).pathname;requests.push([req.method(),path]);let data=[];
-   if(path==='/api/v1/health')data={status:'ok',version:'1.0.0-rc.1',mfaRequired:required,signInOnly:false};
+   if(path==='/api/v1/health')data={status:'ok',browserMfaMinutes:10,version:'1.0.0-rc.1',mfaRequired:required,signInOnly:false};
    else if(path.endsWith('/auth/login'))data={accessToken:'lab-mock-token'};
    else if(path.endsWith('/auth/me'))data={id:'demo',role:'Admin',tenants:['demo'],signInOnly:false};
    else if(path.endsWith('/website-servers'))data=[{serverId:'win2016-lab',enabled:true}];
@@ -44,6 +44,7 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   assert.equal(await p.locator('input[autocomplete="one-time-code"]').count(),0);
   await p.getByText('Dùng mã xác thực (nếu đã đăng ký MFA)').click();
   assert.equal(await p.locator('input[autocomplete="one-time-code"]').count(),1);
+  assert.equal(await p.getByText(/Tạm ngưng hỏi mã MFA/).count(),1);
   await p.getByText('Dùng mã xác thực (nếu đã đăng ký MFA)').click();
   await p.locator('input[autocomplete=username]').fill('demo');
   await p.locator('input[autocomplete=current-password]').fill('mock');

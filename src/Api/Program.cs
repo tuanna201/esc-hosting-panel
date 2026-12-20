@@ -363,6 +363,7 @@ if (agentMtls)
     });
 }
 var app = builder.Build();
+var browserMfa = new BrowserMfa(TimeProvider.System);
 // The public IIS deployment serves the compiled Panel SPA from wwwroot.  API
 // routes remain explicit below; this only handles static assets and client-side
 // navigation after a successful production sign-in deployment.
@@ -392,7 +393,7 @@ app.Use(async (context, next) =>
             context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
         {
             context.Response.Headers.CacheControl = "no-store";
-            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin }, context.RequestAborted);
+            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin, browserMfaMinutes = 10 }, context.RequestAborted);
             return;
         }
         var allowedSignIn = PublicPanelSignIn.Allows(signInHost!, context.Request.IsHttps,
@@ -500,13 +501,31 @@ if (accountAuthentication)
             return Results.Unauthorized();
         }
         var issued = tokens!.IssueSession(account.Id, TimeSpan.FromMinutes(10));
-        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode, requireMfa: productionSignIn))
+        var trustedHost = productionSignIn && context.Request.IsHttps;
+        var proof = trustedHost ? context.Request.Cookies[BrowserMfa.Cookie] : null;
+        long? counter = null;
+        DateTime enrollment = default;
+        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode, requireMfa: productionSignIn,
+            browser: trustedHost ? browserMfa : null, proof: proof,
+            verified: (step, created) => { counter = step; enrollment = created; }))
         {
             await LogDecision(account.Id.ToString("D"), "auth.login", "denied", token);
             return Results.Unauthorized();
         }
         await LogDecision(account.Id.ToString("D"), "auth.login", "success", token);
-        return Results.Ok(new { accessToken = issued.AccessToken, expiresIn = 600 });
+        DateTimeOffset? rememberedUntil = null;
+        if (trustedHost && request.RememberBrowser && counter.HasValue &&
+            string.Equals(context.Request.Headers.Origin.ToString(), "https://" + signInHost, StringComparison.OrdinalIgnoreCase))
+        {
+            await LogDecision(account.Id.ToString("D"), "auth.browser.remember", "success", token);
+            var grant = browserMfa.Remember(account.Id, counter.Value, enrollment);
+            rememberedUntil = grant.End;
+            context.Response.Cookies.Append(BrowserMfa.Cookie, grant.Value, new CookieOptions {
+                Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict, MaxAge = BrowserMfa.Lifetime });
+        }
+        else if (trustedHost && proof is not null && string.IsNullOrEmpty(request.TotpCode) && string.IsNullOrEmpty(request.RecoveryCode))
+            await LogDecision(account.Id.ToString("D"), "auth.browser.use", "success", token);
+        return Results.Ok(new { accessToken = issued.AccessToken, expiresIn = 600, rememberedUntil });
     }).RequireRateLimiting("local-login");
     // Enrollment is explicitly opt-in and restricted to the existing local lab boundary.
     if (totpProtector is not null)
@@ -1666,6 +1685,12 @@ if (accountAuthentication)
     {
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
+        if (productionSignIn && context.Request.Headers["X-ESC-Forget-Browser"] == "1")
+        {
+            browserMfa.Forget(session.AccountId);
+            context.Response.Cookies.Delete(BrowserMfa.Cookie, new CookieOptions { Path="/", Secure=true, HttpOnly=true, SameSite=SameSiteMode.Strict });
+            await LogDecision(session.AccountId.ToString("D"), "auth.browser.forget", "success", token);
+        }
         await sessions!.RevokeAsync(session.AccountId, session.SessionId, token);
         await LogDecision(session.AccountId.ToString("D"), "auth.logout", "success", token);
         return Results.NoContent();
@@ -2189,7 +2214,7 @@ public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultB
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
-public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null);
+public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null, bool RememberBrowser = false);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
 public record AgentGithubDeployCompletion(Guid LeaseToken,bool Success,string? CommitSha,string? ErrorCode);
 public record GithubDeploymentRequest(string? Owner,string? Repository,string? Branch,bool Enabled,bool RotateTrigger);
