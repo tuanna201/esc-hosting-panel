@@ -1,4 +1,6 @@
 const messages={
+ 'restore-staging-failed':['Không chuẩn bị được dữ liệu khôi phục. Kiểm tra dung lượng trống, quyền thư mục và nhật ký Agent trước khi thử lại.','Restore preparation failed. Check free space, folder permissions and Agent logs before retrying.'],
+ 'file-operation-failed':['Agent không xử lý được yêu cầu tệp. Kiểm tra thư mục gốc IIS và quyền truy cập của Agent.','File operation failed. Check the IIS document root and Agent permissions.'],
  login:['Không đăng nhập được. Kiểm tra tên đăng nhập, mật khẩu và mã xác thực nếu đã bật MFA. Nếu vừa thử nhiều lần, hãy đợi vài phút.','Sign-in failed. Check your username, password and MFA code if enabled. If you tried several times, wait a few minutes.'],
  recovery:['Không đăng nhập được. Kiểm tra tài khoản, mật khẩu và mã khôi phục chưa sử dụng.','Sign-in failed. Check your username, password and an unused recovery code.'],
  mfa:['Không xác minh được tài khoản. Kiểm tra mật khẩu, mã xác thực mới và đăng nhập lại nếu cần.','Verification failed. Check the password, use a fresh code and sign in again if needed.'],

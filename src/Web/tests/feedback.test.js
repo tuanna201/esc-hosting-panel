@@ -15,3 +15,15 @@ test('HTTP and business failures are actionable and unknown details stay private
  assert.doesNotMatch(explain('private details','vi'),/private/);
  assert.equal(stateLabel('succeeded','vi'),'Hoàn tất');
 });
+import {usageAmount} from '../src/usageAmount.js';
+test('Usage distinguishes missing, zero and small measurements',()=>{
+ const measured='2026-12-20T06:18:03Z';
+ assert.equal(usageAmount(0,null),'—');
+ assert.equal(usageAmount(0,measured),'0 B');
+ assert.equal(usageAmount(1206,measured),'1206 B');
+ assert.equal(usageAmount(2097152,measured),'2.0 MB');
+});
+test('File and restore failures identify the affected operation',()=>{
+ assert.match(explain('restore-staging-failed','vi'),/khôi phục/);
+ assert.match(explain('file-operation-failed','en'),/IIS/);
+});

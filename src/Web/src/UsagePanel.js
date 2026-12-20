@@ -1,3 +1,4 @@
+import {usageAmount} from './usageAmount.js';
 import {explain} from './feedback.js';
 import {ref,watch} from 'vue';
 export default {
@@ -19,11 +20,7 @@ export default {
     if(!c.signal.aborted)usage.value=data;
    }catch(e){if(!c.signal.aborted)error.value=explain(e,props.lang);}
   },{immediate:true});
-  function amount(bytes){
-   if(!usage.value?.measuredUtc || bytes==null)return '—';
-   return bytes<1048576 ? bytes+' B' : (bytes/1048576).toFixed(1)+' MB';
-  }
-  return {selected,usage,error,amount};
+  return {selected,usage,error,usageAmount};
  },
  template:`<div><label>{{lang==='vi'?'Thống kê toàn gói đăng ký (gồm mọi website trong gói)':'Subscription totals across all websites'}}
  <select v-model="selected"><option value="">—</option><option v-for="s in subscriptions" :key="s.subscriptionId" :value="s.subscriptionId">{{s.displayName}} · {{s.planCode}} · {{s.serverId}}</option></select></label>
@@ -31,6 +28,6 @@ export default {
  <p v-if="error" role="alert">{{error}}</p>
  <div v-if="usage"><p>{{usage.planName}} · {{usage.websiteCount}} websites · {{usage.measuredUtc||'—'}}</p>
  <div v-for="[label,bytes,max] in [['Disk',usage.diskBytes,usage.diskQuotaMb],[lang==='vi'?'Lưu lượng tháng':'Monthly traffic',usage.bandwidthMonthBytes,usage.bandwidthQuotaMbMonth]]" :key="label">
- {{label}} · {{amount(bytes)}} / {{max}} MB
+ {{label}} · {{usageAmount(bytes,usage.measuredUtc)}} / {{max}} MB
  <progress v-if="usage.measuredUtc&&max>0" :aria-label="label" :max="max" :value="bytes/1048576"></progress></div></div></div>`
 };
