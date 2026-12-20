@@ -279,6 +279,7 @@ internal static class RestoreExecutionAction
             await DropSqlDatabaseIfExistsAsync(conn,stageName,token);
             try
             {
+                await AllowSqlStageReadAsync(conn, artifactPath, token);
                 await RestoreSqlStageAsync(conn,artifactPath,stageName,operationId,token);
                 await VerifySqlDatabaseAsync(conn,stageName,loginName,token);
             }
@@ -362,6 +363,28 @@ internal static class RestoreExecutionAction
         Task Commit(CancellationToken _){if(File.Exists(rollbackPath))File.Delete(rollbackPath);return Task.CompletedTask;}
         Task Cleanup(CancellationToken _){if(!applied&&File.Exists(rollbackPath))File.Delete(rollbackPath);return Task.CompletedTask;}
         return new(Apply,Rollback,Commit,Cleanup);
+    }
+
+    // Materialization creates a fresh file under the private restore cache. Its
+    // ACL does not inherit the source backup's SQL Server service permissions.
+    private static async Task AllowSqlStageReadAsync(SqlConnection conn, string path, CancellationToken token)
+    {
+        var file = new FileInfo(path);
+        if (!file.Exists || !file.Extension.Equals(".bak", StringComparison.OrdinalIgnoreCase) ||
+            (file.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException("Invalid SQL staging file.");
+
+        await using var command = conn.CreateCommand();
+        command.CommandText = "SELECT @@SERVICENAME";
+        var instance = await command.ExecuteScalarAsync(token) as string;
+        if (string.IsNullOrEmpty(instance) || instance.Any(c => c is '\\' or '/' || char.IsControl(c)))
+            throw new InvalidOperationException("Invalid SQL service name.");
+        var service = instance.Equals("MSSQLSERVER", StringComparison.OrdinalIgnoreCase)
+            ? "MSSQLSERVER" : "MSSQL$" + instance;
+        var sid = (SecurityIdentifier)new NTAccount("NT SERVICE", service).Translate(typeof(SecurityIdentifier));
+        var acl = file.GetAccessControl();
+        acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.Read, AccessControlType.Allow));
+        file.SetAccessControl(acl);
     }
 
     private static async Task RestoreSqlStageAsync(SqlConnection conn,string backupPath,string stageName,Guid operationId,CancellationToken token)
