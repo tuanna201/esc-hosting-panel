@@ -19,10 +19,9 @@ internal static class BackupExecutionAction
     internal static async Task<Result> CreateAsync(Guid backupId,Guid siteId,string privateRoot,string documentRoot,
         BackupStorageConfig storage,IReadOnlyList<BackupLeaseItem> items,CancellationToken token)
     {
-        if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP")!="DISPOSABLE_VM_ONLY")
-            throw new InvalidOperationException("Backup lab gate is disabled.");
+        AgentExecutionPolicy.Require("ESC_AGENT_LAB_BACKUP", "Backup execution");
         if(backupId==Guid.Empty||siteId==Guid.Empty||items is null||items.Count>101)throw new ArgumentException("Invalid backup plan.");
-        var backupRoot=RequiredSafeDirectory("ESC_AGENT_LAB_BACKUP_ROOT");
+        var backupRoot=RequiredSafeDirectory(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_BACKUP_ROOT","ESC_AGENT_LAB_BACKUP_ROOT"));
         var siteStorage=Path.Combine(backupRoot,siteId.ToString("N"));
         var setStorage=Path.Combine(siteStorage,backupId.ToString("N"));
         Directory.CreateDirectory(siteStorage);EnsureNoReparse(new DirectoryInfo(siteStorage));
@@ -181,8 +180,8 @@ internal static class BackupExecutionAction
 
     private static async Task BackupSqlServerAsync(string databaseName,string path,CancellationToken token)
     {
-        if(Environment.GetEnvironmentVariable("ESC_SQL_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY")throw new InvalidOperationException("SQL Server gate disabled.");
-        var connection=Environment.GetEnvironmentVariable("ESC_SQL_LAB_CONNECTION")??throw new InvalidOperationException("SQL Server connection missing.");
+        if(!AgentExecutionPolicy.Allows("ESC_SQL_LAB_CONFIRM"))throw new InvalidOperationException("SQL Server backup is not enabled.");
+        var connection=AgentExecutionPolicy.Value("ESC_AGENT_PRODUCTION_SQL_CONNECTION","ESC_SQL_LAB_CONNECTION")??throw new InvalidOperationException("SQL Server connection missing.");
         var builder=new SqlConnectionStringBuilder(connection);
         if(!(builder.DataSource.Equals("localhost",StringComparison.OrdinalIgnoreCase)||builder.DataSource.StartsWith("localhost\\",StringComparison.OrdinalIgnoreCase)||builder.DataSource=="127.0.0.1"))
             throw new InvalidOperationException("SQL Server backup must be local.");
@@ -196,11 +195,11 @@ internal static class BackupExecutionAction
 
     private static async Task BackupMySqlAsync(string engine,string databaseName,string path,string setStorage,CancellationToken token)
     {
-        if(Environment.GetEnvironmentVariable("ESC_MYSQL_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY")throw new InvalidOperationException("MySQL gate disabled.");
-        var connection=Environment.GetEnvironmentVariable("ESC_MYSQL_LAB_CONNECTION")??throw new InvalidOperationException("MySQL connection missing.");
+        if(!AgentExecutionPolicy.Allows("ESC_MYSQL_LAB_CONFIRM"))throw new InvalidOperationException("MySQL backup is not enabled.");
+        var connection=AgentExecutionPolicy.Value("ESC_AGENT_PRODUCTION_MYSQL_CONNECTION","ESC_MYSQL_LAB_CONNECTION")??throw new InvalidOperationException("MySQL connection missing.");
         var builder=new MySqlConnectionStringBuilder(connection);
         if(!(builder.Server=="127.0.0.1"||builder.Server.Equals("localhost",StringComparison.OrdinalIgnoreCase)))throw new InvalidOperationException("MySQL backup must be local.");
-        var exeVariable=engine=="mariadb"?"ESC_MARIADB_LAB_DUMP_EXE":"ESC_MYSQL_LAB_DUMP_EXE";
+        var exeVariable=engine=="mariadb"?AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_MARIADB_DUMP_EXE","ESC_MARIADB_LAB_DUMP_EXE"):AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_MYSQL_DUMP_EXE","ESC_MYSQL_LAB_DUMP_EXE");
         var exe=RequiredSafeFile(exeVariable);
         var optionPath=Path.Combine(setStorage,".dump-"+Guid.NewGuid().ToString("N")+".cnf");
         try

@@ -14,7 +14,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
 {
     private readonly HttpClient http;
     private readonly bool telemetryOnly;
-    public LocalLabAgentClient(X509Certificate2 clientCertificate, X509Certificate2 trustedRoot, Uri? remoteQaEndpoint = null, bool allowRemoteExecution = false)
+    public LocalLabAgentClient(X509Certificate2 clientCertificate, X509Certificate2 trustedRoot, Uri? remoteQaEndpoint = null, bool allowRemoteExecution = false, bool requireOnlineRevocation = false)
     {
         ArgumentNullException.ThrowIfNull(clientCertificate); ArgumentNullException.ThrowIfNull(trustedRoot);
         var rootConstraints = trustedRoot.Extensions.OfType<X509BasicConstraintsExtension>().ToArray();
@@ -37,7 +37,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
             chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             chain.ChainPolicy.CustomTrustStore.Add(trustedRoot);
             chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
-            chain.ChainPolicy.RevocationMode = remoteQaEndpoint is not null ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
+            chain.ChainPolicy.RevocationMode = remoteQaEndpoint is not null || requireOnlineRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
             chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
             chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(5);
             chain.ChainPolicy.DisableCertificateDownloads = true;

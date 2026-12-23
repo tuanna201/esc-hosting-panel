@@ -4,12 +4,26 @@ Use this checklist to approve a Windows Server 2016 release. Record the operator
 
 ## Release evidence
 
+Current gate (15 December 2026): the public IIS site is the sign-in pilot, not the
+full management panel. The production Agent transport branch is telemetry-only.
+Its IIS, SQL Server, backup and restore executors still require disposable-VM
+settings internally, so those jobs must not be claimed in production. Do not
+enable `ESC_PANEL_PRODUCTION_ADMIN` or route real customer work to this branch
+until the executors and matching API endpoints have been ported and the complete
+Windows Server 2016 pilot passes. On 15 December 2026, ESC installed the
+dedicated standalone Agent CA on `WIN-DQCOBRLHMSQ`. Its CRL and issuing
+certificate are served only to loopback clients on TCP 18577. A disposable
+client certificate passed online CDP validation, then was revoked and rejected
+after CRL publication; its private key and temporary request material were
+removed. Enroll a separate production Agent certificate only as part of the
+reviewed production service deployment.
+
 - Review the protected branch and the exact commit to release. Confirm Build/Core/Fleet results and review open Dependabot alerts with a GitHub account that can read repository security alerts.
 - Verify HTTPS for `panel.esc.vn` from the approved Agent network. Confirm the expected API health response and verify the server certificate, DNS records and chain.
 - Run enrollment, certificate rotation and revoked-certificate rejection with the production mTLS configuration in a test environment. Use disposable data and exercise backup and restore through the same deployment topology.
 - Verify the firewall service against a dedicated IIS address. From an external test peer, observe HTTP/HTTPS connectivity before blocking, while blocked and after removal. Check IPv4, IPv6, reboot persistence and uninterrupted RDP/API/Agent access. Preserve Windows and Group Policy rules.
 - Use an authorized website hostname to verify ACME issuance, IIS SNI, certificate renewal, and retention of the working binding when renewal fails.
-- Build a production MSI from the reviewed commit. On the ESC signing machine, sign the approved MSI with the ESC Code Signing certificate and RFC 3161 timestamp service. Verify the signer identity and timestamp, then record the SHA-256 of the signed MSI. Keep the signing key on the signing machine.
+- Record the SHA-256 of the reviewed deployment bundle and verify it on the target before installation. MSI packaging and code signing are deferred from this release scope.
 
 ## Public API handoff
 
@@ -25,7 +39,7 @@ Keep the Agent mTLS endpoint on its own restricted transport. Confirm certificat
 
 ## Same-host production target
 
-ESC selected `WIN-DQCOBRLHMSQ` for the production API and IIS site. Use a separate production service identity, deployment directory, listener and panel database on the selected server. The program serving public panel routes needs the production authentication configuration. Bind the production API upstream to loopback and cut IIS over to that upstream only after the signed artifact and isolated pilot have passed. Keep TCP 5000 assigned to the QA service during testing.
+ESC selected `WIN-DQCOBRLHMSQ` for the production API and IIS site. Use a separate production service identity, deployment directory, listener and panel database on the selected server. The program serving public panel routes needs the production authentication configuration. Bind the production API upstream to loopback and cut IIS over to that upstream only after the verified deployment bundle and isolated pilot have passed. Keep TCP 5000 assigned to the QA service during testing.
 
 A separate local listener or a restricted private interface must terminate the production Agent mTLS connection. Remove exposure of Agent endpoints on the public IIS site by design. Verify invalid and revoked Agent certificates are rejected, tenant and server identities remain bound to their jobs, and the public IIS request cannot reach Agent operations.
 
@@ -45,11 +59,44 @@ The initial administrator is enrolled from an interactive console on the VM usin
 
 Verify sign-in with an enrolled operator, rejection of accounts without MFA, session revocation, and denial of administrative and Agent routes over the public IIS binding. Keep the live health-only release available for rollback until the pilot passes.
 
+## Production Agent execution configuration
+
+The production Agent must run as `ESCPanelAgentProduction` with both
+`ESC_AGENT_PRODUCTION_SERVICE=1` and `ESC_AGENT_PRODUCTION_EXECUTION=1` set in
+its service environment. Execution is disabled if the second setting is absent.
+Use dedicated, Administrator/SYSTEM-protected values for
+`ESC_AGENT_PRODUCTION_PRIVATE_ROOT`, `ESC_AGENT_PRODUCTION_BACKUP_ROOT`,
+`ESC_AGENT_PRODUCTION_SQL_CONNECTION` and
+`ESC_AGENT_PRODUCTION_MYSQL_CONNECTION`. Database connections must remain
+loopback-only. When MySQL or MariaDB backup is enabled, configure the production
+dump and client executable paths separately from all lab settings.
+
+Do not enable the execution setting until the production API listener is
+configured with `ESC_PANEL_PRODUCTION_AGENT_MTLS=1` and its corresponding
+production operation endpoints have passed a disposable site acceptance test.
+
 ## Deployment and rollback
 
-1. Obtain deployment approval for the signed checksum, first target and change window. Record the approver and who can halt the rollout.
+1. Obtain deployment approval for the reviewed source commit, bundle checksum, first target and change window. Record the approver and who can halt the rollout.
 2. Before installing, back up the panel database, IIS configuration, website files and hosting databases. Record the service identities, Agent enrollment and protected configuration used by that target. Protect any recovery material containing private keys with ESC-approved access controls.
-3. Verify backup integrity and restore a disposable copy before scheduling the pilot. Retain the previous signed MSI and the matching database and configuration backups.
+3. Verify backup integrity and restore a disposable copy before scheduling the pilot. Retain the previous deployment bundle and the matching database and configuration backups.
 4. Install on the approved pilot with test data. Verify API health, Agent identity, IIS/SQL reachability, firewall access and backup/restore. Expand to real data only after the approved pilot meets the release criteria.
 5. If health, permissions, data integrity or access checks fail, stop the rollout and pause new work on the affected pilot. Roll back the package and configuration together. If schema changes prevent an in-place downgrade, restore the matching database backup using the agreed recovery procedure and reconcile writes made after the backup.
 6. Verify the restored version, API and Agent health, site traffic, database access and audited recovery before reopening the target.
+
+## Read-only admin acceptance on isolated IIS
+
+Use Python 3.10+ from a trusted workstation with the test CA installed. Verify
+the target DNS name before entering short-lived test JWTs at the hidden prompts
+(Admin then Customer, without the Bearer prefix). Use a small test dataset
+(responses under 4 MiB). Do not paste tokens in logs or command arguments.
+
+Run `python scripts/check_panel.py panel.example.test pilot` with the admin
+flag off. On an isolated acceptance instance configured for admin testing only,
+run the same command with `admin` instead of `pilot`. Repeat pilot after rollback.
+The check expects both sessions to identify their roles and mode, and requires
+HTTP 403 for anonymous and Customer access to server, account and host/service
+metrics lists. Only Admin in admin mode should receive JSON on those routes.
+All checked responses must forbid storage. Redirects are failures.
+Record mode and result. This does not approve writes, tenant isolation, Agent
+execution or enabling admin access on the public pilot.
