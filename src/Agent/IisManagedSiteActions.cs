@@ -11,7 +11,7 @@ internal static class IisManagedSiteActions
 {
     internal static void Execute(Guid siteId, string kind, string primaryHostname, IReadOnlyList<string> hostnames, int port, string privateRoot, string documentRoot)
     {
-        if (Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
+        if (!AgentExecutionPolicy.Allows("ESC_IIS_LAB_CONFIRM"))
             throw new InvalidOperationException("Disposable VM acknowledgement required.");
         if (kind is not ("start" or "stop" or "restart")) throw new ArgumentException("Unsupported website operation.");
         var expected = NormalizeHosts(primaryHostname, hostnames, port);
@@ -43,7 +43,7 @@ internal static class IisManagedSiteActions
 
     internal static void Remove(Guid siteId, string primaryHostname, IReadOnlyList<string> hostnames, int port, string privateRoot, string documentRoot)
     {
-        if (Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
+        if (!AgentExecutionPolicy.Allows("ESC_IIS_LAB_CONFIRM"))
             throw new InvalidOperationException("Disposable VM acknowledgement required.");
         var expected = NormalizeHosts(primaryHostname, hostnames, port);
         var name = IisPoolCreateStep.PoolName(siteId);

@@ -45,6 +45,53 @@ public sealed partial class MariaDbWindowsServerStore(string connectionString)
         return AccountStateResult.Success;
     }
 
+    // Remove only an unused registry mistake. A pinned Agent identity or any
+    // provisioning history must remain available for audit and reconciliation.
+    public async Task<AccountStateResult> DeleteUnusedAsync(Guid actor, Guid session, string? serverId, CancellationToken token = default)
+    {
+        if (!ValidId(serverId)) throw new ArgumentException("Invalid server ID.");
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actor, session, token)) return AccountStateResult.Forbidden;
+        await using (var check = conn.CreateCommand())
+        {
+            check.Transaction = tx;
+            check.CommandText = "SELECT enabled,agent_cert_sha256 FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";
+            check.Parameters.AddWithValue("@server", serverId);
+            await using var rows = await check.ExecuteReaderAsync(token);
+            if (!await rows.ReadAsync(token)) return AccountStateResult.NotFound;
+            if (rows.GetBoolean(0) || !rows.IsDBNull(1)) return AccountStateResult.Conflict;
+        }
+        foreach (var table in new[] { "provisioning_jobs", "hosting_websites", "hosting_subscriptions",
+            "server_runtime_catalog", "server_database_catalog", "server_backup_storage" })
+        {
+            await using var check = conn.CreateCommand();
+            check.Transaction = tx;
+            check.CommandText = $"SELECT 1 FROM {table} WHERE server_id=@server LIMIT 1 FOR UPDATE";
+            check.Parameters.AddWithValue("@server", serverId);
+            if (await check.ExecuteScalarAsync(token) is not null) return AccountStateResult.Conflict;
+        }
+        await using (var assignments = conn.CreateCommand())
+        {
+            assignments.Transaction = tx;
+            assignments.CommandText = "DELETE FROM tenant_servers WHERE server_id=@server";
+            assignments.Parameters.AddWithValue("@server", serverId);
+            await assignments.ExecuteNonQueryAsync(token);
+        }
+        await using (var remove = conn.CreateCommand())
+        {
+            remove.Transaction = tx;
+            remove.CommandText = "DELETE FROM hosting_servers WHERE server_id=@server AND enabled=0 AND agent_cert_sha256 IS NULL";
+            remove.Parameters.AddWithValue("@server", serverId);
+            try { if (await remove.ExecuteNonQueryAsync(token) != 1) return AccountStateResult.Conflict; }
+            catch (MySqlException ex) when (ex.Number == 1451) { return AccountStateResult.Conflict; }
+        }
+        await AuditAsync(conn, tx, actor, serverId!, "server.delete-unused", Guid.NewGuid(), token);
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
+    }
+
     public async Task<AccountStateResult> SetAssignmentAsync(Guid actor, Guid session, string tenantId, string serverId, bool assigned, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || !ValidId(serverId)) throw new ArgumentException("Invalid assignment.");

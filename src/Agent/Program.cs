@@ -136,7 +136,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var remoteExecution=Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_EXECUTION")=="DISPOSABLE_VM_ONLY";
             using var client = new LocalLabAgentClient(cert, root, remoteUri, remoteExecution, requireOnlineRevocation: production);
             if (production && !productionExecution) logger.LogWarning("Production Agent is telemetry-only; execution is disabled by configuration.");
-            var executeIis = laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
+            var executeIis = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY");
             var executeWebsiteOps = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY");
             var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
             var executeFileManager = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY");
@@ -147,7 +147,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
             var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
             var collectUsage = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_USAGE") == "DISPOSABLE_VM_ONLY";
-            var executeFsrm = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM") == "DISPOSABLE_VM_ONLY";
+            var executeFsrm = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM") == "DISPOSABLE_VM_ONLY";
             var executeGithubDeploy = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_GITHUB_DEPLOY") == "DISPOSABLE_VM_ONLY";
             var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
@@ -160,7 +160,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                 throw new InvalidOperationException("Private lab root required.");
             if (executeAcmeStaging && (string.IsNullOrWhiteSpace(acmeEmail) || string.IsNullOrWhiteSpace(acmeKeyFile) || !Path.IsPathFullyQualified(acmeKeyFile)))
                 throw new InvalidOperationException("ACME staging email and protected account key path are required.");
-            if (executeFsrm && Environment.GetEnvironmentVariable("ESC_FSRM_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
+            if (executeFsrm && !productionExecution && Environment.GetEnvironmentVariable("ESC_FSRM_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
                 throw new InvalidOperationException("FSRM disposable-VM acknowledgement is required.");
             var nextUsageUtc=DateTime.MinValue;
             var nextFsrmUtc=DateTime.MinValue;
@@ -168,7 +168,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             {
                 try
                 {
-                    await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()) { Processes = AdvancedHostMetrics.CollectProcesses(), Network = await AdvancedHostMetrics.CollectNetworkAsync(token) }, token);
+                    await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()) { Processes = AdvancedHostMetrics.CollectProcesses(), Network = await AdvancedHostMetrics.CollectNetworkAsync(token), DatabaseEngines = await DatabaseCapabilityProbe.CollectAsync(token) }, token);
                     if(executeFsrm && DateTime.UtcNow>=nextFsrmUtc)
                     {
                         var fsrm=await client.ReconcileFsrmAsync(privateRoot!,token);

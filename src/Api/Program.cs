@@ -1157,6 +1157,7 @@ if (accountAuthentication)
         catch (SubscriptionUnavailableException) { return Results.Conflict(new { code = "subscription_unavailable" }); }
         catch (SubscriptionQuotaExceededException) { return Results.Conflict(new { code = "website_quota_exceeded" }); }
         catch (SubscriptionServerConflictException) { return Results.Conflict(new { code = "subscription_server_conflict" }); }
+        catch (FtpPortUnavailableException) { return Results.Conflict(new { code = "ftp_port_unavailable" }); }
     });
     app.MapPost("/api/v1/tenants/{tenantId}/jobs", (string tenantId) =>
         Results.Conflict(new { code = "direct_provisioning_disabled", use = "/api/v1/tenants/{tenantId}/websites" }));
@@ -1462,6 +1463,23 @@ if (accountAuthentication)
         try { return ServerStateResponse(await websiteDatabases!.UpsertEngineAsync(session.AccountId, session.SessionId, serverId, request.Engine, request.Version, request.Enabled, token)); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapDelete("/api/v1/admin/servers/{serverId}/database-engines/{engine}", async (string serverId, string engine, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await websiteDatabases!.DeleteUnusedEngineAsync(session.AccountId, session.SessionId, serverId, engine, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "database_engine_in_use" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/admin/servers/{serverId}/runtimes", async (string serverId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -1551,6 +1569,23 @@ if (accountAuthentication)
                 AccountStateResult.Success => (IResult)Results.Json(new { serverId = request.ServerId, platform = "windows", enabled = false }, statusCode: StatusCodes.Status201Created),
                 AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
                 _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/admin/servers/{serverId}", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await windowsServers!.DeleteUnusedAsync(session.AccountId, session.SessionId, serverId, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "server_in_use" })
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }

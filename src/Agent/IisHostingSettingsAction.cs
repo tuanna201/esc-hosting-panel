@@ -11,7 +11,7 @@ internal static class IisHostingSettingsAction
     internal static void Apply(Guid siteId, string privateRoot, IReadOnlyList<string> hostnames, int port,
         string documentRoot, string runtimeKind, string? runtimeVersion, int cpuLimitPercent, int privateMemoryMb)
     {
-        if (Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
+        if (!AgentExecutionPolicy.Allows("ESC_IIS_LAB_CONFIRM"))
             throw new InvalidOperationException("Disposable VM acknowledgement required.");
         if (cpuLimitPercent is < 0 or > 100 || (privateMemoryMb != 0 && privateMemoryMb is < 128 or > 32768))
             throw new ArgumentException("Invalid application pool limits.");

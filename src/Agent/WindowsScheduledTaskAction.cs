@@ -46,7 +46,7 @@ internal static class WindowsScheduledTaskAction
     internal static void Apply(Guid siteId, string primaryHostname, int port, string privateRoot, string documentRoot,
         string runtimeKind, string? runtimeVersion, IReadOnlyList<TaskDefinition> tasks)
     {
-        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SCHEDULED_TASKS") != "DISPOSABLE_VM_ONLY")
+        if (!AgentExecutionPolicy.Allows("ESC_AGENT_LAB_SCHEDULED_TASKS"))
             throw new InvalidOperationException("Scheduled Task lab gate is disabled.");
         if (siteId == Guid.Empty || port is < 1 or > 65535 || tasks is null || tasks.Count > 100) throw new ArgumentException("Invalid scheduled task plan.");
 

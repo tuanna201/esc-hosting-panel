@@ -28,6 +28,19 @@ public sealed class MariaDbTelemetryStore(string connectionString)
         var written = await command.ExecuteNonQueryAsync(token) > 0;
         if(written && pin is not null)
         {
+            if (snapshot.DatabaseEngines is not null)
+                foreach (var engine in snapshot.DatabaseEngines)
+                {
+                    await using var capability=conn.CreateCommand();
+                    capability.Transaction=tx;
+                    capability.CommandText=@"INSERT INTO server_database_catalog(server_id,engine,engine_version,enabled,updated_utc)
+VALUES(@server,@engine,@version,1,UTC_TIMESTAMP(6))
+ON DUPLICATE KEY UPDATE server_id=server_id";
+                    capability.Parameters.AddWithValue("@server",serverId);
+                    capability.Parameters.AddWithValue("@engine",engine.Engine);
+                    capability.Parameters.AddWithValue("@version",engine.Version);
+                    await capability.ExecuteNonQueryAsync(token);
+                }
             await using var history=conn.CreateCommand();
             history.Transaction=tx;
             history.CommandText=@"INSERT INTO server_telemetry_history(server_id,bucket_utc,received_utc,snapshot_json)
@@ -67,6 +80,16 @@ ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc),snapshot_json=VALUES(s
         var serviceNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var service in telemetry.Services)
             if (service is null || service.Name is not ("W3SVC" or "WAS") || !serviceNames.Add(service.Name) || !allowedStates.Contains(service.State)) return false;
+        if (telemetry.DatabaseEngines is { } engines)
+        {
+            if (engines.Count > 3) return false;
+            var engineNames=new HashSet<string>(StringComparer.Ordinal);
+            foreach (var engine in engines)
+                if (engine is null || engine.Engine is not ("sqlserver" or "mysql" or "mariadb") ||
+                    !engineNames.Add(engine.Engine) || string.IsNullOrWhiteSpace(engine.Version) ||
+                    engine.Version.Length>32 || engine.Version.Any(c=>!(char.IsAsciiLetterOrDigit(c)||c is '.' or '-' or '_')))
+                    return false;
+        }
         var value = telemetry.Host;
         if (string.IsNullOrWhiteSpace(value.MachineName) || value.MachineName.Length>128 || value.MachineName.Any(char.IsControl) || value.Disks is null || value.Disks.Count>32) return false;
         if (value.CpuPercent is { } cpu && (double.IsNaN(cpu) || double.IsInfinity(cpu) || cpu<0 || cpu>100)) return false;

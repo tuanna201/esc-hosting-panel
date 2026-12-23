@@ -10,7 +10,7 @@ internal static class FsrmQuotaAction
     internal static async Task<FsrmApplyResult> EnsureHardQuotaAsync(string subscriptionRoot,int quotaMb,CancellationToken token)
     {
         if(!OperatingSystem.IsWindows()||quotaMb is <128 or >10_485_760)return new(false,"invalid","invalid-quota");
-        if(Environment.GetEnvironmentVariable("ESC_FSRM_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY")
+        if(!AgentExecutionPolicy.Allows("ESC_FSRM_LAB_CONFIRM"))
             return new(false,"disabled","fsrm-lab-gate");
         var root=Path.GetFullPath(subscriptionRoot);
         var info=new DirectoryInfo(root);

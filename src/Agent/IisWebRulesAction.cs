@@ -9,7 +9,7 @@ internal static class IisWebRulesAction
 
     internal static void Apply(Guid siteId, string privateRoot, string documentRoot, IReadOnlyList<Rule> rules)
     {
-        if (Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
+        if (!AgentExecutionPolicy.Allows("ESC_IIS_LAB_CONFIRM"))
             throw new InvalidOperationException("Disposable VM acknowledgement required.");
         if (siteId == Guid.Empty || rules is null || rules.Count > 200) throw new ArgumentException("Invalid web rules.");
 

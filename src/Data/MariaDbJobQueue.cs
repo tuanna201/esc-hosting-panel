@@ -15,6 +15,7 @@ public sealed class SubscriptionUnavailableException() : Exception("Hosting subs
 public sealed class SubscriptionQuotaExceededException() : Exception("Hosting subscription quota is exceeded.");
 public sealed class SubscriptionServerConflictException() : Exception("Hosting subscription is already bound to another Windows server.");
 public sealed class SubscriptionStorageMigrationRequiredException() : Exception("Hosting subscription contains legacy storage that must be migrated before new allocations.");
+public sealed class FtpPortUnavailableException() : Exception("No FTPS port is available on the selected server.");
 public sealed class MariaDbJobQueue(string connectionString)
 {
     internal Task<QueueSiteResult> EnqueueSiteAsync(QueueSiteRequest request, CancellationToken cancellationToken = default) => EnqueueCoreAsync(request, null, cancellationToken);
@@ -233,6 +234,35 @@ WHERE j.tenant_id=@tenant AND j.idempotency_key=@key FOR UPDATE";
         domain.Parameters.AddWithValue("@site", jobId.ToString("D"));
         domain.Parameters.AddWithValue("@hostname", request.Site.Hostname!.ToLowerInvariant());
         await domain.ExecuteNonQueryAsync(token);
+        if (quota.MaxTransferAccountsPerSite > 0)
+        {
+            // Reserve the login and a unique port with the website. The server
+            // row is locked for this transaction, serializing allocations.
+            // FTPS stays disabled until its hostname has a valid TLS certificate.
+            var used = new HashSet<int>();
+            await using (var ports = conn.CreateCommand())
+            {
+                ports.Transaction = tx;
+                ports.CommandText = @"SELECT a.listen_port FROM website_transfer_access a
+JOIN hosting_websites w ON w.site_id=a.site_id
+WHERE w.server_id=@server AND a.protocol='ftp' AND a.listen_port IS NOT NULL";
+                ports.Parameters.AddWithValue("@server", request.ServerId);
+                await using var rows = await ports.ExecuteReaderAsync(token);
+                while (await rows.ReadAsync(token)) used.Add(rows.GetInt32(0));
+            }
+            var port = Enumerable.Range(20000, 10000).FirstOrDefault(p => !used.Contains(p));
+            if (port == 0) throw new FtpPortUnavailableException();
+            await using var ftp = conn.CreateCommand();
+            ftp.Transaction = tx;
+            ftp.CommandText = @"INSERT INTO website_transfer_access
+(access_id,site_id,protocol,login_name,ssh_public_key,listen_port,enabled,created_utc,updated_utc)
+VALUES (@id,@site,'ftp',@login,NULL,@port,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+            ftp.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("D"));
+            ftp.Parameters.AddWithValue("@site", jobId.ToString("D"));
+            ftp.Parameters.AddWithValue("@login", "esc" + jobId.ToString("N")[..24]);
+            ftp.Parameters.AddWithValue("@port", port);
+            await ftp.ExecuteNonQueryAsync(token);
+        }
     }
 
     private static async Task EnsureAuthorizedAsync(MySqlConnection connection, MySqlTransaction transaction, Guid accountId, string tenantId, CancellationToken token)

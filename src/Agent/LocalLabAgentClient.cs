@@ -135,8 +135,8 @@ public sealed partial class LocalLabAgentClient : IDisposable
             lease.Platform == "windows" && lease.Site is not null &&
             (lease.SubscriptionId is null || (lease.SubscriptionId!=Guid.Empty && lease.DiskQuotaMb is >=128 and <=10_485_760)) &&
             SiteValidator.Validate(lease.Site).Count == 0 &&
-            lease.Site.Hostname!.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase) &&
-            lease.Site.Port == 49377 && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(30);
+            (AgentExecutionPolicy.ProductionEnabled || (lease.Site.Hostname!.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase) && lease.Site.Port == 49377)) &&
+            lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(30);
         var success = false;
         LocalJobJournal? journal = null;
         try
@@ -147,7 +147,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
                 var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion);
                 if(lease.StorageLayoutVersion==2 && lease.SubscriptionId is { } subscriptionId)
                 {
-                    if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM")!="DISPOSABLE_VM_ONLY")
+                    if(!AgentExecutionPolicy.Allows("ESC_AGENT_LAB_FSRM"))
                         throw new InvalidOperationException("FSRM hard quota is required for subscription provisioning.");
                     var quotaResult=await FsrmQuotaAction.EnsureHardQuotaAsync(ManagedStorageLayout.SubscriptionRoot(privateRoot,subscriptionId),lease.DiskQuotaMb!.Value,cancellationToken);
                     if(!quotaResult.Success)throw new InvalidOperationException("FSRM hard quota could not be verified.");

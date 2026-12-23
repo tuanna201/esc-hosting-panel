@@ -23,6 +23,9 @@ const messages={
  restore_confirmation_required:['Cần xác nhận trước khi khôi phục.','Confirm the restore first.'],
  database_credential_key_missing:['Máy chủ chưa cấu hình khóa bảo vệ thông tin cơ sở dữ liệu. Liên hệ quản trị viên.','Ask your administrator to configure the database credential key.'],
  ftp_secret_key_missing:['Quản trị viên cần cấu hình khóa bảo vệ FTP.','Ask your administrator to configure the FTP key.'],
+ ftp_port_unavailable:['Máy chủ đã hết cổng FTPS dành cho website mới. Chọn máy chủ khác hoặc liên hệ quản trị viên.','No FTPS port is available on this server. Choose another server or contact an administrator.'],
+ server_in_use:['Chỉ xóa được server đang tắt, chưa kết nối Agent và chưa có tài nguyên.','Only a disabled, unenrolled server without resources can be deleted.'],
+ database_engine_in_use:['Database server này đã có cơ sở dữ liệu; cần xử lý dữ liệu trước khi xóa cấu hình.','This database server has databases; resolve them before deleting its configuration.'],
  export_root_unavailable:['Thư mục xuất bản sao lưu chưa khả dụng. Kiểm tra cấu hình lưu trữ.','Backup export folder unavailable. Check storage settings.'],
  direct_provisioning_disabled:['Hãy tạo website từ trang Website & Tên miền.','Create a site from Websites & Domains.']
 };

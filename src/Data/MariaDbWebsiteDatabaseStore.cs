@@ -44,6 +44,18 @@ ON DUPLICATE KEY UPDATE engine_version=VALUES(engine_version),enabled=VALUES(ena
         await AuditAsync(conn,tx,accountId,"server.database-engine.update",serverId+":"+engine,Guid.NewGuid(),token);await tx.CommitAsync(token);return AccountStateResult.Success;
     }
 
+    public async Task<AccountStateResult> DeleteUnusedEngineAsync(Guid accountId,Guid sessionId,string serverId,string? engine,CancellationToken token=default)
+    {
+        if(!ValidId(serverId)||engine is not ("sqlserver" or "mysql" or "mariadb"))throw new ArgumentException("Invalid database engine.");
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return AccountStateResult.Forbidden;
+        await using(var server=conn.CreateCommand()){server.Transaction=tx;server.CommandText="SELECT server_id FROM hosting_servers WHERE server_id=@server AND platform='windows' FOR UPDATE";server.Parameters.AddWithValue("@server",serverId);if(await server.ExecuteScalarAsync(token) is null)return AccountStateResult.NotFound;}
+        await using(var used=conn.CreateCommand()){used.Transaction=tx;used.CommandText="SELECT database_id FROM website_databases WHERE server_id=@server AND engine=@engine LIMIT 1 FOR UPDATE";used.Parameters.AddWithValue("@server",serverId);used.Parameters.AddWithValue("@engine",engine);if(await used.ExecuteScalarAsync(token) is not null)return AccountStateResult.Conflict;}
+        await using var remove=conn.CreateCommand();remove.Transaction=tx;remove.CommandText="DELETE FROM server_database_catalog WHERE server_id=@server AND engine=@engine";remove.Parameters.AddWithValue("@server",serverId);remove.Parameters.AddWithValue("@engine",engine);
+        if(await remove.ExecuteNonQueryAsync(token)!=1)return AccountStateResult.NotFound;
+        await AuditAsync(conn,tx,accountId,"server.database-engine.delete-unused",serverId+":"+engine,Guid.NewGuid(),token);await tx.CommitAsync(token);return AccountStateResult.Success;
+    }
+
     public async Task<IReadOnlyList<WebsiteDatabaseSummary>?> ListAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,CancellationToken token=default)
     {
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
