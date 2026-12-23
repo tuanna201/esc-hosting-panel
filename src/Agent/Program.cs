@@ -66,12 +66,34 @@ if (args.Length == 1 && args[0] == "--inventory")
     try
     {
         using var manager = new ServerManager();
-        var sites = manager.Sites.Select(site => new {
-            site.Name, site.Id, State = site.State.ToString(),
-            ApplicationPool = site.Applications["/"]?.ApplicationPoolName,
-            Bindings = site.Bindings.Select(binding => new { binding.Protocol, binding.BindingInformation }).ToArray()
+        // A configured site may have no runtime object (e.g. IIS 0x800710D8).
+        // Keep configuration and runtime reads independent for diagnostics only.
+        var sites = manager.Sites.Select(site =>
+        {
+            var errors = new List<string>();
+            T ReadField<T>(string field, Func<T> read, T fallback)
+            {
+                try { return read(); }
+                catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+                {
+                    errors.Add(field);
+                    return fallback;
+                }
+            }
+
+            return new
+            {
+                Name = ReadField<string?>("Name", () => site.Name, null),
+                Id = ReadField<long?>("Id", () => site.Id, null),
+                State = ReadField("State", () => site.State.ToString(), "Unknown"),
+                ApplicationPool = ReadField<string?>("ApplicationPool", () => site.Applications["/"]?.ApplicationPoolName, null),
+                Bindings = ReadField("Bindings", () => site.Bindings.Select(binding =>
+                    new { binding.Protocol, binding.BindingInformation }).ToArray(), []),
+                Errors = errors.ToArray()
+            };
         }).ToArray();
-        Console.WriteLine(JsonSerializer.Serialize(new { host, services, iis = new { status = "ok", sites } }));
+        var affectedSites = sites.Count(site => site.Errors.Length != 0);
+        Console.WriteLine(JsonSerializer.Serialize(new { host, services, iis = new { status = "ok", sites, affectedSites } }));
         return 0;
     }
     catch (Exception)
