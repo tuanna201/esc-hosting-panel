@@ -100,3 +100,20 @@ using a digest of a secure HttpOnly cookie. New OTP logins, explicit forget and
 worker restarts revoke it. Regular logout ends the session but retains browser
 trust until expiry. Use the forget-and-sign-out button on the account page
 to revoke early. Expiry affects new logins, not existing sessions.
+
+## Read-only admin acceptance on isolated IIS
+
+Use Python 3.10+ from a trusted workstation with the test CA installed. Verify
+the target DNS name before entering short-lived test JWTs at the hidden prompts
+(Admin then Customer, without the Bearer prefix). Use a small test dataset
+(responses under 4 MiB). Do not paste tokens in logs or command arguments.
+
+Run `python scripts/check_panel.py panel.example.test pilot` with the admin
+flag off. On an isolated acceptance instance configured for admin testing only,
+run the same command with `admin` instead of `pilot`. Repeat pilot after rollback.
+The check expects both sessions to identify their roles and mode, and requires
+HTTP 403 for anonymous and Customer access to server, account and host/service
+metrics lists. Only Admin in admin mode should receive JSON on those routes.
+All checked responses must forbid storage. Redirects are failures.
+Record mode and result. This does not approve writes, tenant isolation, Agent
+execution or enabling admin access on the public pilot.
