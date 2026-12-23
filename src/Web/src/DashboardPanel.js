@@ -48,7 +48,7 @@ export default {
  <p v-for="e in error" :key="e" role="alert">{{e}}</p>
  <div class="home-columns" :class="{admin:principal.role==='Admin'}">
  <div>
- <article class="summary-tile"><h3><Box :size="18"/>ESC Hosting Panel</h3>
+ <article class="summary-tile"><h3><Box :size="18"/>ESC Hosting Panel V.1.1</h3>
  <p>Windows Edition · {{version||'—'}}</p>
  <p>API · {{status}}</p>
  <button v-if="principal.role==='Admin'" @click="$emit('navigate','tools')">{{lang==='vi'?'Công cụ & Cài đặt':'Tools & Settings'}} →</button></article>
