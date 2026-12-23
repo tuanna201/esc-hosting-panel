@@ -83,3 +83,20 @@ production operation endpoints have passed a disposable site acceptance test.
 4. Install on the approved pilot with test data. Verify API health, Agent identity, IIS/SQL reachability, firewall access and backup/restore. Expand to real data only after the approved pilot meets the release criteria.
 5. If health, permissions, data integrity or access checks fail, stop the rollout and pause new work on the affected pilot. Roll back the package and configuration together. If schema changes prevent an in-place downgrade, restore the matching database backup using the agreed recovery procedure and reconcile writes made after the backup.
 6. Verify the restored version, API and Agent health, site traffic, database access and audited recovery before reopening the target.
+
+## Read-only admin acceptance on isolated IIS
+
+Use Python 3.10+ from a trusted workstation with the test CA installed. Verify
+the target DNS name before entering short-lived test JWTs at the hidden prompts
+(Admin then Customer, without the Bearer prefix). Use a small test dataset
+(responses under 4 MiB). Do not paste tokens in logs or command arguments.
+
+Run `python scripts/check_panel.py panel.example.test pilot` with the admin
+flag off. On an isolated acceptance instance configured for admin testing only,
+run the same command with `admin` instead of `pilot`. Repeat pilot after rollback.
+The check expects both sessions to identify their roles and mode, and requires
+HTTP 403 for anonymous and Customer access to server, account and host/service
+metrics lists. Only Admin in admin mode should receive JSON on those routes.
+All checked responses must forbid storage. Redirects are failures.
+Record mode and result. This does not approve writes, tenant isolation, Agent
+execution or enabling admin access on the public pilot.

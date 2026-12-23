@@ -395,6 +395,15 @@ app.Use(async (context, next) =>
             await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin }, context.RequestAborted);
             return;
         }
+        // Include early denials and responses from endpoints without a cache policy.
+        if (context.Request.Path.StartsWithSegments("/api"))
+        {
+            context.Response.OnStarting(() =>
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                return Task.CompletedTask;
+            });
+        }
         var allowedSignIn = PublicPanelSignIn.Allows(signInHost!, context.Request.IsHttps,
             context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value);
         var adminRoute = context.Request.Path.StartsWithSegments("/api/v1/admin");
