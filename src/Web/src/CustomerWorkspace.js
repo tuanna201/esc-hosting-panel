@@ -55,9 +55,8 @@ export default {
    loading.value = true;
    loadError.value = '';
    try {
-    [websites.value, subscriptions.value] = await Promise.all([
-     request(path + '/websites'), request(path + '/subscriptions')
-    ]);
+    websites.value = await request(path + '/websites');
+    subscriptions.value = await request(path + '/subscriptions');
    } catch (error) {
     if (!controller.signal.aborted) loadError.value = explain(error, props.lang);
    } finally {
@@ -75,11 +74,9 @@ export default {
    saveError.value = '';
    notice.value = '';
    try {
-    const [availablePlans, assigned, fleet] = await Promise.all([
-     request('/api/v1/admin/service-plans'),
-     request(path + '/website-servers'),
-     request('/api/v1/admin/servers/fleet')
-    ]);
+    const availablePlans = await request('/api/v1/admin/service-plans');
+    const assigned = await request(path + '/website-servers');
+    const fleet = await request('/api/v1/admin/servers/fleet');
     plans.value = availablePlans.filter(plan => plan.enabled);
     servers.value = fleet.filter(item =>
      assigned.some(entry => entry.enabled && entry.serverId === item.serverId) &&

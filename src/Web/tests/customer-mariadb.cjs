@@ -22,6 +22,11 @@ async function run() {
   try {
     const page = await browser.newPage();
     page.setDefaultTimeout(15_000);
+    page.on('response', response => {
+      const pathname = new URL(response.url()).pathname;
+      if (pathname.startsWith('/api/') && response.status() >= 400)
+        console.error(response.request().method(), pathname, response.status());
+    });
     if (manifest) {
       // The disposable Agent only accepts .invalid bindings on the lab port.
       await page.route('http://127.0.0.1:18575' + websitePath, async route => {

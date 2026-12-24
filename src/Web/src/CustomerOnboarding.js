@@ -28,10 +28,8 @@ export default {
   }
   async function loadOptions(){
    try {
-    const [availablePlans, fleet]=await Promise.all([
-     request('/api/v1/admin/service-plans'),
-     request('/api/v1/admin/servers/fleet')
-    ]);
+    const availablePlans=await request('/api/v1/admin/service-plans');
+    const fleet=await request('/api/v1/admin/servers/fleet');
     plans.value=availablePlans.filter(plan=>plan.enabled);
     if(plans.value.length===1)planId.value=plans.value[0].planId;
     servers.value=fleet.filter(server=>{
