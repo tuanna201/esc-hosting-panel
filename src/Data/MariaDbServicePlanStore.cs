@@ -5,7 +5,7 @@ namespace Esc.Panel.Data;
 public sealed record ServicePlanSummary(
     Guid PlanId,string PlanCode,string DisplayName,bool Enabled,int MaxWebsites,int MaxDomainsPerSite,int MaxDatabasesPerSite,
     int MaxBackupSetsPerSite,int MaxScheduledTasksPerSite,int MaxTransferAccountsPerSite,int DiskQuotaMb,int BandwidthQuotaMbMonth,
-    int DatabaseQuotaMb,int BackupRetentionDays,int CpuLimitPercent,int PrivateMemoryMb,bool AllowPhp,bool AllowAspnet,bool AllowSsl,DateTime UpdatedUtc);
+    int DatabaseQuotaMb,int BackupRetentionDays,int CpuLimitPercent,int PrivateMemoryMb,bool AllowPhp,bool AllowAspnet,bool AllowSsl,DateTime UpdatedUtc,long? ActiveSubscriptions);
 
 public sealed record SubscriptionSummary(
     Guid SubscriptionId,string TenantId,Guid PlanId,string PlanCode,string PlanName,string DisplayName,string Status,
@@ -25,9 +25,16 @@ public sealed class MariaDbServicePlanStore(string connectionString)
         if(adminOnly){if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return null;}
         else if(!await AuthorizeSessionAsync(conn,tx,accountId,sessionId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
-        cmd.CommandText="SELECT plan_id,plan_code,display_name,enabled,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,allow_php,allow_aspnet,allow_ssl,updated_utc FROM hosting_service_plans "+(adminOnly?"":"WHERE enabled=1 ")+"ORDER BY plan_code";
+        var count = adminOnly ? @"(SELECT COUNT(*) FROM hosting_subscriptions s
+            WHERE s.plan_id=p.plan_id AND s.status='active' AND s.starts_utc<=UTC_TIMESTAMP(6)
+            AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6)))" : "NULL";
+        cmd.CommandText=$@"SELECT plan_id,plan_code,display_name,enabled,max_websites,max_domains_per_site,
+            max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,
+            disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,
+            private_memory_mb,allow_php,allow_aspnet,allow_ssl,updated_utc,{count}
+            FROM hosting_service_plans p {(adminOnly?"":"WHERE enabled=1")} ORDER BY plan_code";
         var result=new List<ServicePlanSummary>();await using var r=await cmd.ExecuteReaderAsync(token);
-        while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),r.GetBoolean(3),r.GetUInt16(4),r.GetUInt16(5),r.GetUInt16(6),r.GetUInt16(7),r.GetUInt16(8),r.GetUInt16(9),checked((int)r.GetUInt32(10)),checked((int)r.GetUInt32(11)),checked((int)r.GetUInt32(12)),r.GetUInt16(13),r.GetByte(14),checked((int)r.GetUInt32(15)),r.GetBoolean(16),r.GetBoolean(17),r.GetBoolean(18),DateTime.SpecifyKind(r.GetDateTime(19),DateTimeKind.Utc)));
+        while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),r.GetBoolean(3),r.GetUInt16(4),r.GetUInt16(5),r.GetUInt16(6),r.GetUInt16(7),r.GetUInt16(8),r.GetUInt16(9),checked((int)r.GetUInt32(10)),checked((int)r.GetUInt32(11)),checked((int)r.GetUInt32(12)),r.GetUInt16(13),r.GetByte(14),checked((int)r.GetUInt32(15)),r.GetBoolean(16),r.GetBoolean(17),r.GetBoolean(18),DateTime.SpecifyKind(r.GetDateTime(19),DateTimeKind.Utc),r.IsDBNull(20)?null:r.GetInt64(20)));
         await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
@@ -215,7 +222,7 @@ WHERE s.subscription_id=@subscription AND s.tenant_id=@tenant";
 
     private static void ValidatePlan(string? code,string? name,ServicePlanLimits x)
     {
-        if(!ValidId(code)||string.IsNullOrWhiteSpace(name)||name.Length>128||x.MaxWebsites is <1 or >1000||x.MaxDomainsPerSite is <1 or >1000||x.MaxDatabasesPerSite>1000||x.MaxBackupSetsPerSite>1000||x.MaxScheduledTasksPerSite>1000||x.MaxTransferAccountsPerSite>1000||x.DiskQuotaMb is <128 or >10485760||x.BandwidthQuotaMbMonth is <128 or >104857600||x.DatabaseQuotaMb is <64 or >1048576||x.BackupRetentionDays is <1 or >365||x.CpuLimitPercent is <0 or >100||(x.PrivateMemoryMb!=0&&x.PrivateMemoryMb is <128 or >1048576))throw new ArgumentException("Invalid service plan.");
+        if(!ValidId(code)||code!.Length>64||string.IsNullOrWhiteSpace(name)||name.Length>128||x.MaxWebsites is <1 or >1000||x.MaxDomainsPerSite is <1 or >1000||x.MaxDatabasesPerSite is <0 or >1000||x.MaxBackupSetsPerSite is <0 or >1000||x.MaxScheduledTasksPerSite is <0 or >1000||x.MaxTransferAccountsPerSite is <0 or >1000||x.DiskQuotaMb is <128 or >10485760||x.BandwidthQuotaMbMonth is <128 or >104857600||x.DatabaseQuotaMb is <64 or >1048576||x.BackupRetentionDays is <1 or >365||x.CpuLimitPercent is <0 or >100||(x.PrivateMemoryMb!=0&&x.PrivateMemoryMb is <128 or >1048576))throw new ArgumentException("Invalid service plan.");
     }
     private static async Task<bool> AuthorizeSessionAsync(MySqlConnection conn,MySqlTransaction tx,Guid account,Guid session,CancellationToken token){await using var s=conn.CreateCommand();s.Transaction=tx;s.CommandText="SELECT session_id FROM panel_sessions WHERE account_id=@a AND session_id=@s AND revoked_utc IS NULL AND expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";s.Parameters.AddWithValue("@a",account.ToString("D"));s.Parameters.AddWithValue("@s",session.ToString("D"));return await s.ExecuteScalarAsync(token) is not null;}
     private static async Task<bool> AuthorizeAdminAsync(MySqlConnection conn,MySqlTransaction tx,Guid account,Guid session,CancellationToken token){if(!await AuthorizeSessionAsync(conn,tx,account,session,token))return false;await using var a=conn.CreateCommand();a.Transaction=tx;a.CommandText="SELECT account_id FROM panel_accounts WHERE account_id=@a AND enabled=1 AND role_name='Admin' FOR UPDATE";a.Parameters.AddWithValue("@a",account.ToString("D"));return await a.ExecuteScalarAsync(token) is not null;}

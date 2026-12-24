@@ -147,7 +147,7 @@ Assert(await alerts.AcknowledgeAsync(admin,session,active[0].AlertId)==AccountSt
 Assert(await alerts.AcknowledgeAsync(admin,session,active[0].AlertId)==AccountStateResult.Conflict,"Duplicate acknowledgement accepted.");
 Console.WriteLine("PASS persistent alert deduplication, acknowledgement and RBAC; SMTP is not contacted");
 var servicePlans=new MariaDbServicePlanStore(db);
-Assert((await servicePlans.ListPlansAsync(admin,session,true))!.Any(p=>p.PlanId==plan),"Plan list failed.");
+Assert((await servicePlans.ListPlansAsync(admin,session,true))!.Any(p=>p.PlanId==plan && p.ActiveSubscriptions>0),"Plan list or active subscription count failed.");
 Assert((await servicePlans.ListSubscriptionsAsync(admin,session,tenant))!.Count>=2,"Subscription list failed.");
 Assert((await servicePlans.GetUsageAsync(admin,session,tenant,request.SubscriptionId!.Value)) is not null,"Usage summary failed.");
 Assert(await new MariaDbMemberIntegrationStore(db).ListMappingsAsync(admin,session)is not null,"Member product mapping list failed.");

@@ -305,3 +305,17 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .domain-dialog>header h2 { margin:0; border:0; padding:0; }
 .domain-dialog>.customer-profile { margin:0; padding:0; border:0; box-shadow:none; }
 .domain-dialog .domain-option { display:flex; align-items:center; gap:8px; }
+.service-plans {min-width:0;margin-bottom:2rem}
+.service-plans .plan-bar {display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:16px 0}
+.service-plans .plan-bar label {display:flex;align-items:center;gap:8px;margin:0}
+.service-plans .plan-bar select {width:auto}
+.service-plans input[type=search] {margin-left:auto;width:min(100%,300px)}
+.service-plans .plan-light {background:#edf3f8;color:#24415d;border:1px solid #ccdbe7}
+.service-plans .plan-link,.service-plans .plan-tabs button {background:transparent;color:#1265a5;border:0;padding:4px 0;text-align:left}
+.service-plans .plan-link:hover {text-decoration:underline}
+.service-plans .plan-tabs {border-bottom:1px solid #ccdbe7;gap:22px}
+.service-plans .plan-tabs button {padding:10px 0;border-radius:0}
+.service-plans .plan-tabs [aria-pressed=true] {color:#17324a;border-bottom:3px solid #2076ba}
+.service-plans td small {display:block;color:#54697c}
+.service-plans .fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px}
+.service-plans [role=status] {color:#14714d}
