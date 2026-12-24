@@ -27,7 +27,22 @@ export default {
    return response.status===204?null:response.json();
   }
   async function loadOptions(){
-   try {const [p,s]=await Promise.all([request('/api/v1/admin/service-plans'),request('/api/v1/admin/servers')]);plans.value=p.filter(x=>x.enabled);if(plans.value.length===1)planId.value=plans.value[0].planId;servers.value=s.filter(x=>x.enabled&&x.certificateAssigned&&x.agentStatus==='online');if(!servers.value.some(x=>x.serverId===serverId.value))serverId.value=servers.value[0]?.serverId||'';}
+   try {
+    const [availablePlans, fleet]=await Promise.all([
+     request('/api/v1/admin/service-plans'),
+     request('/api/v1/admin/servers/fleet')
+    ]);
+    plans.value=availablePlans.filter(plan=>plan.enabled);
+    if(plans.value.length===1)planId.value=plans.value[0].planId;
+    servers.value=fleet.filter(server=>{
+     if(server.policy)return server.health?.eligible===true;
+     // The queue supports explicit placement on legacy servers without a policy.
+     const receivedAt=Date.parse(server.receivedUtc);
+     return server.enabled&&server.certificateAssigned&&Number.isFinite(receivedAt)&&Date.now()-receivedAt<=120_000;
+    });
+    if(!completed.value.server&&!servers.value.some(server=>server.serverId===serverId.value))
+     serverId.value=servers.value[0]?.serverId||'';
+   }
    catch(e){error.value=explain(e,props.lang);}
   }
   onMounted(loadOptions);
@@ -85,7 +100,7 @@ export default {
    <label>{{t('Gói dịch vụ','Service plan')}} *
     <select v-model="planId" required :disabled="busy||!!completed.subscriptionId"><option value="">— {{t('Chọn gói','Choose a plan')}} —</option><option v-for="p in plans" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option></select>
    </label>
-   <p v-if="!plans.length||!servers.length" class="notice">{{t('Cần có gói đang bật và máy chủ có Agent trực tuyến.','An enabled plan and an online Agent are required.')}} <button type="button" @click="loadOptions">{{t('Tải lại','Reload')}}</button></p>
+   <p v-if="!plans.length||!servers.length" class="notice">{{t('Cần có gói đang bật và máy chủ đủ điều kiện tạo hosting.','An enabled plan and a server eligible for hosting are required.')}} <button type="button" @click="loadOptions">{{t('Tải lại','Reload')}}</button></p>
    <div class="domain-picker">
     <h5>{{t('Tên miền của bạn','Your domain')}}</h5>
     <div class="domain-options">
