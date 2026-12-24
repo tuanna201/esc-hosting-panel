@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
+const { writeFileSync } = require('node:fs');
 
 async function run() {
   const { ESC_BROWSER_TEST_ADMIN: admin, ESC_BROWSER_TEST_PASSWORD: password,
@@ -10,11 +11,27 @@ async function run() {
   assert.ok(password);
   const username = 'browser-customer-' + nonce;
   const domain = 'browser-' + nonce + '.example.invalid';
+  const additionalDomain = 'extra-' + nonce + '.example.invalid';
+  const reseller = 'browser-reseller-' + nonce;
+  const manifest = process.env.ESC_BROWSER_IIS_MANIFEST;
+  const websitePath = '/api/v1/tenants/' + username + '/websites';
+  const isCreate = response => response.request().method() === 'POST' &&
+    new URL(response.url()).pathname === websitePath;
 
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage();
     page.setDefaultTimeout(15_000);
+    if (manifest) {
+      // The disposable Agent only accepts .invalid bindings on the lab port.
+      await page.route('http://127.0.0.1:18575' + websitePath, async route => {
+        if (route.request().method() !== 'POST') return route.continue();
+        const data = route.request().postDataJSON();
+        assert.equal(data.port, 80);
+        assert.ok([domain, additionalDomain].includes(data.hostname));
+        return route.continue({ postData: JSON.stringify({ ...data, port: 49377 }) });
+      });
+    }
     await page.goto('http://127.0.0.1:18575');
     await page.locator('input[autocomplete=username]').fill(admin);
     await page.locator('input[autocomplete=current-password]').fill(password);
@@ -34,7 +51,8 @@ async function run() {
     await form.getByRole('button', { name: 'Tạo host', exact: true }).click();
     const created = await queued;
     assert.equal(created.status(), 202);
-    assert.equal((await created.json()).state, 'queued');
+    const firstJob = await created.json();
+    assert.equal(firstJob.state, 'queued');
 
     await page.locator('.customer-list-toolbar input').fill(domain);
     const row = page.locator('.customer-table tbody tr').filter({ hasText: domain });
@@ -52,7 +70,31 @@ async function run() {
     await page.locator('nav').getByRole('button', { name: 'Khách hàng', exact: true }).click();
     await page.locator('.customer-list-toolbar input').fill(domain);
     await row.getByText(username, { exact: true }).waitFor();
-    console.log('PASS browser customer onboarding with MariaDB: account, subscription, domain and queued website persisted');
+    await row.getByRole('button', { name: 'Quản lý', exact: true }).click();
+    const profile = page.locator('.customer-profile');
+    await profile.getByRole('button', { name: '+ Thêm miền' }).click();
+    const extraForm = profile.locator('form');
+    await extraForm.getByRole('textbox', { name: 'Tên miền', exact: true }).fill(additionalDomain);
+    const secondResponse = page.waitForResponse(isCreate);
+    await extraForm.getByRole('button', { name: 'Thêm miền', exact: true }).click();
+    const added = await secondResponse;
+    assert.equal(added.status(), 202);
+    const secondJob = await added.json();
+    assert.equal(secondJob.state, 'queued');
+    assert.notEqual(secondJob.jobId, firstJob.jobId);
+    await profile.getByRole('cell', { name: additionalDomain, exact: true }).waitFor();
+    await page.locator('nav').getByRole('button', { name: 'Đại lý', exact: true }).click();
+    await page.getByRole('button', { name: '+ Thêm đại lý' }).click();
+    const resellerForm = page.locator('.customer-page form');
+    await resellerForm.getByLabel('Tên đăng nhập').fill(reseller);
+    await resellerForm.getByLabel('Mật khẩu').fill(password);
+    await resellerForm.getByRole('button', { name: 'Tạo đại lý', exact: true }).click();
+    await page.getByRole('cell', { name: reseller, exact: true }).waitFor();
+
+    if (manifest) writeFileSync(manifest, JSON.stringify([
+      { jobId: firstJob.jobId, hostname: domain }, { jobId: secondJob.jobId, hostname: additionalDomain }
+    ]), { flag: 'wx' });
+    console.log('PASS browser: reseller created, customer hosting and additional domain persisted with queued jobs');
   } finally {
     await browser.close();
   }

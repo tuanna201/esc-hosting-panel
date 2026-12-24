@@ -1,6 +1,16 @@
 #requires -Version 5.1
-param([string]$MariaDbBin)
-$ErrorActionPreference = 'Stop'
+param([string]$MariaDbBin, [switch]$WindowsCustomerIis)
+$ErrorActionPreference if ($WindowsCustomerIis) {
+  if ($env:ESC_PANEL_TEST_WINDOWS_IIS -ne 'DISPOSABLE_VM_ONLY') { throw 'IIS test requires a disposable Windows runner.' }
+  & dotnet build src/Api/Api.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'API build failed.' }
+  & dotnet build src/Agent/Agent.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Agent build failed.' }
+  & dotnet run --project tests/Fleet.HttpIntegration --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Windows browser and IIS acceptance failed.' }
+  return
+ }
+ $env:ESC_PANEL_TEST_MARIADB_EXE=$client 'Stop'
 $root=Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $bin=if($MariaDbBin){(Resolve-Path -LiteralPath $MariaDbBin).Path}else{Join-Path $root '.tools\mariadb\mariadb-11.8.10-winx64\bin'}
@@ -23,9 +33,29 @@ $env:MYSQL_PWD=$password
 try {
  $client=Join-Path $bin 'mariadb.exe'
  $ready=$false
- $ErrorActionPreference = 'Continue'
+ $ErrorActionPreference if ($WindowsCustomerIis) {
+  if ($env:ESC_PANEL_TEST_WINDOWS_IIS -ne 'DISPOSABLE_VM_ONLY') { throw 'IIS test requires a disposable Windows runner.' }
+  & dotnet build src/Api/Api.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'API build failed.' }
+  & dotnet build src/Agent/Agent.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Agent build failed.' }
+  & dotnet run --project tests/Fleet.HttpIntegration --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Windows browser and IIS acceptance failed.' }
+  return
+ }
+ $env:ESC_PANEL_TEST_MARIADB_EXE=$client 'Continue'
  for($i=0;$i -lt 40;$i++) { if($p.HasExited){throw 'Test database process exited.'}; & $client --no-defaults --protocol=tcp --skip-ssl -h 127.0.0.1 -P 23316 -u root -e 'SELECT 1' 2>$null | Out-Null; if($LASTEXITCODE -eq 0){$ready=$true;break}; Start-Sleep -Milliseconds 500 }
- $ErrorActionPreference = 'Stop'
+ $ErrorActionPreference if ($WindowsCustomerIis) {
+  if ($env:ESC_PANEL_TEST_WINDOWS_IIS -ne 'DISPOSABLE_VM_ONLY') { throw 'IIS test requires a disposable Windows runner.' }
+  & dotnet build src/Api/Api.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'API build failed.' }
+  & dotnet build src/Agent/Agent.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Agent build failed.' }
+  & dotnet run --project tests/Fleet.HttpIntegration --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Windows browser and IIS acceptance failed.' }
+  return
+ }
+ $env:ESC_PANEL_TEST_MARIADB_EXE=$client 'Stop'
  if(-not $ready){throw 'Test database did not become ready.'}
  & $client --no-defaults --protocol=tcp --skip-ssl -h 127.0.0.1 -P 23316 -u root -e 'CREATE DATABASE esc_panel_test CHARACTER SET utf8mb4 COLLATE utf8mb4_bin'
  if($LASTEXITCODE -ne 0){throw 'Test database creation failed.'}
@@ -47,9 +77,29 @@ try {
  if($LASTEXITCODE -ne 0){throw 'mTLS integration build failed.'}
  & dotnet tests\Mtls.Integration\bin\Debug\net10.0-windows\Mtls.Integration.dll
  if($LASTEXITCODE -ne 0){throw 'mTLS integration test failed.'}
- $counts = & $client --no-defaults --protocol=tcp --skip-ssl -h 127.0.0.1 -P 23316 -u root esc_panel_test --batch --skip-column-names -e "SELECT SUM(action_name='auth.login' AND outcome='success'), SUM(action_name='auth.login' AND outcome='denied'), SUM(action_name='site.create.requested' AND outcome='success'), SUM(action_name='jobs.read' AND outcome='success'), SUM(action_name='jobs.read' AND outcome='denied') FROM audit_events"
+ $counts if ($WindowsCustomerIis) {
+  if ($env:ESC_PANEL_TEST_WINDOWS_IIS -ne 'DISPOSABLE_VM_ONLY') { throw 'IIS test requires a disposable Windows runner.' }
+  & dotnet build src/Api/Api.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'API build failed.' }
+  & dotnet build src/Agent/Agent.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Agent build failed.' }
+  & dotnet run --project tests/Fleet.HttpIntegration --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Windows browser and IIS acceptance failed.' }
+  return
+ }
+ $env:ESC_PANEL_TEST_MARIADB_EXE=$client & $client --no-defaults --protocol=tcp --skip-ssl -h 127.0.0.1 -P 23316 -u root esc_panel_test --batch --skip-column-names -e "SELECT SUM(action_name='auth.login' AND outcome='success'), SUM(action_name='auth.login' AND outcome='denied'), SUM(action_name='site.create.requested' AND outcome='success'), SUM(action_name='jobs.read' AND outcome='success'), SUM(action_name='jobs.read' AND outcome='denied') FROM audit_events"
  if($LASTEXITCODE -ne 0){throw 'Audit verification failed.'}
- $values = $counts -split "\s+"
+ $values if ($WindowsCustomerIis) {
+  if ($env:ESC_PANEL_TEST_WINDOWS_IIS -ne 'DISPOSABLE_VM_ONLY') { throw 'IIS test requires a disposable Windows runner.' }
+  & dotnet build src/Api/Api.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'API build failed.' }
+  & dotnet build src/Agent/Agent.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Agent build failed.' }
+  & dotnet run --project tests/Fleet.HttpIntegration --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Windows browser and IIS acceptance failed.' }
+  return
+ }
+ $env:ESC_PANEL_TEST_MARIADB_EXE=$client $counts -split "\s+"
  if($values.Count -ne 5 -or @($values | Where-Object { [int]$_ -lt 1 }).Count -ne 0){throw 'Missing expected audit outcomes.'}
  Write-Host 'PASS audit outcomes recorded'
 } finally {

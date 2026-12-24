@@ -31,7 +31,8 @@ X509Certificate2 Leaf(string name,bool server=false)
     request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection{new(server?"1.3.6.1.5.5.7.3.1":"1.3.6.1.5.5.7.3.2")},true));
     if(server){var san=new SubjectAlternativeNameBuilder();san.AddIpAddress(IPAddress.Loopback);request.CertificateExtensions.Add(san.Build());}
     using var issued=request.Create(root,DateTimeOffset.UtcNow.AddMinutes(-1),DateTimeOffset.UtcNow.AddDays(1),RandomNumberGenerator.GetBytes(16));
-    return issued.CopyWithPrivateKey(key);
+    using var certificate = issued.CopyWithPrivateKey(key);
+    return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
 }
 using var serverCert=Leaf("localhost",true);using var first=Leaf("agent-one");using var second=Leaf("agent-two");using var replacement=Leaf("replacement");using var unknown=Leaf("unregistered");
 var store=new MariaDbWindowsServerStore(db);var firstId="http-a-"+nonce;var secondId="http-b-"+nonce;
@@ -47,6 +48,9 @@ await File.WriteAllBytesAsync(caPath,root.Export(X509ContentType.Cert));await Fi
 var start=new ProcessStartInfo(Environment.GetEnvironmentVariable("ESC_PANEL_TEST_DOTNET")??"dotnet"){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,RedirectStandardInput=true};
 start.ArgumentList.Add(Path.GetFullPath("src/Api/bin/Release/net10.0/Api.dll"));
 var testBrowser = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_CUSTOMER_BROWSER") == "1";
+var testWindowsIis = testBrowser && OperatingSystem.IsWindows() &&
+    Environment.GetEnvironmentVariable("ESC_PANEL_TEST_WINDOWS_IIS") == "DISPOSABLE_VM_ONLY";
+if (testWindowsIis) start.Environment["ESC_PANEL_LAB_IIS_SUCCESS"] = "DISPOSABLE_VM_ONLY";
 if (testBrowser)
 {
     start.ArgumentList.Add("--webroot");
@@ -139,10 +143,23 @@ try
         browserStart.Environment["ESC_BROWSER_TEST_PASSWORD"] = password;
         browserStart.Environment["ESC_BROWSER_TEST_NONCE"] = nonce;
         browserStart.Environment["ESC_BROWSER_TEST_PLAN"] = planCode;
+        var manifest = Path.Combine(dir, "iis-browser-jobs.json");
+        if (testWindowsIis) browserStart.Environment["ESC_BROWSER_IIS_MANIFEST"] = manifest;
         using var browserTest = Process.Start(browserStart) ?? throw new Exception("Browser test could not start.");
         try { await browserTest.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2)); }
         finally { if (!browserTest.HasExited) browserTest.Kill(entireProcessTree: true); }
         Assert(browserTest.ExitCode == 0, "Customer browser test failed.");
+        if (testWindowsIis)
+        {
+            var workerPfx = Path.Combine(dir, "worker.pfx");
+            var workerPassword = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+            try
+            {
+                await File.WriteAllBytesAsync(workerPfx, first.Export(X509ContentType.Pfx, workerPassword));
+                await WindowsIisAcceptance.RunAsync(db, Path.Combine(dir, "iis-root"), manifest, caPath, workerPfx, workerPassword);
+            }
+            finally { File.Delete(workerPfx); File.Delete(manifest); }
+        }
     }
     using(var fleetJson=JsonDocument.Parse(await api.GetStringAsync("/api/v1/admin/servers/fleet")))
     {
@@ -172,6 +189,6 @@ finally
     if(!process.HasExited){await process.StandardInput.WriteLineAsync("stop");try{await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));}catch(TimeoutException){process.Kill(true);await process.WaitForExitAsync();}}
     await Task.WhenAll(stdout,stderr);
     if(process.ExitCode!=0){Console.Error.WriteLine(await stdout);Console.Error.WriteLine(await stderr);}
-    File.Delete(caPath);File.Delete(pfxPath);Directory.Delete(dir,false);
+    File.Delete(caPath);File.Delete(pfxPath);if (!testWindowsIis) Directory.Delete(dir,false);
 }
 return 0;
