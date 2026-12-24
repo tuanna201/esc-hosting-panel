@@ -340,22 +340,28 @@ public sealed partial class LocalLabAgentClient : IDisposable
                         lease.ScheduledTasks.Select(t => new WindowsScheduledTaskAction.TaskDefinition(t.TaskId, t.Name, t.ActionKind, t.ActionValue, t.ScheduleKind, t.ScheduleValue, t.Enabled)).ToArray());
                 else
                     IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, siteParent, lease.DocumentRoot);
-                await journal.RecordAsync("website-operation", "verified", cancellationToken);
                 success = true;
+                await RecordCompletionStageAsync(journal, "website-operation", "verified");
             }
-            using var report = await http.PostAsJsonAsync($"/agent/v1/website-operations/{lease.OperationId:D}/complete", new { leaseToken = lease.LeaseToken, verifiedSuccess = success }, cancellationToken);
-            report.EnsureSuccessStatusCode();
-            if (journal is not null) await journal.RecordAsync("report", "accepted", CancellationToken.None);
-            return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
         }
-        catch
+        catch (Exception error)
         {
-            if (lease.OperationId != Guid.Empty && lease.LeaseToken != Guid.Empty)
-            {
-                try { using var report = await http.PostAsJsonAsync($"/agent/v1/website-operations/{lease.OperationId:D}/complete", new { leaseToken = lease.LeaseToken, verifiedSuccess = false }, CancellationToken.None); }
-                catch { }
-            }
-            throw;
+            await RecordCompletionStageAsync(journal, "website-operation", "error-" + error.GetType().Name);
+        }
+
+        try
+        {
+            if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty)
+                return LabAgentResult.NeedsAttention;
+
+            await RecordCompletionStageAsync(journal, "report", "starting");
+            using var report = await http.PostAsJsonAsync($"/agent/v1/website-operations/{lease.OperationId:D}/complete",
+                new { leaseToken = lease.LeaseToken, verifiedSuccess = success }, CancellationToken.None);
+            if (!report.IsSuccessStatusCode)
+                await RecordCompletionStageAsync(journal, "report", "http-" + (int)report.StatusCode);
+            report.EnsureSuccessStatusCode();
+            await RecordCompletionStageAsync(journal, "report", "accepted");
+            return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
         }
         finally { journal?.Dispose(); }
     }

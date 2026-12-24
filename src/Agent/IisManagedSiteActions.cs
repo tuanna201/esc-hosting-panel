@@ -141,7 +141,8 @@ internal static class IisManagedSiteActions
 
         var appSid = (SecurityIdentifier)new NTAccount("IIS AppPool", name).Translate(typeof(SecurityIdentifier));
         IisSiteCreateStep.VerifyAcl(new DirectoryInfo(siteRoot), appSid);
-        VerifyDocumentRoot(new DirectoryInfo(content), appSid);
+        if (!string.Equals(siteRoot, content, StringComparison.OrdinalIgnoreCase))
+            VerifyDocumentRoot(new DirectoryInfo(content), appSid);
     }
 
     private static void VerifyDocumentRoot(DirectoryInfo directory, SecurityIdentifier appSid)
@@ -181,13 +182,22 @@ internal static class IisManagedSiteActions
 
     private static void Stop(Site site, ApplicationPool pool)
     {
-        if (site.State != ObjectState.Stopped)
+        if (site.State == ObjectState.Started) site.Stop();
+        if (!WaitForStopped(() => site.State)) throw new InvalidOperationException("Website did not stop.");
+
+        if (pool.State == ObjectState.Started) pool.Stop();
+        if (!WaitForStopped(() => pool.State)) throw new InvalidOperationException("Application pool did not stop.");
+    }
+
+    private static bool WaitForStopped(Func<ObjectState> readState)
+    {
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
+        var state = readState();
+        while (state == ObjectState.Stopping && deadline.Elapsed < TimeSpan.FromSeconds(30))
         {
-            if (site.State != ObjectState.Started || site.Stop() != ObjectState.Stopped) throw new InvalidOperationException("Website did not stop.");
+            Thread.Sleep(100);
+            state = readState();
         }
-        if (pool.State != ObjectState.Stopped)
-        {
-            if (pool.State != ObjectState.Started || pool.Stop() != ObjectState.Stopped) throw new InvalidOperationException("Application pool did not stop.");
-        }
+        return state == ObjectState.Stopped;
     }
 }

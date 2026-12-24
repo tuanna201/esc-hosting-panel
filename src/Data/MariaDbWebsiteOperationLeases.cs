@@ -154,10 +154,9 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         await using var update = conn.CreateCommand();
         update.Transaction = tx;
         update.CommandText = @"UPDATE website_operations o
-JOIN hosting_websites w ON w.site_id=o.site_id
-SET o.state=@state,o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=CASE WHEN @verified=1 THEN UTC_TIMESTAMP(6) ELSE NULL END,
-    w.deprovisioned_utc=CASE WHEN @verified=1 AND o.operation_kind='removeIis' THEN UTC_TIMESTAMP(6) ELSE w.deprovisioned_utc END
-WHERE o.operation_id=@id AND w.server_id=@server AND o.state='leased'
+SET o.state=@state,o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=CASE WHEN @verified=1 THEN UTC_TIMESTAMP(6) ELSE NULL END
+WHERE o.operation_id=@id AND o.state='leased'
+  AND EXISTS (SELECT 1 FROM hosting_websites w WHERE w.site_id=o.site_id AND w.server_id=@server)
   AND o.lease_token=@lease AND o.lease_until_utc>UTC_TIMESTAMP(6)";
         update.Parameters.AddWithValue("@state", verifiedSuccess ? "succeeded" : "needsAttention");
         update.Parameters.AddWithValue("@verified", verifiedSuccess ? 1 : 0);
@@ -168,6 +167,16 @@ WHERE o.operation_id=@id AND w.server_id=@server AND o.state='leased'
 
         if (verifiedSuccess)
         {
+            await using var removal = conn.CreateCommand();
+            removal.Transaction = tx;
+            removal.CommandText = @"UPDATE hosting_websites w
+SET w.deprovisioned_utc=UTC_TIMESTAMP(6)
+WHERE w.server_id=@server AND EXISTS (
+ SELECT 1 FROM website_operations o WHERE o.operation_id=@operation AND o.site_id=w.site_id AND o.operation_kind='removeIis')";
+            removal.Parameters.AddWithValue("@operation", operationId.ToString("D"));
+            removal.Parameters.AddWithValue("@server", identity.ServerId);
+            await removal.ExecuteNonQueryAsync(token);
+
             await using var retention = conn.CreateCommand();
             retention.Transaction = tx;
             retention.CommandText = @"INSERT INTO website_retention(site_id,state,retain_until_utc,updated_utc)
