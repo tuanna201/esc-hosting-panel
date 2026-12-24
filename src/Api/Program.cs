@@ -21,6 +21,7 @@ builder.Logging.AddConsole();
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 65536);
 builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddFixedWindowLimiter("password-reset", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("local-login", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("partner-api", limiter => { limiter.PermitLimit = 120; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
 });
@@ -495,6 +496,20 @@ app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, 
 });
 if (accountAuthentication)
 {
+    app.MapPost("/api/v1/auth/reset-password", async (PasswordResetRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var id = await totp!.ResetPasswordAsync(request.Username, request.RecoveryCode, request.TotpCode, request.NewPassword, token);
+        if (id is null)
+        {
+            await LogDecision("anonymous", "auth.password.reset", "denied", token);
+            return Results.Unauthorized();
+        }
+        browserMfa.Forget(id.Value);
+        if (productionSignIn)
+            context.Response.Cookies.Delete(BrowserMfa.Cookie, new CookieOptions { Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict });
+        return Results.NoContent();
+    }).RequireRateLimiting("password-reset");
     app.MapPost("/api/v1/auth/login", async (LoginRequest request, HttpContext context, CancellationToken token) =>
     {
         context.Response.Headers.CacheControl = "no-store";
@@ -515,7 +530,7 @@ if (accountAuthentication)
         long? counter = null;
         DateTime enrollment = default;
         if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode, requireMfa: productionSignIn,
-            browser: trustedHost ? browserMfa : null, proof: proof,
+            browser: trustedHost ? browserMfa : null, proof: proof, login: account,
             verified: (step, created) => { counter = step; enrollment = created; }))
         {
             await LogDecision(account.Id.ToString("D"), "auth.login", "denied", token);
@@ -2267,6 +2282,7 @@ public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultB
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
+public record PasswordResetRequest(string? Username, string? RecoveryCode, string? TotpCode, string? NewPassword);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null, bool RememberBrowser = false);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
 public record AgentGithubDeployCompletion(Guid LeaseToken,bool Success,string? CommitSha,string? ErrorCode);

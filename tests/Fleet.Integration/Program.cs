@@ -31,6 +31,41 @@ Assert(!await new MariaDbSessionStore(db).IsActiveAsync(customer, pilotSession.S
 Assert(await totpStore.CreateLoginSessionAsync(customer, pilotSession, null),
     "Existing private sign-in behavior changed.");
 Console.WriteLine("PASS public sign-in denies unenrolled MFA and preserves private sign-in behavior");
+{
+    var name = "reset-" + Guid.NewGuid().ToString("N");
+    const string before = "disposable-before-1", after = "disposable-after-2";
+    var id = await accounts.CreateAsync(name, before, PanelRole.Customer, "fleet-tests");
+    var login = await accounts.VerifyAsync(name, before);
+    using var protector = new TotpSecretProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32), 1);
+    var resets = new MariaDbTotpStore(db, protector);
+    var secret = TotpAuthenticator.CreateSecret();
+    var sessions = new MariaDbSessionStore(db);
+    var sid = Guid.NewGuid();
+    Assert(await sessions.CreateAsync(id, sid, DateTime.UtcNow.AddMinutes(5)), "Reset fixture session");
+    await Sql("INSERT INTO account_totp(account_id,encrypted_secret,key_version,enabled,last_counter,created_utc) VALUES(@id,@secret,1,1,-1,UTC_TIMESTAMP(6))",
+        ("@id", id.ToString("D")), ("@secret", protector.Protect(id, secret)));
+    var resetCode = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+    await Sql("INSERT INTO account_recovery_codes(account_id,code_digest,created_utc) VALUES(@id,@digest,UTC_TIMESTAMP(6))",
+        ("@id", id.ToString("D")), ("@digest", System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(resetCode))));
+    var step = DateTimeOffset.UtcNow.ToUnixTimeSeconds()/30;
+    var code = TotpAuthenticator.GenerateCode(secret, step);
+    Assert(await resets.ResetPasswordAsync(name, resetCode, "wrong", after) is null, "Invalid MFA accepted");
+    Assert(await resets.ResetPasswordAsync(name, new string('0',32), code, after) is null, "Invalid recovery code accepted");
+    Assert(await resets.ResetPasswordAsync(name, resetCode, code, "short") is null, "Weak password accepted");
+    Assert(await sessions.IsActiveAsync(id, sid), "Invalid request revoked session");
+    var results = await Task.WhenAll(Enumerable.Range(0,2).Select(_ => resets.ResetPasswordAsync(name, resetCode, code, after)));
+    Assert(results.Count(x=>x==id)==1, "Expected exactly one successful reset");
+    Assert(!await sessions.IsActiveAsync(id, sid), "Old session survived");
+    Assert(await accounts.VerifyAsync(name,before) is null && await accounts.VerifyAsync(name,after) is not null, "Password not replaced");
+    var freshSession = new SessionTokenService(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32), "reset-test", "reset-test")
+        .IssueSession(id, TimeSpan.FromMinutes(10));
+    var next = TotpAuthenticator.GenerateCode(secret,step+1);
+    Assert(await resets.ResetPasswordAsync(name,resetCode,next,before) is null, "Recovery code reused");
+    Assert(!await resets.CreateLoginSessionAsync(id,freshSession,next,requireMfa:true,login:login), "Stale login accepted");
+    Assert(!await resets.CreateLoginSessionAsync(id,freshSession,code,requireMfa:true), "MFA replay accepted");
+    Assert(await resets.CreateLoginSessionAsync(id,freshSession,next,requireMfa:true,login:await accounts.VerifyAsync(name,after)), "Fresh MFA rejected");
+    Console.WriteLine("PASS password reset, concurrency, revocation and replay checks");
+}
 var servers=new MariaDbWindowsServerStore(db);var telemetry=new MariaDbTelemetryStore(db);var agentStore=new MariaDbAgentStore(db);
 var tenant="fleet-"+Guid.NewGuid().ToString("N");
 await Sql("INSERT INTO panel_tenants(tenant_id,display_name,created_utc) VALUES(@t,'Fleet test',UTC_TIMESTAMP(6))",("@t",tenant));

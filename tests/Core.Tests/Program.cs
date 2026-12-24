@@ -234,6 +234,9 @@ const string signInHost = "panel.example.invalid";
 if (!PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "GET", "/assets/index-ab_c.js") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/login") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/reset-password") ||
+    PublicPanelSignIn.Allows(signInHost, false, signInHost, 443, "POST", "/api/v1/auth/reset-password") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "GET", "/api/v1/auth/reset-password") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "DELETE", "/api/v1/auth/sessions/00000000-0000-0000-0000-000000000001") ||
     PublicPanelSignIn.Allows(signInHost, false, signInHost, null, "GET", "/") ||
     PublicPanelSignIn.Allows(signInHost, true, "wrong.example.invalid", null, "GET", "/") ||

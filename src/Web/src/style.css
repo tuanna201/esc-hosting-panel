@@ -281,3 +281,7 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .receipt {position:sticky;top:8px;z-index:4;display:flex;align-items:center;justify-content:space-between;background:#dcf5e8;color:#165438;border-color:#227550}
 
 .onboarding fieldset,.db-registration fieldset{border:1px solid #cedbe8;border-radius:10px;min-width:0;margin:16px 0;padding:16px;display:grid;gap:14px}.onboarding legend,.db-registration legend{font-weight:650;padding:0 8px}.onboarding input:is([type=radio],[type=checkbox]){width:auto;min-height:0;margin-right:6px;accent-color:#1964ae}.onboarding label:has(input[type=radio]){padding:14px;border:1px solid #cedbe8;border-radius:8px;cursor:pointer}.onboarding label:has(input[type=radio]:checked){background:#edf6ff;border-color:#1964ae;color:#164a82}.onboarding .notice{overflow-wrap:anywhere}
+.account-panel .forgot-link { display:inline-flex; align-items:center; gap:8px; justify-self:start; padding:10px 0; background:transparent; color:#145da0; border:0; box-shadow:none; }
+.account-panel .forgot-link:hover { text-decoration:underline; }
+.password-reset fieldset { display:grid; gap:14px; margin:0; padding:0; border:0; min-width:0; }
+.password-reset p { line-height:1.5; margin:0; }

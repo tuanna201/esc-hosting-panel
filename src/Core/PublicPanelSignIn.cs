@@ -12,7 +12,7 @@ public static class PublicPanelSignIn
             return false;
 
         if (method == "POST")
-            return path is "/api/v1/auth/login" or "/api/v1/auth/logout";
+            return path is "/api/v1/auth/login" or "/api/v1/auth/logout" or "/api/v1/auth/reset-password";
         if (method == "DELETE" && path.StartsWith("/api/v1/auth/sessions/", StringComparison.Ordinal))
             return Guid.TryParseExact(path["/api/v1/auth/sessions/".Length..], "D", out _);
         if (method == "GET" && path is ("/api/v1/auth/me" or "/api/v1/auth/sessions"))

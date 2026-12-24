@@ -65,13 +65,23 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
     // Login consumes a TOTP counter and creates its session in the same transaction.
     // An enabled enrollment is never bypassed when the encryption key is unavailable.
     public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default, string? recoveryCode = null, bool requireMfa = false,
-        BrowserMfa? browser = null, string? proof = null, Action<long, DateTime>? verified = null)
+        BrowserMfa? browser = null, string? proof = null, Action<long, DateTime>? verified = null, VerifiedAccount? login = null)
     {
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await LockAccountAsync(conn, tx, accountId, token)) return false;
         var row = await ReadAsync(conn, tx, accountId, token);
+        // A concurrent reset may have changed the password after VerifyAsync.
+        if (login is not null)
+        {
+            await using var check = conn.CreateCommand();
+            check.Transaction = tx;
+            check.CommandText = "SELECT password_hash FROM panel_accounts WHERE account_id=@id";
+            check.Parameters.AddWithValue("@id", accountId.ToString("D"));
+            if (login.Id != accountId || login.VerifiedHash is null ||
+                !string.Equals(login.VerifiedHash, await check.ExecuteScalarAsync(token) as string, StringComparison.Ordinal)) return false;
+        }
         if (requireMfa && row?.Enabled != true) return false;
         long? verifiedCounter = null;
         var remembered = requireMfa && row?.Enabled == true && string.IsNullOrEmpty(code)
@@ -131,6 +141,50 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
             codes.Add(code);
         }
         return codes;
+    }
+
+    public async Task<Guid?> ResetPasswordAsync(string? username, string? recoveryCode, string? code,
+        string? newPassword, CancellationToken token = default)
+    {
+        if (protector is null || !MariaDbAccountStore.ValidUsername(username) ||
+            recoveryCode is not { Length: 32 } || !recoveryCode.All(char.IsAsciiHexDigit) ||
+            code is not { Length: 6 } || !code.All(char.IsAsciiDigit) ||
+            newPassword is not { Length: >= 12 and <= 1024 } || string.IsNullOrWhiteSpace(newPassword)) return null;
+
+        // Pay the hashing cost before lookup, outside the transaction, even for unknown users.
+        var hash = new PasswordCredentials().Hash(newPassword);
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT account_id FROM panel_accounts WHERE username=@name AND enabled=1 FOR UPDATE";
+        cmd.Parameters.AddWithValue("@name", username);
+        Guid id;
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+        {
+            if (!await reader.ReadAsync(token)) return null;
+            id = reader.GetGuid(0);
+        }
+        var row = await ReadAsync(conn, tx, id, token);
+        if (row?.Enabled != true || Match(id, row, code) is not long counter ||
+            !await ConsumeRecoveryCodeAsync(conn, tx, id, recoveryCode, token)) return null;
+
+        cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+        cmd.Parameters.AddWithValue("@counter", counter);
+        cmd.CommandText = "UPDATE account_totp SET last_counter=@counter WHERE account_id=@id AND enabled=1 AND last_counter<@counter";
+        if (await cmd.ExecuteNonQueryAsync(token) != 1) return null;
+        cmd.Parameters.AddWithValue("@hash", hash);
+        cmd.CommandText = "UPDATE panel_accounts SET password_hash=@hash WHERE account_id=@id AND enabled=1";
+        if (await cmd.ExecuteNonQueryAsync(token) != 1) return null;
+        cmd.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@id AND revoked_utc IS NULL";
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.CommandText = "DELETE FROM account_login_limits WHERE account_id=@id";
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.CommandText = "INSERT INTO audit_events(event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES(UUID(),UTC_TIMESTAMP(6),@id,'auth.password.reset',@id,'success',UUID())";
+        await cmd.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return id;
     }
 
     private static async Task<bool> ConsumeRecoveryCodeAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, string code, CancellationToken token)
