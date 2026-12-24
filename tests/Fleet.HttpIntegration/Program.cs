@@ -157,6 +157,9 @@ try
             {
                 await File.WriteAllBytesAsync(workerPfx, first.Export(X509ContentType.Pfx, workerPassword));
                 await WindowsIisAcceptance.RunAsync(db, Path.Combine(dir, "iis-root"), manifest, caPath, workerPfx, workerPassword);
+                // Restore the fixture consumed by the telemetry assertions after the live worker stops.
+                Assert((await agentOne.PostAsJsonAsync("/agent/v1/telemetry", snapshot)).IsSuccessStatusCode,
+                    "Could not restore the telemetry fixture after real Agent execution.");
             }
             finally { File.Delete(workerPfx); File.Delete(manifest); }
         }
