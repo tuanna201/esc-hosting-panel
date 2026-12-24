@@ -276,8 +276,39 @@ WHERE s.subscription_id=@subscription AND s.tenant_id=@tenant";
         if(!ValidId(code)||code!.Length>64||string.IsNullOrWhiteSpace(name)||name.Length>128||x.MaxWebsites is <1 or >1000||x.MaxDomainsPerSite is <1 or >1000||x.MaxDatabasesPerSite is <0 or >1000||x.MaxBackupSetsPerSite is <0 or >1000||x.MaxScheduledTasksPerSite is <0 or >1000||x.MaxTransferAccountsPerSite is <0 or >1000||x.DiskQuotaMb is <128 or >10485760||x.BandwidthQuotaMbMonth is <128 or >104857600||x.DatabaseQuotaMb is <64 or >1048576||x.BackupRetentionDays is <1 or >365||x.CpuLimitPercent is <0 or >100||(x.PrivateMemoryMb!=0&&x.PrivateMemoryMb is <128 or >1048576))throw new ArgumentException("Invalid service plan.");
     }
     private static async Task<bool> AuthorizeSessionAsync(MySqlConnection conn,MySqlTransaction tx,Guid account,Guid session,CancellationToken token){await using var s=conn.CreateCommand();s.Transaction=tx;s.CommandText="SELECT session_id FROM panel_sessions WHERE account_id=@a AND session_id=@s AND revoked_utc IS NULL AND expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";s.Parameters.AddWithValue("@a",account.ToString("D"));s.Parameters.AddWithValue("@s",session.ToString("D"));return await s.ExecuteScalarAsync(token) is not null;}
-    private static async Task<bool> AuthorizeAdminAsync(MySqlConnection conn,MySqlTransaction tx,Guid account,Guid session,CancellationToken token){if(!await AuthorizeSessionAsync(conn,tx,account,session,token))return false;await using var a=conn.CreateCommand();a.Transaction=tx;a.CommandText="SELECT account_id FROM panel_accounts WHERE account_id=@a AND enabled=1 AND role_name='Admin' FOR UPDATE";a.Parameters.AddWithValue("@a",account.ToString("D"));return await a.ExecuteScalarAsync(token) is not null;}
-    private static async Task<bool> AuthorizeTenantAsync(MySqlConnection conn,MySqlTransaction tx,Guid account,Guid session,string tenant,CancellationToken token){if(!await AuthorizeSessionAsync(conn,tx,account,session,token))return false;await using var a=conn.CreateCommand();a.Transaction=tx;a.CommandText="SELECT role_name FROM panel_accounts WHERE account_id=@a AND enabled=1 FOR UPDATE";a.Parameters.AddWithValue("@a",account.ToString("D"));var role=await a.ExecuteScalarAsync(token) as string;if(role=="Admin")return true;if(role is not("Reseller" or "Customer"))return false;await using var m=conn.CreateCommand();m.Transaction=tx;m.CommandText="SELECT tenant_id FROM account_tenants WHERE account_id=@a AND tenant_id=@tenant FOR UPDATE";m.Parameters.AddWithValue("@a",account.ToString("D"));m.Parameters.AddWithValue("@tenant",tenant);return await m.ExecuteScalarAsync(token) is not null;}
+    private static async Task<string?> ReadEnabledRoleAsync(MySqlConnection conn, MySqlTransaction tx,
+        Guid accountId, CancellationToken token)
+    {
+        // Website, job, and account operations take the account lock before the session lock.
+        await using var command = conn.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = "SELECT role_name FROM panel_accounts WHERE account_id=@account AND enabled=1 FOR UPDATE";
+        command.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        return await command.ExecuteScalarAsync(token) as string;
+    }
+
+    private static async Task<bool> AuthorizeAdminAsync(MySqlConnection conn, MySqlTransaction tx,
+        Guid accountId, Guid sessionId, CancellationToken token)
+    {
+        var role = await ReadEnabledRoleAsync(conn, tx, accountId, token);
+        return role == "Admin" && await AuthorizeSessionAsync(conn, tx, accountId, sessionId, token);
+    }
+
+    private static async Task<bool> AuthorizeTenantAsync(MySqlConnection conn, MySqlTransaction tx,
+        Guid accountId, Guid sessionId, string tenant, CancellationToken token)
+    {
+        var role = await ReadEnabledRoleAsync(conn, tx, accountId, token);
+        if (role is not ("Admin" or "Reseller" or "Customer") ||
+            !await AuthorizeSessionAsync(conn, tx, accountId, sessionId, token)) return false;
+        if (role == "Admin") return true;
+
+        await using var membership = conn.CreateCommand();
+        membership.Transaction = tx;
+        membership.CommandText = "SELECT tenant_id FROM account_tenants WHERE account_id=@account AND tenant_id=@tenant FOR UPDATE";
+        membership.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        membership.Parameters.AddWithValue("@tenant", tenant);
+        return await membership.ExecuteScalarAsync(token) is not null;
+    }
     private static async Task AuditAsync(MySqlConnection conn,MySqlTransaction tx,Guid actor,string action,string target,Guid correlation,CancellationToken token){await using var a=conn.CreateCommand();a.Transaction=tx;a.CommandText="INSERT INTO audit_events(event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES(@e,UTC_TIMESTAMP(6),@a,@action,@target,'success',@c)";a.Parameters.AddWithValue("@e",Guid.NewGuid().ToString("D"));a.Parameters.AddWithValue("@a",actor.ToString("D"));a.Parameters.AddWithValue("@action",action);a.Parameters.AddWithValue("@target",target);a.Parameters.AddWithValue("@c",correlation.ToString("D"));await a.ExecuteNonQueryAsync(token);}
     private static bool ValidId(string? value)=>value is {Length:>0 and <=128}&&value.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.');
     private static bool ValidOptionalId(string? value,int max)=>value is null||value.Length==0||(value.Length<=max&&value.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.'));
