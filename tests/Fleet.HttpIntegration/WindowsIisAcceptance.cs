@@ -9,7 +9,21 @@ internal static class WindowsIisAcceptance
 {
     private sealed record Site(Guid JobId, string Hostname);
 
-    internal static async Task RunAsync(string db, string root, string manifest, string ca, string pfx, string password, bool rejectFsrm = false)
+    private static async Task<bool> ServesWelcomePageAsync(HttpClient http, string hostname)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:49377/index.html");
+        request.Headers.Host = hostname;
+        try
+        {
+            using var response = await http.SendAsync(request);
+            return response.StatusCode == HttpStatusCode.OK &&
+                await response.Content.ReadAsStringAsync() == "ESC hosting lab test";
+        }
+        catch (HttpRequestException) { return false; }
+    }
+
+    internal static async Task RunAsync(string db, string root, string manifest, string ca, string pfx, string password,
+        bool rejectFsrm = false, Func<string, Task>? changeSubscriptionStatus = null)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         using var identity = WindowsIdentity.GetCurrent();
@@ -39,6 +53,8 @@ internal static class WindowsIisAcceptance
         start.Environment["ESC_AGENT_LAB_SERVICE"] = "1";
         start.Environment["ESC_AGENT_LAB_STDIN_SHUTDOWN"] = "1";
         start.Environment["ESC_AGENT_LAB_EXECUTE_IIS"] = "DISPOSABLE_VM_ONLY";
+        if (changeSubscriptionStatus is not null)
+            start.Environment["ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS"] = "DISPOSABLE_VM_ONLY";
         if (!rejectFsrm)
         {
             start.Environment["ESC_AGENT_LAB_FSRM"] = "DISPOSABLE_VM_ONLY";
@@ -95,12 +111,40 @@ internal static class WindowsIisAcceptance
                     Console.WriteLine($"PASS Agent reports needsAttention and clears lease after FSRM rejection for {site.Hostname}");
                     continue;
                 }
-                using var request = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:49377/index.html");
-                request.Headers.Host = site.Hostname;
-                using var response = await http.SendAsync(request);
-                if (response.StatusCode != HttpStatusCode.OK || await response.Content.ReadAsStringAsync() != "ESC hosting lab test")
-                    throw new InvalidOperationException($"IIS response mismatch for {site.Hostname}: {response.StatusCode}");
+                if (!await ServesWelcomePageAsync(http, site.Hostname))
+                    throw new InvalidOperationException($"IIS response mismatch for {site.Hostname}.");
                 Console.WriteLine($"PASS Windows Agent succeeded and IIS HTTP 200 for {site.Hostname}");
+            }
+
+            if (changeSubscriptionStatus is not null)
+            {
+                foreach (var (status, operation, shouldServe) in new[]
+                         { ("suspended", "stop", false), ("active", "start", true) })
+                {
+                    await changeSubscriptionStatus(status);
+                    foreach (var site in sites)
+                    {
+                        await using var command = connection.CreateCommand();
+                        command.CommandText = """
+                            SELECT state FROM website_operations
+                            WHERE site_id=@site AND operation_kind=@operation ORDER BY created_utc DESC LIMIT 1
+                            """;
+                        command.Parameters.AddWithValue("@site", site.JobId.ToString("D"));
+                        command.Parameters.AddWithValue("@operation", operation);
+                        string? state = null;
+                        for (var attempt = 0; attempt < 90; attempt++)
+                        {
+                            if (agent.HasExited) throw new InvalidOperationException("Agent exited early.");
+                            state = (string?)await command.ExecuteScalarAsync();
+                            if (state is "succeeded" or "needsAttention") break;
+                            await Task.Delay(1000);
+                        }
+                        if (state != "succeeded") throw new InvalidOperationException($"Expected IIS {operation} for {site.Hostname}: {state}.");
+                        if (await ServesWelcomePageAsync(http, site.Hostname) != shouldServe)
+                            throw new InvalidOperationException($"IIS HTTP did not reflect {operation} for {site.Hostname}.");
+                        Console.WriteLine($"PASS subscription {status}: Agent {operation} and IIS HTTP verified for {site.Hostname}");
+                    }
+                }
             }
         }
         catch

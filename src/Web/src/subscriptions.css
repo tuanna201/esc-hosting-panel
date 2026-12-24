@@ -1,0 +1,10 @@
+.subscription-filters { display:flex; flex-wrap:wrap; align-items:flex-end; gap:12px; margin:16px 0 0; }
+.subscription-filters label { margin:0; min-width:150px; }
+.subscription-filters label:first-child { flex:1 1 320px; max-width:500px; }
+.subscription-filters button { margin-bottom:0; }
+.subscriptions-page .domain-pagination { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+.subscription-quota { display:block; margin-top:4px; color:#725716; }
+.subscriptions-page td .actions { margin:0; flex-wrap:wrap; }
+.subscriptions-page .onboarding-step fieldset { border:0; margin:0; padding:0; min-width:0; }
+.subscriptions-page .onboarding-step legend { font-weight:600; }
+@media (max-width:700px) { .subscription-filters label:first-child { flex-basis:100%; } }

@@ -24,7 +24,7 @@ export function helpText(page,lang) {
   const tips={
     home:['Xem tình trạng API, máy chủ và gói của tenant được chọn. Mở chức năng chi tiết để thao tác.','Review API, server and selected-tenant status; open a module to act.'],
     websites:['Chọn tenant và gói còn hoạt động; kiểm tra máy chủ, tên miền trước khi xếp hàng. Trạng thái tác vụ không chứng minh website đang chạy.','Select tenant and active subscription; verify server and domain before enqueueing. A job state does not prove the site is online.'],
-    subscriptions:['Chọn tenant, xem gói và bấm xem sử dụng để đối chiếu quota.','Choose a tenant and view usage to check quotas.'],
+    subscriptions:['Tìm thuê bao và mở Mức sử dụng để xem dung lượng, lưu lượng và hạn mức.','Find a subscription and open Usage to review storage, traffic and limits.'],
     backup:['Chọn website; tải danh sách backup và kiểm tra checksum, thời hạn trước khi phục hồi.','Select a website; review backups, checksums and retention before restoring.'],
     databases:['Chọn website; xem engine được bật trên máy chủ và danh sách database.','Choose a website; inspect enabled engines and databases.'],
     files:['Chọn website; chỉ sử dụng đường dẫn tương đối trong Document Root.','Choose a website; use relative paths inside Document Root only.'],

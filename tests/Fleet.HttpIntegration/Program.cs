@@ -86,6 +86,7 @@ try
     var customerToken=await Login("http-user-"+nonce);var adminToken=await Login("http-admin-"+nonce);
     api.DefaultRequestHeaders.Authorization=new("Bearer",customerToken);
     Assert((await api.GetAsync("/api/v1/admin/servers/fleet")).StatusCode==HttpStatusCode.Forbidden,"Customer fleet access allowed.");
+    Assert((await api.GetAsync("/api/v1/admin/subscriptions")).StatusCode==HttpStatusCode.Forbidden,"Customer subscription administration access allowed.");
     api.DefaultRequestHeaders.Authorization=new("Bearer",adminToken);
     Assert((await api.GetAsync("/api/v1/admin/servers/fleet")).IsSuccessStatusCode,"Admin fleet read failed.");
     var snapshot=new AgentTelemetry(new("http-fixture",DateTimeOffset.UtcNow,20,new(1000,800),new[]{new DiskSnapshot("C",2000,1000)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")}) { Processes = new[]{new ProcessSummary(17,"w3wp-fixture",12345,2.1)}, Network = new NetworkSummary(123,456,1) };
@@ -159,11 +160,18 @@ try
                 // Quota verification and website files belong on the runner's Windows system volume.
                 var systemRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? throw new InvalidOperationException("Missing Windows volume.");
                 var iisRoot = Path.Combine(systemRoot, "esc-iis-ci-" + nonce);
-                await WindowsIisAcceptance.RunAsync(db, iisRoot, manifest, caPath, workerPfx, workerPassword);
-
                 var tenantPath = "/api/v1/tenants/browser-customer-" + nonce;
                 using var subs = JsonDocument.Parse(await api.GetStringAsync(tenantPath + "/subscriptions"));
-                var subscription = subs.RootElement.EnumerateArray().Single();
+                var subscription = subs.RootElement.EnumerateArray()
+                    .Single(row => row.GetProperty("displayName").GetString() == "Browser Customer Fixture Hosting");
+                var hostingId = subscription.GetProperty("subscriptionId").GetGuid();
+                async Task ChangeHostingStatus(string status)
+                {
+                    using var response = await api.PutAsJsonAsync($"/api/v1/admin/subscriptions/{hostingId:D}/status", new { status });
+                    Assert(response.IsSuccessStatusCode, $"Could not set live IIS subscription to {status}: {response.StatusCode}.");
+                }
+                await WindowsIisAcceptance.RunAsync(db, iisRoot, manifest, caPath, workerPfx, workerPassword,
+                    changeSubscriptionStatus: ChangeHostingStatus);
                 var hostname = "quota-reject-" + nonce + ".example.invalid";
                 var site = new { serverId = subscription.GetProperty("serverId").GetString(), platform = "windows",
                     name = "quota-reject-" + nonce, hostname, port = 49377,

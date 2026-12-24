@@ -12,6 +12,11 @@ public sealed record SubscriptionSummary(
     string? ExternalSource,string? ExternalServiceId,DateTime StartsUtc,DateTime? EndsUtc,int WebsiteCount,
     string QuotaState="normal",string? ServerId=null);
 
+public sealed record AdminSubscriptionRow(Guid SubscriptionId, string TenantId, string CustomerName,
+    string DisplayName, string PlanCode, string PlanName, string Status, string QuotaState,
+    DateTime CreatedUtc, DateTime? EndsUtc, string? ServerId);
+public sealed record AdminSubscriptionPage(IReadOnlyList<AdminSubscriptionRow> Items, long Total);
+
 public sealed record SubscriptionUsageSummary(
     Guid SubscriptionId,string PlanCode,string PlanName,int WebsiteCount,int MaxWebsites,int DatabaseCount,int BackupCount,
     ulong DiskBytes,int DiskQuotaMb,ulong BandwidthMonthBytes,int BandwidthQuotaMbMonth,bool DiskExceeded,bool BandwidthExceeded,DateTime? MeasuredUtc,
@@ -63,6 +68,52 @@ public sealed class MariaDbServicePlanStore(string connectionString)
         }
         await InsertOrUpdatePlanAsync(conn,tx,planId,code!,name!,limits,enabled,true,token);
         await AuditAsync(conn,tx,accountId,"hosting.plan.update",planId.ToString("D"),planId,token);await tx.CommitAsync(token);return AccountStateResult.Success;
+    }
+
+    public async Task<AdminSubscriptionPage?> ListAdminSubscriptionsAsync(Guid actorId, Guid sessionId,
+        string search, string status, int offset, int size, CancellationToken token)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAdminAsync(conn, tx, actorId, sessionId, token)) return null;
+
+        const string effectiveStatus = "CASE WHEN s.status='active' AND s.ends_utc<=UTC_TIMESTAMP(6) THEN 'expired' ELSE s.status END";
+        const string from = """
+            FROM hosting_subscriptions s
+            JOIN panel_tenants t ON t.tenant_id=s.tenant_id
+            JOIN hosting_service_plans p ON p.plan_id=s.plan_id
+            WHERE (@search='' OR LOCATE(LOWER(@search),LOWER(s.display_name))>0
+                OR LOCATE(LOWER(@search),LOWER(t.display_name))>0
+                OR LOCATE(LOWER(@search),LOWER(CONVERT(t.tenant_id USING utf8mb4)))>0
+                OR LOCATE(LOWER(@search),LOWER(p.display_name))>0
+                OR LOCATE(LOWER(@search),LOWER(CONVERT(p.plan_code USING utf8mb4)))>0)
+            AND (@status='' OR @status =
+            """;
+        var filter = from + " " + effectiveStatus + ")";
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.Parameters.AddWithValue("@search", search);
+        cmd.Parameters.AddWithValue("@status", status);
+        cmd.CommandText = "SELECT COUNT(*) " + filter;
+        var total = Convert.ToInt64(await cmd.ExecuteScalarAsync(token));
+
+        cmd.Parameters.AddWithValue("@size", size);
+        cmd.Parameters.AddWithValue("@offset", offset);
+        cmd.CommandText = """
+            SELECT s.subscription_id,s.tenant_id,t.display_name,s.display_name,p.plan_code,p.display_name,
+                   s.quota_state,s.created_utc,s.ends_utc,s.server_id,
+            """ + " " + effectiveStatus + " " + filter + " ORDER BY s.created_utc DESC,s.subscription_id LIMIT @size OFFSET @offset";
+        var rows = new List<AdminSubscriptionRow>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                rows.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                    reader.GetString(4), reader.GetString(5), reader.GetString(10), reader.GetString(6),
+                    DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
+                    reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
+                    reader.IsDBNull(9) ? null : reader.GetString(9)));
+        await tx.CommitAsync(token);
+        return new(rows, total);
     }
 
     public async Task<IReadOnlyList<SubscriptionSummary>?> ListSubscriptionsAsync(Guid accountId,Guid sessionId,string tenantId,CancellationToken token=default)

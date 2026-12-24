@@ -109,6 +109,53 @@ async function run() {
     await resellerForm.getByRole('button', { name: 'Tạo đại lý', exact: true }).click();
     await page.getByRole('cell', { name: reseller, exact: true }).waitFor();
 
+    await page.locator('nav').getByRole('button', { name: 'Thuê bao', exact: true }).click();
+    const subscriptions = page.locator('.subscriptions-page');
+    const subscriptionName = 'Renewal QA ' + nonce;
+    await subscriptions.getByRole('button', { name: '+ Thêm thuê bao' }).click();
+    const subscriptionForm = subscriptions.locator('form').filter({ hasText: 'Thuê bao mới' });
+    await subscriptionForm.getByLabel('Khách hàng').selectOption(username);
+    await subscriptionForm.getByLabel('Gói dịch vụ').selectOption({ label: 'Browser Hosting Fixture · ' + plan });
+    await subscriptionForm.getByLabel('Tên thuê bao').fill(subscriptionName);
+    const [newSubscription] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'POST' &&
+        new URL(r.url()).pathname === '/api/v1/admin/tenants/' + username + '/subscriptions'),
+      subscriptionForm.getByRole('button', { name: 'Tạo thuê bao', exact: true }).click()
+    ]);
+    assert.equal(newSubscription.status(), 201);
+    const { subscriptionId } = await newSubscription.json();
+    const newRow = subscriptions.getByRole('row').filter({ hasText: subscriptionName });
+    await newRow.getByText('Hoạt động', { exact: true }).waitFor();
+    for (const [action, desired, visibleStatus] of [
+      ['Tạm ngưng', 'suspended', 'Tạm ngưng'], ['Kích hoạt', 'active', 'Hoạt động']
+    ]) {
+      await newRow.getByRole('button', { name: action, exact: true }).click();
+      const [saved] = await Promise.all([
+        page.waitForResponse(r => r.request().method() === 'PUT' &&
+          new URL(r.url()).pathname === '/api/v1/admin/subscriptions/' + subscriptionId + '/status'),
+        subscriptions.getByRole('button', { name: 'Xác nhận', exact: true }).click()
+      ]);
+      assert.ok(saved.ok(), 'Subscription state HTTP ' + saved.status());
+      assert.equal(saved.request().postDataJSON().status, desired);
+      await newRow.getByText(visibleStatus, { exact: true }).waitFor();
+    }
+
+    const search = subscriptions.getByRole('searchbox');
+    await search.fill(username);
+    await subscriptions.getByRole('button', { name: 'Tìm', exact: true }).click();
+    const original = subscriptions.getByRole('row').filter({ hasText: 'Browser Customer Fixture Hosting' });
+    await original.getByText('Browser Customer Fixture Hosting', { exact: true }).waitFor();
+    const [catalog] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'GET' && new URL(r.url()).pathname === websitePath),
+      original.getByRole('button', { name: 'Quản lý website', exact: true }).click()
+    ]);
+    assert.ok(catalog.ok());
+    const websites = await catalog.json();
+    assert.deepEqual(websites.map(site => site.hostname).sort(), [domain, additionalDomain].sort());
+    await page.locator('.domain-card').getByText(domain, { exact: true }).waitFor();
+    await page.locator('.domain-card').getByText(additionalDomain, { exact: true }).waitFor();
+    console.log('PASS browser: subscription created, suspended, activated and website management resolved to the correct customer');
+
     if (manifest) writeFileSync(manifest, JSON.stringify([
       { jobId: firstJob.jobId, hostname: domain }, { jobId: secondJob.jobId, hostname: additionalDomain }
     ]), { flag: 'wx' });
