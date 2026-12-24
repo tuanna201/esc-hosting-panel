@@ -45,8 +45,22 @@ jobs:
                 $ready = $true
                 break
               } catch {
-                if ($attempt -eq 6) { throw }
-                Write-Warning ("Waiting for FSRM to accept a hard quota: " + $_.FullyQualifiedErrorId)
+                $errorId = $_.FullyQualifiedErrorId
+                if ($attempt -eq 6) {
+                  fltmc.exe instances -v $env:SystemDrive
+                  Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='SRMSVC';StartTime=(Get-Date).AddMinutes(-15)} -MaxEvents 8 -ErrorAction SilentlyContinue | Format-List Id,Message
+                  throw
+                }
+                Write-Warning ("Waiting for FSRM to accept a hard quota: " + $errorId)
+                if ($attempt -eq 1 -and $errorId -match '0x80041002') {
+                  $instances = fltmc.exe instances -v $env:SystemDrive | Out-String
+                  if ($instances -notmatch '(?im)^\s*quota\s') {
+                    fltmc.exe load quota
+                    fltmc.exe attach quota $env:SystemDrive
+                  }
+                  Restart-Service SrmSvc
+                  (Get-Service SrmSvc).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+                }
                 Start-Sleep -Seconds 5
               }
             }
