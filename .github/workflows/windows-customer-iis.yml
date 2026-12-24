@@ -31,6 +31,30 @@ jobs:
           if (!$roles.Success -or $roles.RestartNeeded -eq 'Yes') { throw 'IIS/FSRM features are unavailable without reboot' }
           Start-Service W3SVC,SrmSvc
           Get-Service W3SVC,SrmSvc
+          Import-Module FileServerResourceManager -ErrorAction Stop
+          $probe = Join-Path "${env:SystemDrive}\" ('esc-fsrm-ci-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          try {
+            $ready = $false
+            for ($attempt = 1; $attempt -le 6; $attempt++) {
+              try {
+                $quota = Get-FsrmQuota -Path $probe -ErrorAction SilentlyContinue
+                if (!$quota) { New-FsrmQuota -Path $probe -Size 128MB -ErrorAction Stop | Out-Null }
+                $quota = Get-FsrmQuota -Path $probe -ErrorAction Stop
+                if ($quota.SoftLimit -or $quota.Disabled -or $quota.Size -ne 128MB) { throw 'Unexpected probe quota configuration' }
+                $ready = $true
+                break
+              } catch {
+                if ($attempt -eq 6) { throw }
+                Write-Warning ("Waiting for FSRM to accept a hard quota: " + $_.FullyQualifiedErrorId)
+                Start-Sleep -Seconds 5
+              }
+            }
+            if (!$ready) { throw 'FSRM hard quota probe did not pass' }
+          } finally {
+            if (Get-FsrmQuota -Path $probe -ErrorAction SilentlyContinue) { Remove-FsrmQuota -Path $probe -Confirm:$false -ErrorAction Stop }
+            Remove-Item -LiteralPath $probe
+          }
       - name: Build UI and install Chromium
         shell: pwsh
         run: |

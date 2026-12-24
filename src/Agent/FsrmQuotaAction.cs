@@ -26,7 +26,10 @@ internal static class FsrmQuotaAction
         } catch {
             $current = $_.Exception
             while ($null -ne $current.InnerException) { $current = $current.InnerException }
-            Write-Output ('ERROR|' + $current.HResult.ToString('X8', [Globalization.CultureInfo]::InvariantCulture))
+            $qualified = $_.FullyQualifiedErrorId
+            $code = $current.HResult.ToString('X8', [Globalization.CultureInfo]::InvariantCulture)
+            if ($qualified -match '0[xX]([0-9a-fA-F]{8})') { $code = $Matches[1] }
+            Write-Output ('ERROR|' + $code)
             exit 31
         }
         """;
