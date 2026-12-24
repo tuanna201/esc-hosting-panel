@@ -54,7 +54,10 @@ internal static class WindowsIisAcceptance
         start.Environment["ESC_AGENT_LAB_STDIN_SHUTDOWN"] = "1";
         start.Environment["ESC_AGENT_LAB_EXECUTE_IIS"] = "DISPOSABLE_VM_ONLY";
         if (changeSubscriptionStatus is not null)
+        {
             start.Environment["ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS"] = "DISPOSABLE_VM_ONLY";
+            start.Environment["ESC_IIS_LAB_CONFIRM"] = "DISPOSABLE_VM_ONLY";
+        }
         if (!rejectFsrm)
         {
             start.Environment["ESC_AGENT_LAB_FSRM"] = "DISPOSABLE_VM_ONLY";
