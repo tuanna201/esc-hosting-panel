@@ -285,3 +285,12 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .account-panel .forgot-link:hover { text-decoration:underline; }
 .password-reset fieldset { display:grid; gap:14px; margin:0; padding:0; border:0; min-width:0; }
 .password-reset p { line-height:1.5; margin:0; }
+
+.customer-profile > h2 { margin-top: 18px; }
+.customer-profile-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(210px, 270px); gap: 24px; align-items: start; }
+.customer-profile-grid > div { min-width: 0; }
+.customer-profile-card { border: 1px solid var(--border); border-radius: 8px; padding: 16px; background: #f8fbfe; }
+.customer-profile-card h3 { margin: 0; }
+.customer-profile-card dt { color: var(--muted); }
+.customer-profile-card dd { margin: 3px 0 12px; overflow-wrap: anywhere; }
+@media (max-width: 850px) { .customer-profile-grid { grid-template-columns: minmax(0, 1fr); } }
