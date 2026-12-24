@@ -50,7 +50,6 @@ start.ArgumentList.Add(Path.GetFullPath("src/Api/bin/Release/net10.0/Api.dll"));
 var testBrowser = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_CUSTOMER_BROWSER") == "1";
 var testWindowsIis = testBrowser && OperatingSystem.IsWindows() &&
     Environment.GetEnvironmentVariable("ESC_PANEL_TEST_WINDOWS_IIS") == "DISPOSABLE_VM_ONLY";
-if (testWindowsIis) start.Environment["ESC_PANEL_LAB_IIS_SUCCESS"] = "DISPOSABLE_VM_ONLY";
 if (testBrowser)
 {
     start.ArgumentList.Add("--webroot");
@@ -61,6 +60,7 @@ start.Environment["ESC_PANEL_EXPERIMENTAL_AUTH"]="1";start.Environment["ESC_PANE
 start.Environment["ESC_PANEL_JWT_KEY"]=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 start.Environment["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"]="1";start.Environment["ESC_PANEL_AGENT_CA"]=caPath;start.Environment["ESC_PANEL_TLS_PFX"]=pfxPath;start.Environment["ESC_PANEL_TLS_PFX_PASSWORD"]=pfxPassword;
 start.Environment["ESC_PANEL_LAB_STDIN_SHUTDOWN"]="1";
+if (testWindowsIis) start.Environment["ESC_PANEL_LAB_IIS_SUCCESS"] = "DISPOSABLE_VM_ONLY";
 start.Environment["ESC_PANEL_LAB_FIREWALL"]="DISPOSABLE_VM_ONLY";
 start.Environment["ESC_PANEL_FIREWALL_SITE_IPS__"+firstId]="198.51.100.12";
 using var process=Process.Start(start)??throw new Exception("API did not start.");
