@@ -95,6 +95,12 @@ async function run() {
     assert.equal(secondJob.state, 'queued');
     assert.notEqual(secondJob.jobId, firstJob.jobId);
     await profile.getByRole('cell', { name: additionalDomain, exact: true }).waitFor();
+    await page.locator('nav').getByRole('button', { name: 'Tên miền', exact: true }).click();
+    const domains = page.locator('.admin-domain-page');
+    await domains.getByLabel('Tìm tên miền hoặc khách hàng').fill(nonce);
+    await domains.getByRole('button', { name: 'Tìm', exact: true }).click();
+    await domains.getByText(domain, { exact: true }).waitFor();
+    await domains.getByText(additionalDomain, { exact: true }).waitFor();
     await page.locator('nav').getByRole('button', { name: 'Đại lý', exact: true }).click();
     await page.getByRole('button', { name: '+ Thêm đại lý' }).click();
     const resellerForm = page.locator('.customer-page form');

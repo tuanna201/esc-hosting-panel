@@ -130,7 +130,7 @@ try
         using var plan = await api.PostAsJsonAsync("/api/v1/admin/service-plans", new
         {
             planCode, displayName = "Browser Hosting Fixture", enabled = true,
-            maxWebsites = 2, maxDomainsPerSite = 2, maxDatabasesPerSite = 1,
+            maxWebsites = 3, maxDomainsPerSite = 2, maxDatabasesPerSite = 1,
             maxBackupSetsPerSite = 1, maxScheduledTasksPerSite = 1, maxTransferAccountsPerSite = 1,
             diskQuotaMb = 1024, bandwidthQuotaMbMonth = 2048, databaseQuotaMb = 128,
             backupRetentionDays = 7, cpuLimitPercent = 0, privateMemoryMb = 0,
@@ -156,7 +156,26 @@ try
             try
             {
                 await File.WriteAllBytesAsync(workerPfx, first.Export(X509ContentType.Pfx, workerPassword));
-                await WindowsIisAcceptance.RunAsync(db, Path.Combine(dir, "iis-root"), manifest, caPath, workerPfx, workerPassword);
+                // Quota verification and website files belong on the runner's Windows system volume.
+                var systemRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? throw new InvalidOperationException("Missing Windows volume.");
+                var iisRoot = Path.Combine(systemRoot, "esc-iis-ci-" + nonce);
+                await WindowsIisAcceptance.RunAsync(db, iisRoot, manifest, caPath, workerPfx, workerPassword);
+
+                var tenantPath = "/api/v1/tenants/browser-customer-" + nonce;
+                using var subs = JsonDocument.Parse(await api.GetStringAsync(tenantPath + "/subscriptions"));
+                var subscription = subs.RootElement.EnumerateArray().Single();
+                var hostname = "quota-reject-" + nonce + ".example.invalid";
+                var site = new { serverId = subscription.GetProperty("serverId").GetString(), platform = "windows",
+                    name = "quota-reject-" + nonce, hostname, port = 49377,
+                    subscriptionId = subscription.GetProperty("subscriptionId").GetGuid() };
+                using var enqueue = new HttpRequestMessage(HttpMethod.Post, tenantPath + "/websites") { Content = JsonContent.Create(site) };
+                enqueue.Headers.Add("Idempotency-Key", "quota-reject-" + nonce);
+                using var queued = await api.SendAsync(enqueue);
+                Assert(queued.StatusCode == HttpStatusCode.Accepted, $"Could not queue FSRM rejection fixture: {queued.StatusCode}.");
+                using var queuedJson = JsonDocument.Parse(await queued.Content.ReadAsStringAsync());
+                var jobId = queuedJson.RootElement.GetProperty("jobId").GetGuid();
+                await File.WriteAllTextAsync(manifest, JsonSerializer.Serialize(new[] { new { jobId, hostname } }));
+                await WindowsIisAcceptance.RunAsync(db, iisRoot + "-negative", manifest, caPath, workerPfx, workerPassword, rejectFsrm: true);
                 // Restore the fixture consumed by the telemetry assertions after the live worker stops.
                 Assert((await agentOne.PostAsJsonAsync("/agent/v1/telemetry", snapshot)).IsSuccessStatusCode,
                     "Could not restore the telemetry fixture after real Agent execution.");

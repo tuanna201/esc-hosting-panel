@@ -9,7 +9,7 @@ internal static class WindowsIisAcceptance
 {
     private sealed record Site(Guid JobId, string Hostname);
 
-    internal static async Task RunAsync(string db, string root, string manifest, string ca, string pfx, string password)
+    internal static async Task RunAsync(string db, string root, string manifest, string ca, string pfx, string password, bool rejectFsrm = false)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         using var identity = WindowsIdentity.GetCurrent();
@@ -26,7 +26,7 @@ internal static class WindowsIisAcceptance
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         new DirectoryInfo(root).Create(security);
         var sites = JsonSerializer.Deserialize<Site[]>(await File.ReadAllTextAsync(manifest), new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        if (sites?.Length != 2 || sites.Any(site => site.JobId == Guid.Empty ||
+        if (sites?.Length != (rejectFsrm ? 1 : 2) || sites.Any(site => site.JobId == Guid.Empty ||
                 !site.Hostname.EndsWith(".example.invalid", StringComparison.Ordinal)))
             throw new InvalidOperationException("Expected two isolated browser jobs.");
 
@@ -39,8 +39,11 @@ internal static class WindowsIisAcceptance
         start.Environment["ESC_AGENT_LAB_SERVICE"] = "1";
         start.Environment["ESC_AGENT_LAB_STDIN_SHUTDOWN"] = "1";
         start.Environment["ESC_AGENT_LAB_EXECUTE_IIS"] = "DISPOSABLE_VM_ONLY";
-        start.Environment["ESC_AGENT_LAB_FSRM"] = "DISPOSABLE_VM_ONLY";
-        start.Environment["ESC_FSRM_LAB_CONFIRM"] = "DISPOSABLE_VM_ONLY";
+        if (!rejectFsrm)
+        {
+            start.Environment["ESC_AGENT_LAB_FSRM"] = "DISPOSABLE_VM_ONLY";
+            start.Environment["ESC_FSRM_LAB_CONFIRM"] = "DISPOSABLE_VM_ONLY";
+        }
         start.Environment["ESC_IIS_LAB_PRIVATE_ROOT"] = root;
         start.Environment["ESC_AGENT_LAB_CLIENT_PFX"] = pfx;
         start.Environment["ESC_AGENT_LAB_CLIENT_PFX_PASSWORD"] = password;
@@ -57,7 +60,11 @@ internal static class WindowsIisAcceptance
             foreach (var site in sites)
             {
                 await using var command = connection.CreateCommand();
-                command.CommandText = "SELECT state FROM provisioning_jobs WHERE job_id=@job AND hostname=@host";
+                command.CommandText = """
+                    SELECT CASE WHEN state IN ('succeeded','needsAttention') AND (lease_token IS NOT NULL OR lease_until_utc IS NOT NULL)
+                           THEN 'uncleared-lease' ELSE state END
+                    FROM provisioning_jobs WHERE job_id=@job AND hostname=@host
+                    """;
                 command.Parameters.AddWithValue("@job", site.JobId.ToString("D"));
                 command.Parameters.AddWithValue("@host", site.Hostname);
                 string? state = null;
@@ -68,10 +75,26 @@ internal static class WindowsIisAcceptance
                     if (state is not ("queued" or "leased")) break;
                     await Task.Delay(1000);
                 }
-                if (state != "succeeded") throw new InvalidOperationException($"Agent did not succeed for {site.Hostname}: {state}");
+                var expected = rejectFsrm ? "needsAttention" : "succeeded";
+                if (state != expected) throw new InvalidOperationException($"Expected {expected} for {site.Hostname}: {state}");
                 var journal = Path.Combine(root, $"ESCJOB_{site.JobId:N}.jsonl");
-                if (!(await File.ReadAllTextAsync(journal)).Contains("\"state\":\"accepted\"", StringComparison.Ordinal))
+                string receipt = "";
+                for (var attempt = 0; attempt < 20; attempt++)
+                {
+                    receipt = await File.ReadAllTextAsync(journal);
+                    if (receipt.Contains("\"state\":\"accepted\"", StringComparison.Ordinal)) break;
+                    await Task.Delay(100);
+                }
+                if (!receipt.Contains("\"state\":\"accepted\"", StringComparison.Ordinal))
                     throw new InvalidOperationException("Agent completion receipt is missing.");
+                if (rejectFsrm)
+                {
+                    if (!receipt.Contains("fsrm-execution-disabled", StringComparison.Ordinal) ||
+                        receipt.Contains("site-started", StringComparison.Ordinal))
+                        throw new InvalidOperationException("FSRM rejection did not stop IIS setup.");
+                    Console.WriteLine($"PASS Agent reports needsAttention and clears lease after FSRM rejection for {site.Hostname}");
+                    continue;
+                }
                 using var request = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:49377/index.html");
                 request.Headers.Host = site.Hostname;
                 using var response = await http.SendAsync(request);

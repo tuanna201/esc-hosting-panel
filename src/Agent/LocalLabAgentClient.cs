@@ -130,45 +130,89 @@ public sealed partial class LocalLabAgentClient : IDisposable
         using var response = await http.PostAsync("/agent/v1/jobs/claim", null, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
         response.EnsureSuccessStatusCode();
-        var lease = await response.Content.ReadFromJsonAsync<LabLease>(cancellationToken) ?? throw new InvalidOperationException("Missing job.");
-        var valid = lease.JobId != Guid.Empty && lease.LeaseToken != Guid.Empty &&
+        // Finish reading the claim even if the host starts shutting down after the server awarded it.
+        using var claimRead = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var lease = await response.Content.ReadFromJsonAsync<LabLease>(claimRead.Token) ?? throw new InvalidOperationException("Missing job.");
+        if (lease.JobId == Guid.Empty || lease.LeaseToken == Guid.Empty)
+            throw new InvalidOperationException("Invalid job or lease identity.");
+        var valid =
             lease.Platform == "windows" && lease.Site is not null &&
             (lease.SubscriptionId is null || (lease.SubscriptionId!=Guid.Empty && lease.DiskQuotaMb is >=128 and <=10_485_760)) &&
             SiteValidator.Validate(lease.Site).Count == 0 &&
             (AgentExecutionPolicy.ProductionEnabled || (lease.Site.Hostname!.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase) && lease.Site.Port == 49377)) &&
             lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(30);
         var success = false;
+        var stage = "validate";
+        var failure = valid ? "provisioning-failed" : "invalid-lease";
         LocalJobJournal? journal = null;
         try
         {
-            if (valid)
+            try
             {
-                journal = LocalJobJournal.Create(privateRoot, lease.JobId);
-                var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion);
-                if(lease.StorageLayoutVersion==2 && lease.SubscriptionId is { } subscriptionId)
+                if (valid)
                 {
-                    if(!AgentExecutionPolicy.Allows("ESC_AGENT_LAB_FSRM"))
-                        throw new InvalidOperationException("FSRM hard quota is required for subscription provisioning.");
-                    var quotaResult=await FsrmQuotaAction.EnsureHardQuotaAsync(ManagedStorageLayout.SubscriptionRoot(privateRoot,subscriptionId),lease.DiskQuotaMb!.Value,cancellationToken);
-                    if(!quotaResult.Success)throw new InvalidOperationException("FSRM hard quota could not be verified.");
-                    await journal.RecordAsync("fsrm","hard-quota-verified",cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    stage = "journal";
+                    journal = LocalJobJournal.Create(privateRoot, lease.JobId);
+                    stage = "storage";
+                    var siteParent = ManagedStorageLayout.SiteParent(privateRoot, lease.SubscriptionId, lease.StorageLayoutVersion);
+                    if (lease.StorageLayoutVersion == 2 && lease.SubscriptionId is { } subscriptionId)
+                    {
+                        stage = "fsrm";
+                        if (!AgentExecutionPolicy.Allows("ESC_AGENT_LAB_FSRM"))
+                        {
+                            failure = "fsrm-execution-disabled";
+                            throw new InvalidOperationException("FSRM hard quota is required for subscription provisioning.");
+                        }
+                        await journal.RecordAsync(stage, "hard-quota-starting", cancellationToken);
+                        var quota = await FsrmQuotaAction.EnsureHardQuotaAsync(
+                            ManagedStorageLayout.SubscriptionRoot(privateRoot, subscriptionId), lease.DiskQuotaMb!.Value, cancellationToken);
+                        if (!quota.Success)
+                        {
+                            failure = quota.ErrorCode ?? "fsrm-verification-failed";
+                            throw new InvalidOperationException("FSRM hard quota could not be verified.");
+                        }
+                        await journal.RecordAsync(stage, "hard-quota-verified", cancellationToken);
+                    }
+                    stage = "iis";
+                    var name = IisPoolCreateStep.PoolName(lease.JobId);
+                    var directory = Path.Combine(Path.GetFullPath(siteParent), name);
+                    var steps = WindowsSitePlan.Create(lease.JobId, siteParent, lease.Site!.Hostname!, lease.Site.Port).ToList();
+                    steps.Add(new LabWelcomePageStep(directory));
+                    steps.Add(new LabSiteStartStep(lease.JobId, lease.Site.Hostname!, lease.Site.Port, directory, journal));
+                    var result = await ProvisioningWorkflow.ExecuteJournaledAsync(steps, journal, cancellationToken);
+                    success = result.Outcome == ProvisioningOutcome.Completed;
                 }
-                var name = IisPoolCreateStep.PoolName(lease.JobId);
-                var directory = Path.Combine(Path.GetFullPath(siteParent), name);
-                var steps = WindowsSitePlan.Create(lease.JobId, siteParent, lease.Site!.Hostname!, lease.Site.Port).ToList();
-                steps.Add(new LabWelcomePageStep(directory));
-                steps.Add(new LabSiteStartStep(lease.JobId, lease.Site.Hostname!, lease.Site.Port, directory, journal));
-                var result = await ProvisioningWorkflow.ExecuteJournaledAsync(steps, journal, cancellationToken);
-                success = result.Outcome == ProvisioningOutcome.Completed;
             }
-            if (journal is not null) await journal.RecordAsync("report", "starting", CancellationToken.None);
-            using var report = await http.PostAsJsonAsync($"/agent/v1/jobs/{lease.JobId:D}/complete", new { leaseToken = lease.LeaseToken, verifiedSuccess = success }, cancellationToken);
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                failure = "agent-stopping";
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                Console.Error.WriteLine($"Job {lease.JobId:D}: {stage} failed ({failure}; {error.GetType().Name}).");
+            }
+
+            if (!success) await RecordCompletionStageAsync(journal, stage, failure);
+            await RecordCompletionStageAsync(journal, "report", "starting");
+            // A trusted claim must be completed even if local setup failed or the worker is stopping.
+            using var reportDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var report = await http.PostAsJsonAsync($"/agent/v1/jobs/{lease.JobId:D}/complete",
+                new { leaseToken = lease.LeaseToken, verifiedSuccess = success }, reportDeadline.Token);
             report.EnsureSuccessStatusCode();
-            if (journal is not null) await journal.RecordAsync("report", "accepted", CancellationToken.None);
+            await RecordCompletionStageAsync(journal, "report", "accepted");
             return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
         }
         finally { journal?.Dispose(); }
     }
+    private static async Task RecordCompletionStageAsync(LocalJobJournal? journal, string stage, string state)
+    {
+        if (journal is null) return;
+        try { await journal.RecordAsync(stage, state, CancellationToken.None); }
+        catch (IOException) { Console.Error.WriteLine($"Could not write provisioning journal for {stage}."); }
+        catch (UnauthorizedAccessException) { Console.Error.WriteLine($"Could not write provisioning journal for {stage}."); }
+    }
+
     internal async Task<LabAgentResult> VerifyRetainedBackupOnceAsync(string privateRoot,CancellationToken cancellationToken=default)
     {
         if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
