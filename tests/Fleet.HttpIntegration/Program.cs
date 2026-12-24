@@ -46,6 +46,12 @@ var caPath=Path.Combine(dir,"ca.cer");var pfxPath=Path.Combine(dir,"server.pfx")
 await File.WriteAllBytesAsync(caPath,root.Export(X509ContentType.Cert));await File.WriteAllBytesAsync(pfxPath,serverCert.Export(X509ContentType.Pfx,pfxPassword));
 var start=new ProcessStartInfo(Environment.GetEnvironmentVariable("ESC_PANEL_TEST_DOTNET")??"dotnet"){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,RedirectStandardInput=true};
 start.ArgumentList.Add(Path.GetFullPath("src/Api/bin/Release/net10.0/Api.dll"));
+var testBrowser = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_CUSTOMER_BROWSER") == "1";
+if (testBrowser)
+{
+    start.ArgumentList.Add("--webroot");
+    start.ArgumentList.Add(Path.GetFullPath("src/Web/dist"));
+}
 foreach(var name in start.Environment.Keys.Where(k=>k.StartsWith("ESC_",StringComparison.Ordinal)).ToArray())start.Environment.Remove(name);
 start.Environment["ESC_PANEL_EXPERIMENTAL_AUTH"]="1";start.Environment["ESC_PANEL_DATABASE"]=db;
 start.Environment["ESC_PANEL_JWT_KEY"]=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
@@ -114,6 +120,30 @@ try
     Assert((await agentTwo.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"Second agent telemetry rejected.");
     Assert((await rogue.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Unregistered certificate accepted.");
     Assert((await api.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Plain HTTP agent accepted.");
+    if (testBrowser)
+    {
+        var planCode = "browser-" + nonce;
+        using var plan = await api.PostAsJsonAsync("/api/v1/admin/service-plans", new
+        {
+            planCode, displayName = "Browser Hosting Fixture", enabled = true,
+            maxWebsites = 2, maxDomainsPerSite = 2, maxDatabasesPerSite = 1,
+            maxBackupSetsPerSite = 1, maxScheduledTasksPerSite = 1, maxTransferAccountsPerSite = 1,
+            diskQuotaMb = 1024, bandwidthQuotaMbMonth = 2048, databaseQuotaMb = 128,
+            backupRetentionDays = 7, cpuLimitPercent = 0, privateMemoryMb = 0,
+            allowPhp = false, allowAspnet = false, allowSsl = false
+        });
+        Assert(plan.IsSuccessStatusCode, $"Could not seed browser test plan ({plan.StatusCode}).");
+        var browserStart = new ProcessStartInfo("node") { UseShellExecute = false };
+        browserStart.ArgumentList.Add("src/Web/tests/customer-mariadb.cjs");
+        browserStart.Environment["ESC_BROWSER_TEST_ADMIN"] = "http-admin-" + nonce;
+        browserStart.Environment["ESC_BROWSER_TEST_PASSWORD"] = password;
+        browserStart.Environment["ESC_BROWSER_TEST_NONCE"] = nonce;
+        browserStart.Environment["ESC_BROWSER_TEST_PLAN"] = planCode;
+        using var browserTest = Process.Start(browserStart) ?? throw new Exception("Browser test could not start.");
+        try { await browserTest.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2)); }
+        finally { if (!browserTest.HasExited) browserTest.Kill(entireProcessTree: true); }
+        Assert(browserTest.ExitCode == 0, "Customer browser test failed.");
+    }
     using(var fleetJson=JsonDocument.Parse(await api.GetStringAsync("/api/v1/admin/servers/fleet")))
     {
         var agentSnapshot=fleetJson.RootElement.EnumerateArray().Single(x=>x.GetProperty("serverId").GetString()==firstId).GetProperty("snapshot");

@@ -42,7 +42,21 @@ jobs:
         run: dotnet run --project tests/Fleet.Integration/Fleet.Integration.csproj --configuration Release
       - name: Build API for HTTP and mTLS integration
         run: dotnet build src/Api/Api.csproj --configuration Release
-      - name: HTTP RBAC and two-agent certificate lifecycle
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: src/Web/package-lock.json
+      - name: Build web and install browser for MariaDB onboarding test
+        run: |
+          npm ci --prefix src/Web --no-audit --no-fund
+          npm run build --prefix src/Web
+          npm install --prefix "$RUNNER_TEMP/customer-browser" --no-save playwright@1.58.2
+          "$RUNNER_TEMP/customer-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: HTTP RBAC, agent lifecycle and customer onboarding with MariaDB
+        env:
+          ESC_PANEL_TEST_CUSTOMER_BROWSER: '1'
+          NODE_PATH: ${{ runner.temp }}/customer-browser/node_modules
         run: dotnet run --project tests/Fleet.HttpIntegration/Fleet.HttpIntegration.csproj --configuration Release
       - name: Build and check the local administrator bootstrap guard
         run: |

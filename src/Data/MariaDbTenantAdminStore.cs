@@ -4,6 +4,7 @@ namespace Esc.Panel.Data;
 
 public sealed record TenantSummary(string TenantId, string DisplayName, DateTime CreatedUtc);
 public sealed record TenantMembership(Guid AccountId, string Username, string Role);
+public sealed record AdminCustomerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, string? TenantId, string? CustomerName, string? SubscriptionNames, string? Hostnames, int WebsiteCount, string? ServerIds);
 
 public sealed class MariaDbTenantAdminStore(string connectionString)
 {
@@ -20,6 +21,50 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         await using (var rows = await cmd.ExecuteReaderAsync(token))
             while (await rows.ReadAsync(token))
                 result.Add(new(rows.GetString(0), rows.GetString(1), DateTime.SpecifyKind(rows.GetDateTime(2), DateTimeKind.Utc)));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    public async Task<IReadOnlyList<AdminCustomerSummary>?> ListCustomersAsync(Guid actorId, Guid sessionId, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT a.account_id,a.username,a.enabled,a.created_utc,
+                   t.tenant_id,t.display_name,
+                   GROUP_CONCAT(DISTINCT CONCAT(hs.display_name,CASE WHEN hs.status='active' THEN '' ELSE CONCAT(' (',hs.status,')') END) ORDER BY hs.display_name SEPARATOR ', '),
+                   GROUP_CONCAT(DISTINCT d.hostname ORDER BY d.hostname SEPARATOR ', '),
+                   COUNT(DISTINCT w.site_id),
+                   COALESCE(GROUP_CONCAT(DISTINCT w.server_id ORDER BY w.server_id SEPARATOR ', '),
+                            GROUP_CONCAT(DISTINCT ts.server_id ORDER BY ts.server_id SEPARATOR ', '))
+            FROM panel_accounts a
+            LEFT JOIN account_tenants m ON m.account_id=a.account_id
+            LEFT JOIN panel_tenants t ON t.tenant_id=m.tenant_id
+            LEFT JOIN hosting_subscriptions hs ON hs.tenant_id=t.tenant_id
+            LEFT JOIN hosting_websites w ON w.tenant_id=t.tenant_id
+            LEFT JOIN hosting_domains d ON d.site_id=w.site_id
+            LEFT JOIN tenant_servers ts ON ts.tenant_id=t.tenant_id
+            WHERE a.role_name='Customer'
+            GROUP BY a.account_id,a.username,a.enabled,a.created_utc,t.tenant_id,t.display_name
+            ORDER BY MAX(COALESCE(t.created_utc,a.created_utc)) DESC,a.username
+            LIMIT 500
+            """;
+        var result = new List<AdminCustomerSummary>();
+        await using (var rows = await cmd.ExecuteReaderAsync(token))
+            while (await rows.ReadAsync(token))
+                result.Add(new(
+                    Guid.Parse(rows.GetString(0)), rows.GetString(1), rows.GetBoolean(2),
+                    DateTime.SpecifyKind(rows.GetDateTime(3), DateTimeKind.Utc),
+                    rows.IsDBNull(4) ? null : rows.GetString(4),
+                    rows.IsDBNull(5) ? null : rows.GetString(5),
+                    rows.IsDBNull(6) ? null : rows.GetString(6),
+                    rows.IsDBNull(7) ? null : rows.GetString(7),
+                    checked((int)rows.GetInt64(8)),
+                    rows.IsDBNull(9) ? null : rows.GetString(9)));
         await tx.CommitAsync(token);
         return result;
     }

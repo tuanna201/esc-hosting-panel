@@ -48,7 +48,7 @@ export default {
     if(!completed.value.subscriptionId){progress.value='Cấp gói hosting';const s=await request('/api/v1/admin/tenants/'+encodeURIComponent(id)+'/subscriptions','POST',{planId:planId.value,displayName:customerName.value.trim()+' Hosting',externalSource:null,externalServiceId:null,endsUtc:null});completed.value.subscriptionId=s.subscriptionId;}
     if(!completed.value.server){progress.value='Phân bổ máy chủ';await request('/api/v1/admin/tenants/'+encodeURIComponent(id)+'/servers/'+encodeURIComponent(serverId.value),'PUT',{assigned:true});completed.value.server=true;}
     if(createWebsite.value){
-     if(!completed.value.siteId){progress.value='Đăng ký website và tên miền';const w=await request('/api/v1/tenants/'+encodeURIComponent(id)+'/websites','POST',{serverId:serverId.value,platform:'windows',name:siteName.value.trim()||host.replaceAll('.','-').slice(0,96),hostname:host,port:80,subscriptionId:completed.value.subscriptionId},{'Idempotency-Key':completed.value.websiteKey||=crypto.randomUUID()});completed.value.siteId=w.siteId;}
+     if(!completed.value.siteId){progress.value='Đăng ký website và tên miền';const w=await request('/api/v1/tenants/'+encodeURIComponent(id)+'/websites','POST',{serverId:serverId.value,platform:'windows',name:siteName.value.trim()||host.replaceAll('.','-').slice(0,63),hostname:host,port:80,subscriptionId:completed.value.subscriptionId},{'Idempotency-Key':completed.value.websiteKey||=crypto.randomUUID()});completed.value.siteId=w.siteId;}
     }
     }
     outcome.value={tenantId:id,accountId:completed.value.accountId,siteId:completed.value.siteId||null};
@@ -59,37 +59,55 @@ export default {
   }
   return {t,hosting,temporary,zone,domain,visible,generate,username,password,tenantId,customerName,planId,hostname,siteName,serverId,createWebsite,plans,servers,busy,error,progress,completed,outcome,loadOptions,submit};
  },
- template:`<section class="onboarding">
- <h3>{{t('Thêm khách hàng mới','Add customer')}}</h3>
+ template:`<section class="onboarding onboarding-simple">
+ <h3>{{t('Tạo host mới','Create hosting')}}</h3>
+ <p class="onboarding-intro">{{t('Tạo tài khoản khách hàng, cấp gói và tạo website trong một lần.','Create a customer login, assign a plan and set up the website in one flow.')}}</p>
  <form v-if="!outcome" @submit.prevent="submit">
- <fieldset :disabled="busy"><legend>{{t('Thông tin liên hệ và truy cập','Contact and access')}}</legend>
- <div class="fields">
- <label>{{t('Tên liên hệ','Contact name')}} *<input v-model.trim="customerName" required maxlength="200" :disabled="!!completed.tenant"></label>
- <label>{{t('Tên đăng nhập','Username')}} *<input v-model.trim="username" required minlength="3" maxlength="64" pattern="[a-z0-9._\\-]+" autocomplete="off" :disabled="!!completed.accountId"></label>
- <label v-if="!completed.accountId">{{t('Mật khẩu','Password')}} *<input :type="visible?'text':'password'" v-model="password" minlength="12" required autocomplete="new-password"></label>
- <div v-if="!completed.accountId" class="actions"><button type="button" @click="generate">{{t('Khởi tạo','Generate')}}</button><button type="button" @click="visible=!visible">{{visible?t('Ẩn','Hide'):t('Hiện','Show')}}</button></div>
- </div>
- <details><summary>{{t('Mã khách hàng tùy chọn','Optional customer ID')}}</summary><input aria-label="Customer ID" v-model.trim="tenantId" :placeholder="username" maxlength="128" pattern="[A-Za-z0-9._\\-]+" :disabled="!!completed.tenant"></details>
- </fieldset>
- <fieldset :disabled="busy"><legend>{{t('Thuê bao','Subscription')}}</legend>
- <label><input type="checkbox" v-model="hosting" :disabled="!!completed.subscriptionId"> {{t('Tạo thuê bao cho khách hàng','Set up hosting')}}</label>
- <template v-if="hosting">
- <div class="fields"><label>{{t('Gói dịch vụ','Service plan')}} *
- <select v-model="planId" required :disabled="!!completed.subscriptionId"><option value="">—</option><option v-for="p in plans" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option></select></label>
- <label>{{t('Máy chủ','Server')}} *<select v-model="serverId" required :disabled="!!completed.server"><option v-for="s in servers" :key="s.serverId" :value="s.serverId">{{s.serverId}}</option></select></label></div>
- <p v-if="!plans.length||!servers.length" class="notice">{{t('Cần gói hoạt động và Agent trực tuyến.','An enabled plan and online Agent are required.')}} <button type="button" @click="loadOptions">{{t('Tải lại','Reload')}}</button></p>
- <label><input type="checkbox" v-model="createWebsite" :disabled="!!completed.websiteKey"> {{t('Tạo website ngay','Create website now')}}</label>
- <template v-if="createWebsite"><h4>{{t('Chọn tên miền','Choose a domain')}}</h4>
- <div class="fields">
- <label><input type="radio" v-model="temporary" :value="false"> {{t('Tên miền đã đăng ký','Registered domain')}}</label>
- <label><input type="radio" v-model="temporary" :value="true"> {{t('Tên miền tạm thời','Temporary subdomain')}}</label>
- </div><div class="fields">
- <label v-if="temporary">{{t('Tên miền gốc bạn quản lý','Zone you manage')}} *<input required v-model.trim="zone" placeholder="demo.example.com"></label>
- <label v-else>{{t('Tên miền','Domain')}} *<input v-model.trim="hostname" required placeholder="example.com" maxlength="253"></label>
- <label>{{t('Tên website (tùy chọn)','Website name (optional)')}}<input v-model.trim="siteName" maxlength="96" :placeholder="domain.replaceAll('.','-').slice(0,96)"></label>
- </div><p v-if="temporary" class="notice">{{domain}} · {{t('Cần trỏ DNS về máy chủ. Panel không tự tạo DNS.','Point DNS to this server separately.')}}</p>
- </template></template></fieldset>
+ <section class="onboarding-step" :aria-disabled="busy">
+  <h4><span class="step-number">1</span>{{t('Tài khoản khách hàng','Customer account')}}</h4>
+  <div class="fields">
+   <label>{{t('Tên khách hàng','Customer name')}} *<input v-model.trim="customerName" required maxlength="200" :disabled="busy||!!completed.tenant"></label>
+   <label>{{t('Tên đăng nhập','Username')}} *<input v-model.trim="username" required minlength="3" maxlength="64" pattern="[a-z0-9._\\-]+" autocomplete="off" :disabled="busy||!!completed.accountId"></label>
+  </div>
+  <div v-if="!completed.accountId" class="password-row">
+   <label>{{t('Mật khẩu','Password')}} *<input :type="visible?'text':'password'" v-model="password" minlength="12" required autocomplete="new-password"></label>
+   <button type="button" class="secondary-button" @click="generate">{{t('Tạo mật khẩu','Generate password')}}</button>
+   <button type="button" class="text-button" @click="visible=!visible">{{visible?t('Ẩn','Hide'):t('Hiện','Show')}}</button>
+  </div>
+  <details class="optional-details"><summary>{{t('Thông tin nâng cao','Advanced options')}}</summary>
+   <label>{{t('Mã khách hàng tùy chọn','Optional customer ID')}}<input v-model.trim="tenantId" :placeholder="username" maxlength="128" pattern="[A-Za-z0-9._\\-]+" :disabled="busy||!!completed.tenant"></label>
+  </details>
+ </section>
+ <section class="onboarding-step" :aria-disabled="busy">
+  <h4><span class="step-number">2</span>{{t('Gói hosting và tên miền','Hosting plan and domain')}}</h4>
+  <label class="toggle-row"><input type="checkbox" v-model="hosting" :disabled="busy||!!completed.subscriptionId"><span><strong>{{t('Tạo hosting và website ngay','Set up hosting and website now')}}</strong><small>{{t('Bỏ chọn nếu chỉ muốn tạo tài khoản khách hàng.','Turn off to create only the customer login.')}}</small></span></label>
+  <template v-if="hosting">
+   <label>{{t('Gói dịch vụ','Service plan')}} *
+    <select v-model="planId" required :disabled="busy||!!completed.subscriptionId"><option value="">— {{t('Chọn gói','Choose a plan')}} —</option><option v-for="p in plans" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option></select>
+   </label>
+   <p v-if="!plans.length||!servers.length" class="notice">{{t('Cần có gói đang bật và máy chủ có Agent trực tuyến.','An enabled plan and an online Agent are required.')}} <button type="button" @click="loadOptions">{{t('Tải lại','Reload')}}</button></p>
+   <div class="domain-picker">
+    <h5>{{t('Tên miền của bạn','Your domain')}}</h5>
+    <div class="domain-options">
+     <label class="domain-option"><input type="radio" v-model="temporary" :value="false" :disabled="busy||!!completed.websiteKey"><span><strong>{{t('Đã có tên miền','I have a domain')}}</strong><small>{{t('Tên miền bạn đã đăng ký','A domain you already registered')}}</small></span></label>
+     <label class="domain-option"><input type="radio" v-model="temporary" :value="true" :disabled="busy||!!completed.websiteKey"><span><strong>{{t('Dùng tên miền tạm','Use a temporary domain')}}</strong><small>{{t('Tạo subdomain để thử hoặc cấu hình DNS sau','Create a subdomain and configure DNS later')}}</small></span></label>
+    </div>
+    <label v-if="temporary">{{t('Tên miền gốc bạn quản lý','Domain you manage')}} *<input required v-model.trim="zone" placeholder="example.com" :disabled="busy||!!completed.websiteKey"></label>
+    <label v-else>{{t('Tên miền đã đăng ký','Registered domain')}} *<input v-model.trim="hostname" required placeholder="example.com" maxlength="253" :disabled="busy||!!completed.websiteKey"></label>
+    <p v-if="temporary&&zone" class="domain-preview"><strong>{{t('Tên host sẽ tạo','Host name')}}:</strong> {{domain}}<br><small>{{t('Bạn cần trỏ DNS về máy chủ trước khi website truy cập được.','Point DNS to the server before the site can be reached.')}}</small></p>
+   </div>
+   <details class="optional-details">
+    <summary>{{t('Tùy chọn máy chủ và website','Server and website options')}}</summary>
+    <label>{{t('Máy chủ','Server')}} *
+     <select v-model="serverId" required :disabled="busy||!!completed.server"><option v-for="s in servers" :key="s.serverId" :value="s.serverId">{{s.serverId}}</option></select>
+    </label>
+    <label>{{t('Tên website','Website name')}}<input v-model.trim="siteName" maxlength="63" :placeholder="domain.replaceAll('.','-').slice(0,63)" :disabled="busy||!!completed.websiteKey"></label>
+   </details>
+  </template>
+ </section>
  <p v-if="error" role="alert">{{error}}</p>
- <button :disabled="busy||(hosting&&(!plans.length||!servers.length))">{{busy?progress:completed.accountId?t('Tiếp tục','Resume'):t('Thêm khách hàng','Add customer')}}</button>
- </form><p v-else class="notice" role="status">{{outcome.tenantId}} · {{outcome.siteId?t('Website đang chờ Agent tạo','Website queued')+' · '+domain:hosting?t('Đã cấp gói hosting','Hosting assigned'):t('Đã tạo khách hàng chưa có thuê bao','Customer created without hosting')}}</p></section>`
+ <div class="onboarding-actions"><button class="primary-button" :disabled="busy||(hosting&&(!plans.length||!servers.length))">{{busy?progress:completed.accountId?t('Tiếp tục tạo host','Continue setup'):t('Tạo host','Create hosting')}}</button></div>
+ </form>
+ <p v-else class="notice success-notice" role="status">{{outcome.tenantId}} · {{outcome.siteId?t('Website đã được xếp hàng tạo','Website creation queued')+' · '+domain:hosting?t('Đã cấp gói hosting','Hosting plan assigned'):t('Đã tạo tài khoản khách hàng','Customer account created')}}</p>
+ </section>`
 };

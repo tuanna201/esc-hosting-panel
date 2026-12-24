@@ -1686,6 +1686,15 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapGet("/api/v1/admin/customers", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await tenantAdmin!.ListCustomersAsync(session.AccountId, session.SessionId, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
+    });
     app.MapGet("/api/v1/admin/accounts", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
