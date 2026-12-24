@@ -25,5 +25,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Agent publish failed. Remove incomplete output
 $wwwroot = Join-Path $out 'wwwroot'
 New-Item -ItemType Directory -Force -Path $wwwroot | Out-Null
 Copy-Item -Path (Join-Path $web 'dist\*') -Destination $wwwroot -Recurse
+Copy-Item -LiteralPath (Join-Path $root 'db') -Destination (Join-Path $out 'db') -Recurse
 Write-Host "Local test bundle created: $out"
 Write-Host 'This is an unsecure alpha development bundle, not a production installer.'

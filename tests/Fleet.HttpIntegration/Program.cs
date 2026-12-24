@@ -1,0 +1,100 @@
+using Esc.Panel.Core;
+using Esc.Panel.Data;
+using MySqlConnector;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+
+var db=Environment.GetEnvironmentVariable("ESC_PANEL_TEST_DATABASE")??throw new Exception("Disposable DB required.");
+var options=new MySqlConnectionStringBuilder(db);
+if(options.Server!="127.0.0.1"||options.Port!=23316||options.Database!="esc_panel_test"||Environment.GetEnvironmentVariable("ESC_PANEL_DISPOSABLE_DB")!="1")throw new Exception("Disposable DB boundary required.");
+void Assert(bool value,string message){if(!value)throw new Exception(message);}
+var nonce=Guid.NewGuid().ToString("N");var password="disposable-http-password-1234";
+var accounts=new MariaDbAccountStore(db);
+var admin=await accounts.CreateAsync("http-admin-"+nonce,password,PanelRole.Admin,"http-tests");
+var customer=await accounts.CreateAsync("http-user-"+nonce,password,PanelRole.Customer,"http-tests");
+var session=Guid.NewGuid();await new MariaDbSessionStore(db).CreateAsync(admin,session,DateTime.UtcNow.AddMinutes(10));
+using var rootKey=RSA.Create(2048);
+var rootRequest=new CertificateRequest("CN=Disposable Fleet CA",rootKey,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+rootRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true,false,0,true));
+rootRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign|X509KeyUsageFlags.CrlSign,true));
+using var root=rootRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5),DateTimeOffset.UtcNow.AddDays(2));
+X509Certificate2 Leaf(string name,bool server=false)
+{
+    using var key=RSA.Create(2048);var request=new CertificateRequest("CN="+name,key,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+    request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false,false,0,true));
+    request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature|X509KeyUsageFlags.KeyEncipherment,true));
+    request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection{new(server?"1.3.6.1.5.5.7.3.1":"1.3.6.1.5.5.7.3.2")},true));
+    if(server){var san=new SubjectAlternativeNameBuilder();san.AddIpAddress(IPAddress.Loopback);request.CertificateExtensions.Add(san.Build());}
+    using var issued=request.Create(root,DateTimeOffset.UtcNow.AddMinutes(-1),DateTimeOffset.UtcNow.AddDays(1),RandomNumberGenerator.GetBytes(16));
+    return issued.CopyWithPrivateKey(key);
+}
+using var serverCert=Leaf("localhost",true);using var first=Leaf("agent-one");using var second=Leaf("agent-two");using var replacement=Leaf("replacement");using var unknown=Leaf("unregistered");
+var store=new MariaDbWindowsServerStore(db);var firstId="http-a-"+nonce;var secondId="http-b-"+nonce;
+foreach(var (id,cert) in new[]{(firstId,first),(secondId,second)})
+{
+    await store.RegisterAsync(admin,session,id);
+    await store.SetValidatedCertificateAsync(admin,session,id,Convert.ToHexString(SHA256.HashData(cert.RawData)),cert.NotAfter.ToUniversalTime());
+    await store.SetEnabledAsync(admin,session,id,true);
+}
+var dir=Path.Combine(Path.GetTempPath(),"esc-http-"+nonce);Directory.CreateDirectory(dir);
+var caPath=Path.Combine(dir,"ca.cer");var pfxPath=Path.Combine(dir,"server.pfx");var pfxPassword=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+await File.WriteAllBytesAsync(caPath,root.Export(X509ContentType.Cert));await File.WriteAllBytesAsync(pfxPath,serverCert.Export(X509ContentType.Pfx,pfxPassword));
+var start=new ProcessStartInfo(Environment.GetEnvironmentVariable("ESC_PANEL_TEST_DOTNET")??"dotnet"){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,RedirectStandardInput=true};
+start.ArgumentList.Add(Path.GetFullPath("src/Api/bin/Release/net10.0/Api.dll"));
+foreach(var name in start.Environment.Keys.Where(k=>k.StartsWith("ESC_",StringComparison.Ordinal)).ToArray())start.Environment.Remove(name);
+start.Environment["ESC_PANEL_EXPERIMENTAL_AUTH"]="1";start.Environment["ESC_PANEL_DATABASE"]=db;
+start.Environment["ESC_PANEL_JWT_KEY"]=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+start.Environment["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"]="1";start.Environment["ESC_PANEL_AGENT_CA"]=caPath;start.Environment["ESC_PANEL_TLS_PFX"]=pfxPath;start.Environment["ESC_PANEL_TLS_PFX_PASSWORD"]=pfxPassword;
+start.Environment["ESC_PANEL_LAB_STDIN_SHUTDOWN"]="1";
+using var process=Process.Start(start)??throw new Exception("API did not start.");
+var stdout=process.StandardOutput.ReadToEndAsync();var stderr=process.StandardError.ReadToEndAsync();
+HttpClient Agent(X509Certificate2 cert)
+{
+    var handler=new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false};handler.ClientCertificates.Add(cert);
+    handler.ServerCertificateCustomValidationCallback=(_,leaf,_,errors)=>
+    {
+        if(leaf is null||(errors&(SslPolicyErrors.RemoteCertificateNotAvailable|SslPolicyErrors.RemoteCertificateNameMismatch))!=0)return false;
+        using var chain=new X509Chain();chain.ChainPolicy.TrustMode=X509ChainTrustMode.CustomRootTrust;chain.ChainPolicy.CustomTrustStore.Add(root);chain.ChainPolicy.RevocationMode=X509RevocationMode.NoCheck;chain.ChainPolicy.DisableCertificateDownloads=true;chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));return chain.Build(leaf);
+    };
+    return new(handler){BaseAddress=new Uri("https://127.0.0.1:18576"),Timeout=TimeSpan.FromSeconds(10)};
+}
+using var api=new HttpClient(new HttpClientHandler{UseProxy=false}){BaseAddress=new Uri("http://127.0.0.1:18575"),Timeout=TimeSpan.FromSeconds(2)};
+try
+{
+    var ready=false;
+    for(var i=0;i<60;i++){if(process.HasExited)break;try{using var r=await api.GetAsync("/api/v1/health");if(r.IsSuccessStatusCode){ready=true;break;}}catch(HttpRequestException){}catch(TaskCanceledException){}await Task.Delay(100);}
+    Assert(ready,"API did not become ready.");
+    Assert((await api.GetAsync("/api/v1/admin/servers/fleet")).StatusCode==HttpStatusCode.Unauthorized,"Anonymous fleet access allowed.");
+    async Task<string> Login(string username){using var r=await api.PostAsJsonAsync("/api/v1/auth/login",new{username,password});Assert(r.IsSuccessStatusCode,"Login failed.");using var json=JsonDocument.Parse(await r.Content.ReadAsStringAsync());return json.RootElement.GetProperty("accessToken").GetString()!;}
+    var customerToken=await Login("http-user-"+nonce);var adminToken=await Login("http-admin-"+nonce);
+    api.DefaultRequestHeaders.Authorization=new("Bearer",customerToken);
+    Assert((await api.GetAsync("/api/v1/admin/servers/fleet")).StatusCode==HttpStatusCode.Forbidden,"Customer fleet access allowed.");
+    api.DefaultRequestHeaders.Authorization=new("Bearer",adminToken);
+    Assert((await api.GetAsync("/api/v1/admin/servers/fleet")).IsSuccessStatusCode,"Admin fleet read failed.");
+    var snapshot=new AgentTelemetry(new("http-fixture",DateTimeOffset.UtcNow,20,new(1000,800),new[]{new DiskSnapshot("C",2000,1000)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")});
+    using var agentOne=Agent(first);using var agentTwo=Agent(second);using var rogue=Agent(unknown);using var next=Agent(replacement);
+    Assert((await agentOne.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"First agent telemetry rejected.");
+    Assert((await agentTwo.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"Second agent telemetry rejected.");
+    Assert((await rogue.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Unregistered certificate accepted.");
+    Assert((await api.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Plain HTTP agent accepted.");
+    Assert((await api.GetAsync("/api/v1/admin/servers/"+firstId+"/history?hours=1")).IsSuccessStatusCode,"History route failed.");
+    Assert((await api.PutAsJsonAsync("/api/v1/admin/servers/"+firstId+"/certificate",new{certificateBase64=Convert.ToBase64String(replacement.RawData)})).IsSuccessStatusCode,"Public certificate rotation failed.");
+    Assert((await agentOne.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Revoked certificate reused an existing TLS connection.");
+    Assert((await next.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Replacement activated automatically.");
+    Assert((await api.PutAsJsonAsync("/api/v1/admin/servers/"+firstId+"/enabled",new{enabled=true})).IsSuccessStatusCode,"Explicit enable failed.");
+    Assert((await next.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"Replacement telemetry failed.");
+    Console.WriteLine("PASS HTTP RBAC, two mTLS agent identities, certificate rotation and rejection on reused TLS connections (no IIS execution)");
+}
+finally
+{
+    if(!process.HasExited){await process.StandardInput.WriteLineAsync("stop");try{await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));}catch(TimeoutException){process.Kill(true);await process.WaitForExitAsync();}}
+    await Task.WhenAll(stdout,stderr);
+    if(process.ExitCode!=0){Console.Error.WriteLine(await stdout);Console.Error.WriteLine(await stderr);}
+    File.Delete(caPath);File.Delete(pfxPath);Directory.Delete(dir,false);
+}
+return 0;

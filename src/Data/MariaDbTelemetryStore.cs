@@ -5,22 +5,50 @@ namespace Esc.Panel.Data;
 public sealed record ServerTelemetry(DateTime ReceivedUtc, AgentTelemetry Snapshot);
 public sealed class MariaDbTelemetryStore(string connectionString)
 {
-    public async Task<bool> PutAsync(string serverId, AgentTelemetry snapshot, CancellationToken token = default)
+    // Legacy lab callers retain the original overload; the HTTP agent route uses the authenticated overload.
+    public Task<bool> PutAsync(string serverId, AgentTelemetry snapshot, CancellationToken token = default)
+        => PutCoreAsync(serverId, snapshot, null, token);
+    public Task<bool> PutAuthenticatedAsync(AgentIdentity identity, AgentTelemetry snapshot, CancellationToken token = default)
+        => identity.Platform == "windows" && !string.IsNullOrEmpty(identity.CertificateSha256)
+            ? PutCoreAsync(identity.ServerId, snapshot, identity.CertificateSha256, token)
+            : Task.FromResult(false);
+    private async Task<bool> PutCoreAsync(string serverId, AgentTelemetry snapshot, string? pin, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         if (!ValidId(serverId) || !Valid(snapshot)) throw new ArgumentException("Invalid telemetry.");
         var json=JsonSerializer.Serialize(snapshot, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         if (json.Length > 32768) throw new ArgumentException("Telemetry is too large.");
-        await using var conn = new MySqlConnection(connectionString); await conn.OpenAsync(token);
+        await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (pin is not null && !await MariaDbAgentStore.LockIdentityAsync(conn, tx, serverId, pin, token)) return false;
         await using var command = conn.CreateCommand();
+        command.Transaction = tx;
         command.CommandText = "INSERT INTO server_telemetry (server_id,received_utc,snapshot_json) SELECT server_id,UTC_TIMESTAMP(6),@json FROM hosting_servers WHERE server_id=@server AND enabled=1 ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc), snapshot_json=VALUES(snapshot_json)";
         command.Parameters.AddWithValue("@server", serverId); command.Parameters.AddWithValue("@json", json);
-        return await command.ExecuteNonQueryAsync(token) > 0;
+        var written = await command.ExecuteNonQueryAsync(token) > 0;
+        if(written && pin is not null)
+        {
+            await using var history=conn.CreateCommand();
+            history.Transaction=tx;
+            history.CommandText=@"INSERT INTO server_telemetry_history(server_id,bucket_utc,received_utc,snapshot_json)
+SELECT server_id,CAST(DATE_FORMAT(received_utc,'%Y-%m-%d %H:%i:00') AS DATETIME),received_utc,snapshot_json
+FROM server_telemetry WHERE server_id=@server
+ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc),snapshot_json=VALUES(snapshot_json)";
+            history.Parameters.AddWithValue("@server",serverId);
+            await history.ExecuteNonQueryAsync(token);
+            await using var cleanup=conn.CreateCommand();
+            cleanup.Transaction=tx;
+            cleanup.CommandText="DELETE FROM server_telemetry_history WHERE server_id=@server AND bucket_utc<DATE_SUB(UTC_TIMESTAMP(),INTERVAL 7 DAY) LIMIT 500";
+            cleanup.Parameters.AddWithValue("@server",serverId);
+            await cleanup.ExecuteNonQueryAsync(token);
+        }
+        await tx.CommitAsync(token);
+        return written;
     }
     public async Task<ServerTelemetry?> GetForTenantAsync(string tenantId, string serverId, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || !ValidId(serverId)) throw new ArgumentException("Invalid identifier.");
-        await using var conn = new MySqlConnection(connectionString); await conn.OpenAsync(token);
+        await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token);
         await using var command=conn.CreateCommand();
         command.CommandText="SELECT telemetry.received_utc,telemetry.snapshot_json FROM server_telemetry telemetry JOIN hosting_servers s ON s.server_id=telemetry.server_id AND s.enabled=1 JOIN tenant_servers t ON t.server_id=s.server_id WHERE t.tenant_id=@tenant AND s.server_id=@server";
         command.Parameters.AddWithValue("@tenant",tenantId); command.Parameters.AddWithValue("@server",serverId);

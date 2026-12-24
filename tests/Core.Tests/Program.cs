@@ -6,6 +6,44 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Esc.Panel.Data;
 using Esc.Panel.Core;
+if(!AgentRemoteAccess.Allowed("POST","/agent/v1/telemetry",false)||AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",false)||!AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",true))throw new Exception("Remote execution gate failed.");
+foreach(var unsafePath in new[]{"/api/v1/admin/servers","/agent/v1/../api","/agent/v1/%2e%2e/api","/agent/v1//jobs","/agent/v1/backup-retention/claim"})
+    if(AgentRemoteAccess.Allowed("POST",unsafePath,true))throw new Exception("Unsafe remote route accepted.");
+Console.WriteLine("PASS remote management opt-in, route isolation and cleanup denial");
+var fileSha=new string('A',64);
+var retainedFiles=new[]{new FileContentEvidence("public/index.html",5,fileSha),new FileContentEvidence("private/config",1,fileSha)};
+var backupFiles=new[]{new FileContentEvidence("index.html",5,fileSha)};
+if(FileManifestComparison.Compare(retainedFiles,backupFiles,"public").Length!=64)throw new Exception("Manifest evidence missing.");
+void RejectFiles(IReadOnlyList<FileContentEvidence> expected)
+{
+    var rejected=false;try{FileManifestComparison.Compare(retainedFiles,expected,"public");}catch(ArgumentException){rejected=true;}catch(InvalidOperationException){rejected=true;}
+    if(!rejected)throw new Exception("Unsafe or mismatched manifest accepted.");
+}
+RejectFiles(new[]{new FileContentEvidence("index.html",6,fileSha)});
+RejectFiles(new[]{new FileContentEvidence("index.html",5,new string('B',64))});
+RejectFiles(Array.Empty<FileContentEvidence>());
+RejectFiles(new[]{new FileContentEvidence("../index.html",5,fileSha)});
+RejectFiles(new[]{new FileContentEvidence("index.html",5,fileSha),new FileContentEvidence("INDEX.HTML",5,fileSha)});
+Console.WriteLine("PASS retained/backup comparison: content, count, traversal and Windows case collisions");
+var healthNow=DateTimeOffset.UtcNow;
+var healthy=new AgentTelemetry(new("lab",healthNow,30,new(1000,700),new[]{new DiskSnapshot("C",1000,500)}),new[]{new ServiceSnapshot("W3SVC","running"),new ServiceSnapshot("WAS","running")});
+var healthLimits=new PlacementLimits(false,2,500,80,80);
+void AssertHealth(string reason,AgentTelemetry? value,DateTimeOffset? received=null,PlacementLimits? limits=null,long count=0)
+{
+    var result=ServerHealth.Evaluate(true,true,received??healthNow,value,limits??healthLimits,count,healthNow);
+    if(result.Eligible||!result.Reasons.Contains(reason))throw new Exception("Missing server health reason: "+reason);
+}
+if(!ServerHealth.Evaluate(true,true,healthNow,healthy,healthLimits,1,healthNow).Eligible)throw new Exception("Healthy capacity boundary rejected.");
+AssertHealth("telemetry-stale",healthy,healthNow.AddSeconds(-121));
+AssertHealth("telemetry-stale",healthy,healthNow.AddSeconds(1));
+AssertHealth("maintenance",healthy,limits:healthLimits with{Maintenance=true});
+AssertHealth("site-capacity",healthy,count:2);
+AssertHealth("disk-low",healthy,limits:healthLimits with{MinFreeDiskBytes=501});
+AssertHealth("cpu-unknown",healthy with{Host=healthy.Host with{CpuPercent=double.NaN}});
+AssertHealth("memory-unknown",healthy with{Host=healthy.Host with{Memory=new(100,101)}});
+AssertHealth("WAS-unavailable",healthy with{Services=new[]{new ServiceSnapshot("W3SVC","running")}});
+AssertHealth("telemetry-incomplete",null);
+Console.WriteLine("PASS server health freshness, capacity, maintenance and incomplete metrics");
 var tests = new (string Name, SiteRequest Input, bool Valid)[] {
  ("normal", new("demo", "www.example.com", 80), true),
  ("minimum port", new("a", "a.b", 1), true),
@@ -148,4 +186,18 @@ foreach (var check in new[] { ("net.tcp", "808:*", false), ("net.pipe", "*", fal
 trace.Clear();
 var verified = await ProvisioningWorkflow.VerifyAndRemoveAsync([new FakeProvisioningStep("pool", trace), new FakeProvisioningStep("site", trace)]);
 if (verified.Outcome != ProvisioningOutcome.VerifiedAndRemoved || string.Join(",", trace) != "apply:pool,apply:site,undo:site,undo:pool") { failed++; Console.Error.WriteLine("FAIL verification cleanup"); } else Console.WriteLine("PASS verification cleanup");
+trace.Clear();
+var uncertainVerification = await ProvisioningWorkflow.VerifyAndRemoveAsync([
+    new FakeProvisioningStep("pool", trace),
+    new FakeProvisioningStep("directory", trace),
+    new FakeProvisioningStep("site", trace, "unknown-fail")
+]);
+if (uncertainVerification.Outcome != ProvisioningOutcome.NeedsAttention ||
+    !uncertainVerification.FailedCompensations.Contains("unknown-step-state") ||
+    string.Join(",", trace) != "apply:pool,apply:directory,apply:site")
+{
+    failed++;
+    Console.Error.WriteLine("FAIL verification preserves resources after an uncertain site change");
+}
+else Console.WriteLine("PASS verification preserves resources after an uncertain site change");
 return failed == 0 ? 0 : 1;

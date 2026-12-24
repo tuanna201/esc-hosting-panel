@@ -14,7 +14,7 @@ Console.WriteLine("PASS migration apply and idempotent rerun");
 var audit = new MariaDbAuditStore(connectionString);
 var entry = new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, "test-actor", "test.audit", "test-target", "success", Guid.NewGuid());
 await audit.AppendAsync(entry);
-await using var conn = new MySqlConnection(connectionString);
+await using var conn = MariaDbConnections.Create(connectionString);
 await conn.OpenAsync();
 if (Environment.GetEnvironmentVariable("ESC_PANEL_DISPOSABLE_DB") == "1") {
  await using var edit = conn.CreateCommand();
@@ -31,6 +31,17 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_DISPOSABLE_DB") == "1") {
   var rejected = false; try { await migrations.ApplyAsync(migrationPath); } catch (InvalidOperationException) { rejected = true; }
   if (!rejected) throw new Exception("Interrupted migration accepted.");
  } finally { edit.CommandText = "UPDATE schema_migrations SET state='completed' WHERE migration_name='001_audit.sql'"; await edit.ExecuteNonQueryAsync(); }
+ edit.Parameters.Clear();edit.CommandText="SELECT migration_name,execution_checksum FROM schema_migration_variants ORDER BY migration_name LIMIT 1";
+ string variantName,variantHash;
+ await using(var variant=await edit.ExecuteReaderAsync()){if(!await variant.ReadAsync())throw new Exception("Compatible DDL was not tracked.");variantName=variant.GetString(0);variantHash=variant.GetString(1);}
+ try {
+  edit.Parameters.Clear();edit.CommandText="UPDATE schema_migration_variants SET execution_checksum=@bad WHERE migration_name=@name";edit.Parameters.AddWithValue("@bad",new string('0',64));edit.Parameters.AddWithValue("@name",variantName);await edit.ExecuteNonQueryAsync();
+  var rejected=false;try{await migrations.ApplyAsync(migrationPath);}catch(InvalidOperationException){rejected=true;}
+  if(!rejected)throw new Exception("Changed execution variant accepted.");
+ } finally {
+  edit.Parameters.Clear();edit.CommandText="UPDATE schema_migration_variants SET execution_checksum=@hash WHERE migration_name=@name";edit.Parameters.AddWithValue("@hash",variantHash);edit.Parameters.AddWithValue("@name",variantName);await edit.ExecuteNonQueryAsync();
+ }
+ Console.WriteLine("PASS immutable original and execution-variant checksums");
  Console.WriteLine("PASS migration checksum and interrupted-step safeguards");
 }
 await using var read = conn.CreateCommand();
@@ -210,6 +221,27 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  fixtureMembership.CommandText = "INSERT INTO account_tenants (account_id,tenant_id) VALUES (@id,'tenant-a')";
  fixtureMembership.Parameters.AddWithValue("@id", fixtureId.ToString("D"));
  await fixtureMembership.ExecuteNonQueryAsync();
+ await using var fixturePlan = conn.CreateCommand();
+ fixturePlan.CommandText = """
+ INSERT INTO panel_tenants (tenant_id,display_name,created_utc)
+ VALUES ('tenant-a','Auth smoke',UTC_TIMESTAMP(6))
+ ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id);
+ UPDATE hosting_servers SET agent_cert_sha256=@fixturePin WHERE server_id='server-b';
+ INSERT INTO hosting_service_plans
+ (plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,
+  max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,
+  disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,
+  cpu_limit_percent,private_memory_mb,created_utc,updated_utc)
+ VALUES ('3bdde8e8-be92-4a8a-8ccc-9c63d1b5db31','auth-smoke','Auth smoke',4,4,4,4,4,4,1000,1000,1000,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ INSERT INTO hosting_subscriptions
+ (subscription_id,tenant_id,plan_id,display_name,starts_utc,created_utc,updated_utc)
+ VALUES ('849a67e5-6fa4-4021-b2e8-62b4b8ff5328','tenant-a','3bdde8e8-be92-4a8a-8ccc-9c63d1b5db31','Auth smoke',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ """;
+ // Reserve server-b for the auth smoke so its queued jobs are not visible
+ // to the mTLS worker enrolled on server-a.
+ fixturePlan.Parameters.AddWithValue("@fixturePin",
+     Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+ await fixturePlan.ExecuteNonQueryAsync();
  Console.WriteLine("PASS local auth test fixture created");
 }
 return 0;
