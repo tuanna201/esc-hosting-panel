@@ -75,9 +75,16 @@ async function run() {
     await profile.getByRole('button', { name: '+ Thêm miền' }).click();
     const extraForm = profile.locator('form');
     await extraForm.getByRole('textbox', { name: 'Tên miền', exact: true }).fill(additionalDomain);
-    const secondResponse = page.waitForResponse(isCreate);
-    await extraForm.getByRole('button', { name: 'Thêm miền', exact: true }).click();
-    const added = await secondResponse;
+    const space = extraForm.getByLabel('Không gian web');
+    const label = 'Browser Customer Fixture Hosting ' + plan;
+    await space.selectOption({ label });
+    const addDomain = extraForm.getByRole('button', { name: 'Thêm miền', exact: true });
+    assert.equal(await addDomain.isEnabled(), true, await extraForm.innerText());
+    const validation = await extraForm.evaluate(form => Array.from(form.elements)
+      .filter(field => field.willValidate && !field.validity.valid)
+      .map(field => ({ label: field.labels?.[0]?.innerText, error: field.validationMessage })));
+    assert.deepEqual(validation, []);
+    const [added] = await Promise.all([page.waitForResponse(isCreate), addDomain.click()]);
     assert.equal(added.status(), 202);
     const secondJob = await added.json();
     assert.equal(secondJob.state, 'queued');
