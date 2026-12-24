@@ -4,15 +4,15 @@ import {explain} from './feedback.js';
 // Keep completed steps in memory so a failed request can be retried without
 // creating a second account, subscription, or website.
 export default {
- props:['token','lang'],
+ props:{token:String,lang:String,initialDomain:String,initialTemporary:Boolean},
  emits:['created'],
  setup(props,{emit}) {
   const username=ref(''), password=ref(''), tenantId=ref(''), customerName=ref('');
-  const planId=ref(''), hostname=ref(''), siteName=ref(''), serverId=ref('');
+  const planId=ref(''), hostname=ref(props.initialTemporary?'':props.initialDomain||''), siteName=ref(''), serverId=ref('');
   const createWebsite=ref(true), plans=ref([]), servers=ref([]), busy=ref(false), error=ref(''), progress=ref('');
   const completed=ref({}), outcome=ref(null);
   const t=(vi,en)=>props.lang==='vi'?vi:en;
-  const hosting=ref(true), temporary=ref(false), zone=ref(''), visible=ref(false);
+  const hosting=ref(true), temporary=ref(!!props.initialTemporary), zone=ref(props.initialTemporary?props.initialDomain||'':''), visible=ref(false);
   const domain=computed(()=> (temporary.value ? username.value.replace(/[^a-z0-9]+/g,'-').slice(0,50)+'-'+suffix+'.'+zone.value.trim() : hostname.value.trim()).toLowerCase());
   const suffix=crypto.getRandomValues(new Uint32Array(1))[0].toString(16);
   function generate(){

@@ -6,6 +6,10 @@ public sealed record TenantSummary(string TenantId, string DisplayName, DateTime
 public sealed record TenantMembership(Guid AccountId, string Username, string Role);
 public sealed record AdminCustomerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, string? TenantId, string? CustomerName, string? SubscriptionNames, string? Hostnames, int WebsiteCount, string? ServerIds);
 
+public sealed record AdminDomainRow(Guid DomainId, Guid SiteId, string Hostname, string Kind, string TenantId,
+    string CustomerName, string ServerId, string JobState, bool Removed, ulong? DiskBytes, ulong? BandwidthBytes);
+public sealed record AdminDomainPage(IReadOnlyList<AdminDomainRow> Items, long Total);
+
 public sealed class MariaDbTenantAdminStore(string connectionString)
 {
     public async Task<IReadOnlyList<TenantSummary>?> ListAsync(Guid actorId, Guid sessionId, CancellationToken token = default)
@@ -23,6 +27,49 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
                 result.Add(new(rows.GetString(0), rows.GetString(1), DateTime.SpecifyKind(rows.GetDateTime(2), DateTimeKind.Utc)));
         await tx.CommitAsync(token);
         return result;
+    }
+
+    public async Task<AdminDomainPage?> ListDomainsAsync(Guid actorId, Guid sessionId, string search,
+        int offset, int size, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
+
+        const string filter = """
+            FROM hosting_domains d
+            JOIN hosting_websites w ON w.site_id=d.site_id
+            JOIN panel_tenants t ON t.tenant_id=w.tenant_id
+            JOIN provisioning_jobs j ON j.job_id=w.create_job_id
+            LEFT JOIN website_resource_usage u ON u.site_id=w.site_id
+            WHERE @search='' OR LOCATE(LOWER(@search),LOWER(d.hostname))>0
+                OR LOCATE(LOWER(@search),LOWER(t.display_name))>0
+                OR LOCATE(LOWER(@search),LOWER(t.tenant_id))>0
+            """;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.Parameters.AddWithValue("@search", search);
+        cmd.CommandText = "SELECT COUNT(*) " + filter;
+        var total = Convert.ToInt64(await cmd.ExecuteScalarAsync(token));
+        cmd.CommandText = """
+            SELECT d.domain_id,d.site_id,d.hostname,d.domain_kind,w.tenant_id,t.display_name,
+                   w.server_id,j.state,w.deprovisioned_utc IS NOT NULL,
+                   CASE WHEN d.domain_kind='primary' AND u.measured_utc IS NOT NULL THEN u.disk_bytes END,
+                   CASE WHEN d.domain_kind='primary' AND u.measured_utc IS NOT NULL
+                      AND u.bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') THEN u.bandwidth_month_bytes END
+            """ + " " + filter + " ORDER BY d.hostname,d.domain_id LIMIT @size OFFSET @offset";
+        cmd.Parameters.AddWithValue("@size", size);
+        cmd.Parameters.AddWithValue("@offset", offset);
+        var items = new List<AdminDomainRow>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                items.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                    reader.GetString(4), reader.GetString(5), reader.GetString(6), reader.GetString(7),
+                    reader.GetBoolean(8), reader.IsDBNull(9) ? null : reader.GetUInt64(9),
+                    reader.IsDBNull(10) ? null : reader.GetUInt64(10)));
+        await tx.CommitAsync(token);
+        return new(items, total);
     }
 
     public async Task<IReadOnlyList<AdminCustomerSummary>?> ListCustomersAsync(Guid actorId, Guid sessionId, CancellationToken token = default)

@@ -294,3 +294,14 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .customer-profile-card dt { color: var(--muted); }
 .customer-profile-card dd { margin: 3px 0 12px; overflow-wrap: anywhere; }
 @media (max-width: 850px) { .customer-profile-grid { grid-template-columns: minmax(0, 1fr); } }
+
+.admin-domain-page .domain-pagination { display:flex; flex-wrap:wrap; align-items:center; gap:12px; }
+.domain-pagination label { display:flex; align-items:center; gap:8px; margin:0; }
+.domain-pagination select { width:auto; margin:0; }
+.admin-domain-page input[type=radio] { width:16px; min-height:16px; padding:0; }
+.domain-dialog { width:min(720px,calc(100% - 32px)); max-height:calc(100dvh - 32px); padding:20px; border:1px solid var(--border); border-top:4px solid var(--esc-blue); border-radius:12px; color:inherit; }
+.domain-dialog::backdrop { background:rgb(16 43 74 / 55%); }
+.domain-dialog>header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; }
+.domain-dialog>header h2 { margin:0; border:0; padding:0; }
+.domain-dialog>.customer-profile { margin:0; padding:0; border:0; box-shadow:none; }
+.domain-dialog .domain-option { display:flex; align-items:center; gap:8px; }

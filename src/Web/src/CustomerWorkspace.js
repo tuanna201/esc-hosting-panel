@@ -1,4 +1,4 @@
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { explain, stateLabel } from './feedback.js';
 
 const isHostname = value => value.length <= 253 && value.includes('.') &&
@@ -6,17 +6,18 @@ const isHostname = value => value.length <= 253 && value.includes('.') &&
  /[a-z]/.test(value.split('.').at(-1));
 
 export default {
- props: ['customer', 'token', 'lang'],
- emits: ['back', 'manage', 'access'],
+ props: { customer:Object, token:String, lang:String, domainOnly:Boolean, initialDomain:String, initialTemporary:Boolean },
+ emits: ['back', 'manage', 'access', 'created', 'busy'],
  setup(props, { emit }) {
   const tab = ref('domains'), websites = ref([]), subscriptions = ref([]);
   const plans = ref([]), servers = ref([]), loading = ref(true), saving = ref(false);
   const loadError = ref(''), saveError = ref(''), notice = ref(''), search = ref('');
-  const formOpen = ref(false), temporary = ref(false), domain = ref('');
-  const subscriptionId = ref(''), planId = ref(''), queuedRequest = ref(null);
+  const formOpen = ref(false), temporary = ref(props.initialTemporary), domain = ref(props.initialDomain || '');
+  const subscriptionId = ref(''), planId = ref(''), preferredServer = ref(''), queuedRequest = ref(null);
   const pendingSubscription = ref(null);
   const controller = new AbortController();
   onUnmounted(() => controller.abort());
+  watch(saving, value => emit('busy', value), { flush:'sync' });
   const t = (vi, en) => props.lang === 'vi' ? vi : en;
   const path = '/api/v1/tenants/' + encodeURIComponent(props.customer.tenantId);
   const suffix = ref('');
@@ -31,7 +32,8 @@ export default {
    (!sub.endsUtc || Date.parse(sub.endsUtc) > Date.now())));
   const server = computed(() => {
    const bound = subscriptions.value.find(sub => sub.subscriptionId === subscriptionId.value)?.serverId;
-   return bound ? servers.value.find(item => item.serverId === bound) : servers.value[0];
+   return bound ? servers.value.find(item => item.serverId === bound) :
+    servers.value.find(item => item.serverId === preferredServer.value) || servers.value[0];
   });
   const date = value => new Date(value).toLocaleDateString(t('vi-VN', 'en-US'));
 
@@ -63,7 +65,10 @@ export default {
     loading.value = false;
    }
   }
-  onMounted(refresh);
+  onMounted(async () => {
+   await refresh();
+   if (props.domainOnly && !controller.signal.aborted) await openForm();
+  });
 
   async function openForm() {
    if (saving.value || formOpen.value) return;
@@ -97,6 +102,7 @@ export default {
    formOpen.value = false;
    domain.value = '';
    temporary.value = false;
+   if (props.domainOnly) emit('back');
   }
 
   async function createWebsite() {
@@ -138,6 +144,7 @@ export default {
      { 'Idempotency-Key': queuedRequest.value.key });
     queuedRequest.value = null;
     pendingSubscription.value = null;
+    if (props.domainOnly) { emit('created', hostname.value); return; }
     search.value = '';
     notice.value = t('Đã xếp hàng tạo website. Theo dõi trạng thái xử lý bên dưới.',
      'Website creation queued. Track its status below.');
@@ -153,16 +160,16 @@ export default {
    }
   }
   return { tab, websites, subscriptions, plans, servers, loading, saving, loadError, saveError, notice,
-   search, formOpen, temporary, domain, subscriptionId, planId, queuedRequest, pendingSubscription,
+   search, formOpen, temporary, domain, subscriptionId, planId, preferredServer, queuedRequest, pendingSubscription,
    hostname, filtered, availableSubscriptions, server, date, t, stateLabel, refresh, openForm,
    closeForm, createWebsite, isHostname, manage: () => emit('manage') };
  },
  template:`<section class="customer-profile">
- <button class="language" type="button" :disabled="saving" @click="$emit('back')">← {{t('Khách hàng','Customers')}}</button>
- <h2>{{customer.customerName || customer.username}}</h2>
- <div class="customer-profile-grid">
+ <button v-if="!domainOnly" class="language" type="button" :disabled="saving" @click="$emit('back')">← {{t('Khách hàng','Customers')}}</button>
+ <h2 v-if="!domainOnly">{{customer.customerName || customer.username}}</h2>
+ <div :class="{'customer-profile-grid':!domainOnly}">
   <div>
-   <div class="actions" :aria-label="t('Thông tin hosting','Hosting information')">
+   <div v-if="!domainOnly" class="actions" :aria-label="t('Thông tin hosting','Hosting information')">
     <button type="button" :class="{language:tab!=='domains'}" :aria-pressed="tab==='domains'" @click="tab='domains'">{{t('Tên miền','Domains')}}</button>
     <button type="button" :class="{language:tab!=='subscriptions'}" :aria-pressed="tab==='subscriptions'" @click="tab='subscriptions'">{{t('Thuê bao','Subscriptions')}}</button>
     <button type="button" class="language" :disabled="loading||saving" @click="refresh">{{t('Làm mới','Refresh')}}</button>
@@ -170,7 +177,7 @@ export default {
    <p v-if="notice" class="notice" role="status">{{notice}}</p>
    <p v-if="loadError" role="alert">{{loadError}}</p>
    <div v-if="tab==='domains'">
-    <div class="customer-list-toolbar">
+    <div v-if="!domainOnly" class="customer-list-toolbar">
      <button type="button" :disabled="formOpen||loading" @click="openForm">+ {{t('Thêm miền','Add domain')}}</button>
      <label>{{t('Tìm tên miền','Find a domain')}}<input v-model="search" type="search"></label>
     </div>
@@ -191,6 +198,16 @@ export default {
       <label v-if="!subscriptionId">{{t('Gói dịch vụ','Service plan')}}<select v-model="planId" required>
        <option value="">—</option><option v-for="plan in plans" :key="plan.planId" :value="plan.planId">{{plan.displayName}}</option>
       </select></label>
+      <details>
+       <summary>{{t('Thiết lập không gian web','Web space settings')}}</summary>
+       <label>{{t('Máy chủ IIS','IIS server')}}
+        <select v-model="preferredServer" :disabled="!!queuedRequest||!!subscriptions.find(s=>s.subscriptionId===subscriptionId)?.serverId">
+         <option value="">{{server?.serverId || '—'}}</option>
+         <option v-for="item in servers" :key="item.serverId" :value="item.serverId">{{item.serverId}}</option>
+        </select>
+       </label>
+       <p>{{t('Thiết lập FTPS/SFTP ở mục Truy cập tệp sau khi website được tạo.','Set up FTPS/SFTP in File Access after the website is provisioned.')}}</p>
+      </details>
       <p v-if="!saving&&!server" class="notice">{{t('Thuê bao cần máy chủ đủ điều kiện. Hãy kiểm tra phân bổ máy chủ và trạng thái Agent.','Check server assignments and Agent status for this subscription.')}}</p>
       <p v-if="saveError" role="alert">{{saveError}}</p>
       <div class="actions">
@@ -199,13 +216,13 @@ export default {
       </div>
      </fieldset>
     </form>
-    <div v-if="filtered.length" class="table-wrap"><table><thead><tr>
+    <div v-if="!domainOnly&&filtered.length" class="table-wrap"><table><thead><tr>
      <th>{{t('Tên miền chính','Primary domain')}}</th><th>{{t('Ngày tạo','Created')}}</th><th>{{t('Máy chủ','Server')}}</th><th>{{t('Trạng thái tác vụ','Job status')}}</th>
     </tr></thead><tbody><tr v-for="site in filtered" :key="site.siteId">
      <td>{{site.hostname}}</td><td>{{date(site.createdUtc)}}</td><td>{{site.serverId}}</td><td>{{stateLabel(site.jobState,lang)}}</td>
     </tr></tbody></table></div>
-    <p v-else-if="!loading&&!loadError">{{t('Chưa có website phù hợp.','No matching websites.')}}</p>
-    <button v-if="websites.length" type="button" class="language" :disabled="saving" @click="manage">{{t('Quản lý website và tên miền phụ','Manage websites and subdomains')}}</button>
+    <p v-else-if="!domainOnly&&!loading&&!loadError">{{t('Chưa có website phù hợp.','No matching websites.')}}</p>
+    <button v-if="!domainOnly&&websites.length" type="button" class="language" :disabled="saving" @click="manage">{{t('Quản lý website và tên miền phụ','Manage websites and subdomains')}}</button>
    </div>
    <div v-else class="table-wrap">
     <table v-if="subscriptions.length"><thead><tr><th>{{t('Thuê bao','Subscription')}}</th><th>{{t('Gói','Plan')}}</th><th>{{t('Trạng thái','Status')}}</th><th>Website</th></tr></thead>
@@ -214,7 +231,7 @@ export default {
     <p v-else-if="!loading&&!loadError">{{t('Chưa có thuê bao.','No subscriptions.')}}</p>
    </div>
   </div>
-  <aside class="customer-profile-card">
+  <aside v-if="!domainOnly" class="customer-profile-card">
    <h3>{{t('Thông tin tài khoản','Account details')}}</h3>
    <dl>
     <dt>{{t('Tên đăng nhập','Username')}}</dt><dd>{{customer.username}}</dd>
