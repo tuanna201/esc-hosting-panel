@@ -52,7 +52,7 @@ jobs:
                   throw
                 }
                 Write-Warning ("Waiting for FSRM to accept a hard quota: " + $errorId)
-                if ($attempt -eq 1 -and $errorId -match '0x80041002') {
+                if ($attempt -eq 1 -and $errorId -match '0x800410(?:02|24)') {
                   $instances = fltmc.exe instances -v $env:SystemDrive | Out-String
                   if ($instances -notmatch '(?im)^\s*quota\s') {
                     fltmc.exe load quota
