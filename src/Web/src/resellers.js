@@ -67,8 +67,8 @@ export const FIELD_ERRORS = {
 // Removing a reseller would delete its customers, subscriptions, IIS sites, databases and files:
 // there is no API for that (it needs a backup and an audit trail, see docs/subscription-removal.md).
 export const resellerRemoveSupported = false;
-// Reseller plans do not exist in the backend: only the "custom" plan is accepted by move/convert.
-export const resellerPlanSupported = false;
+// Reseller plans exist (migration 054, /admin/reseller-plans). Move/convert still only accept the "custom" plan.
+export const resellerPlanSupported = true;
 // A reseller owns no subscriptions: every subscription belongs to a customer tenant.
 export const resellerSubscriptionActionsSupported = false;
 

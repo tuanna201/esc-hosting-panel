@@ -65,6 +65,9 @@ public sealed class MariaDbSubscriptionOwnerStore(string connectionString, bool 
             if (await Scalar(conn, tx, "SELECT tenant_id FROM tenant_servers WHERE tenant_id=@t AND server_id=@s", token, ("@t", newTenantId), ("@s", server)) is null)
                 return R("serverNotAssigned");
 
+        // The new owner's reseller may not be over its subscription limit.
+        if (!await MariaDbResellerLimits.AllowsAsync(conn, tx, newTenantId, ResellerResource.Subscriptions, null, token)) return R("resellerLimit");
+
         // provisioning_jobs.tenant_id must follow the website: catalog joins require j.tenant_id=w.tenant_id.
         await Exec(conn, tx, "UPDATE provisioning_jobs SET tenant_id=@t WHERE subscription_id=@id", token, ("@t", newTenantId), ("@id", subscriptionId.ToString("D")));
         await Exec(conn, tx, "UPDATE hosting_websites SET tenant_id=@t WHERE subscription_id=@id", token, ("@t", newTenantId), ("@id", subscriptionId.ToString("D")));

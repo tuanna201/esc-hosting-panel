@@ -68,16 +68,31 @@ export default {
    tenantSel.value = tenantSel.value.filter(tenantId => detail.value.customers.some(c => c.tenantId === tenantId));
   });
   async function loadPlans() {
-   try { plans.value = (await request('/service-plans')).filter(item => item.enabled); }
+   try { plans.value = (await request('/reseller-plans')).filter(item => item.enabled); }
    catch (e) { if (!scope.signal.aborted) plans.value = []; }
   }
   onMounted(() => { if (admin.value) { loadList(); loadPlans(); } });
-  function openPlan(reseller) { planChoice.value = reseller.planId || ''; openDialog({ kind: 'plan', reseller }); }
+  const planPreview = ref(null), planConfirm = ref(false);
+  function openPlan(reseller) { planChoice.value = reseller.planId || ''; planPreview.value = null; planConfirm.value = false; openDialog({ kind: 'plan', reseller }); }
+  // Dry run: nothing is saved. Shows the resources the reseller already uses above the new plan's limits.
+  async function previewPlan() {
+   planPreview.value = null; planConfirm.value = false;
+   if (dialog.value?.kind !== 'plan') return null;
+   try {
+    planPreview.value = await request('/resellers/' + encodeURIComponent(dialog.value.reseller.accountId) + '/plan', { method: 'PUT', body: { planId: planChoice.value || null, dryRun: true } });
+   } catch (e) { if (!scope.signal.aborted) dialogError.value = explain(e, props.lang); }
+   return planPreview.value;
+  }
+  const overuseNeedsConfirm = computed(() => (planPreview.value?.overuse?.length ?? 0) > 0 && !planConfirm.value);
+  const usageName = key => ({ customers: t('Khách hàng', 'Customers'), subscriptions: t('Thuê bao', 'Subscriptions'), websites: 'Website', domains: t('Tên miền', 'Domains'),
+   databases: t('Cơ sở dữ liệu', 'Databases'), transferAccounts: 'FTP/SFTP', diskMb: t('Dung lượng đĩa (MB)', 'Disk (MB)'), bandwidthMbMonth: t('Lưu lượng (MB/tháng)', 'Traffic (MB/month)') })[key] ?? key;
+  const usageOver = line => line.limit != null && line.used > line.limit;
   async function confirmPlan() {
    if (dialog.value?.kind !== 'plan' || dialogBusy.value) return false;
    dialogBusy.value = true; dialogError.value = '';
    try {
-    await request('/resellers/' + encodeURIComponent(dialog.value.reseller.accountId) + '/plan', { method: 'PUT', body: { planId: planChoice.value || null } });
+    if (overuseNeedsConfirm.value) return false;
+    await request('/resellers/' + encodeURIComponent(dialog.value.reseller.accountId) + '/plan', { method: 'PUT', body: { planId: planChoice.value || null, confirmOveruse: planConfirm.value } });
     notice.value = t('Đã lưu gói dịch vụ của đại lý.', 'Reseller service plan saved.');
     dialog.value = null; await refreshCurrent(); return true;
    } catch (e) {
@@ -182,7 +197,7 @@ export default {
   const accountsOfSelected = computed(() => accountsOf(selectedTenants.value));
   const statusHint = computed(() => t('Đình chỉ: tài khoản không đăng nhập được. Kích hoạt: cho phép đăng nhập lại. Cần xác nhận trước khi áp dụng.', 'Suspend blocks sign-in; Activate allows it again. You confirm before anything changes.'));
   const subHint = computed(() => t('Đại lý không sở hữu thuê bao riêng: mọi thuê bao thuộc khách hàng của đại lý. Danh sách này chỉ để xem; hãy quản lý thuê bao ở trang Thuê bao.', 'A reseller owns no subscriptions of its own: every subscription belongs to one of its customers. This list is read-only; manage subscriptions on the Subscriptions page.'));
-  const planHint = computed(() => t('Chưa hỗ trợ: backend chưa có gói dịch vụ đại lý.', 'Not supported: the backend has no reseller plans.'));
+  const planHint = computed(() => t('Chưa hỗ trợ tùy biến riêng cho từng đại lý: hãy chỉnh gói ở Gói dịch vụ đại lý.', 'Per-reseller customization is not supported: edit the plan under Reseller plans.'));
 
   async function confirmOwnership(build) {
    if (dialogBusy.value || !admin.value) return false;
@@ -229,7 +244,7 @@ export default {
    openDetail, backToList, openCreate, generate, create, assignAccess, loginAs,
    accounts, tenantSel, cSearch, cSize, cPage, sSearch, customerRows, cFiltered, cView, selectedTenants, cAllChosen, subRows, chooseAllTenants, setCSize, label,
    dialog, dialogBusy, dialogError, results, moveOwner, owners, closeDialog, openResellerStatus, openCustomerStatus, confirmStatus, openToCustomer, confirmToCustomer,
-   openToReseller, confirmToReseller, accountsOfSelected, statusHint, subHint, planHint, openMove, confirmMove, openRemove, confirmRemove, plans, planChoice, createPlan, openPlan, confirmPlan, resellerPlanSupported, resellerRemoveSupported, resellerSubscriptionActionsSupported };
+   openToReseller, confirmToReseller, accountsOfSelected, statusHint, subHint, planHint, openMove, confirmMove, openRemove, confirmRemove, plans, planChoice, createPlan, openPlan, confirmPlan, previewPlan, planPreview, planConfirm, overuseNeedsConfirm, usageName, usageOver, resellerPlanSupported, resellerRemoveSupported, resellerSubscriptionActionsSupported };
  },
  template: `
 <section class="resellers-page customer-page" v-if="admin">
@@ -360,6 +375,8 @@ export default {
      <dl><dt>{{t('Gói dịch vụ','Service plan')}}</dt><dd data-panel="plan">{{detail.reseller.planName||t('Chưa có','None')}}
        <span class="plan-links"><button type="button" class="linklike plesk-link" data-action="change-plan" @click="openPlan(detail.reseller)">{{t('Thay đổi gói dịch vụ','Change service plan')}}</button> | <span class="plesk-link disabled" :title="planHint">{{t('Tùy biến','Customize')}}</span> | <span class="plesk-link disabled" :title="planHint">{{t('Mở khóa và Đồng bộ','Unlock and sync')}}</span></span></dd>
       <dt v-if="detail.reseller.planName">{{t('Website theo gói','Websites vs plan')}}</dt><dd v-if="detail.reseller.planName" data-panel="plan-usage" :class="{overuse:websiteOver(detail.reseller)}">{{websiteUsage(detail.reseller)}}</dd>
+      <template v-if="detail.usage"><dt>{{t('Mức dùng / giới hạn','Used / limit')}}</dt><dd data-panel="plan-limits"><table class="plan-usage"><tbody><tr v-for="l in detail.usage" :key="l.resource" :data-resource="l.resource" :class="{overuse:usageOver(l)}"><td>{{usageName(l.resource)}}</td><td>{{l.used}} / {{l.limit==null?t('Không giới hạn','Unlimited'):l.limit}}</td></tr></tbody></table>
+       <small v-if="detail.plan">{{detail.plan.overusePolicy==='notify'?t('Cho phép vượt, chỉ thông báo','Overuse allowed, notify only'):t('Không cho phép vượt','Overuse not allowed')}}</small></dd></template>
       <dt>{{t('Khách hàng của đại lý','Reseller customers')}}</dt><dd>{{detail.reseller.customerCount}}</dd>
       <dt>{{t('Các thuê bao của đại lý','Reseller subscriptions')}}</dt><dd>{{detail.reseller.subscriptionCount}}</dd>
       <dt>{{t('Website','Websites')}}</dt><dd>{{detail.reseller.websiteCount}}</dd></dl>
@@ -416,9 +433,18 @@ export default {
   </template>
   <template v-else-if="dialog.kind==='plan'">
    <h3>{{t('Thay đổi gói dịch vụ của đại lý','Change the reseller service plan')}} · {{dialog.reseller.username}}</h3>
-   <label>{{t('Gói dịch vụ','Service plan')}}<select v-model="planChoice"><option value="">{{t('Không có','None')}}</option><option v-for="p in plans" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option></select></label>
+   <label>{{t('Gói dịch vụ đại lý','Reseller plan')}}<select v-model="planChoice" data-field="plan-choice" @change="previewPlan"><option value="">{{t('Không có (không giới hạn)','None (unlimited)')}}</option><option v-for="p in plans" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option></select></label>
+   <div v-if="planPreview" data-role="plan-preview">
+    <p v-if="planPreview.outcome==='unchanged'">{{t('Gói này đã được gán.','This plan is already assigned.')}}</p>
+    <p v-else>{{planPreview.fromPlan||t('Không có','None')}} → {{planPreview.toPlan||t('Không có','None')}}</p>
+    <template v-if="planPreview.overuse?.length">
+     <p role="alert">{{t('Đại lý đang dùng vượt hạn mức của gói mới. Tài nguyên hiện có được giữ nguyên nhưng không thể tạo thêm.','The reseller already uses more than the new plan allows. Existing resources are kept but no more can be created.')}}</p>
+     <ul data-role="overuse"><li v-for="l in planPreview.overuse" :key="l.resource">{{usageName(l.resource)}}: {{l.used}} / {{l.limit}}</li></ul>
+     <label><input type="checkbox" data-field="confirm-overuse" v-model="planConfirm"> {{t('Tôi hiểu và vẫn muốn đổi gói','I understand and still want to change the plan')}}</label>
+    </template>
+   </div>
    <p v-if="dialogError" role="alert">{{dialogError}}</p>
-   <div class="actions"><button type="button" data-action="confirm" :disabled="dialogBusy" @click="confirmPlan">{{t('Đồng ý','OK')}}</button><button type="button" class="language" :disabled="dialogBusy" @click="closeDialog">{{t('Hủy bỏ','Cancel')}}</button></div>
+   <div class="actions"><button type="button" data-action="confirm" :disabled="dialogBusy||overuseNeedsConfirm" @click="confirmPlan">{{t('Đồng ý','OK')}}</button><button type="button" class="language" :disabled="dialogBusy" @click="closeDialog">{{t('Hủy bỏ','Cancel')}}</button></div>
   </template>
   <template v-else-if="dialog.kind==='move'">
    <h3>{{t('Chuyển các khách hàng sang một chủ sở hữu khác','Move customers to another owner')}}</h3>
