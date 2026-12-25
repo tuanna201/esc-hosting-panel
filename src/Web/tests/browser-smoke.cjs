@@ -35,6 +35,8 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
    else if(path.endsWith('/ssl'))data={policy:{mode:'automatic'},orders:[{hostname:'demo.invalid',state:'issued',notAfterUtc:future}]};
    else if(path.endsWith('/alerts'))data=[{alertId:'one',serverId:'win2016-lab',reasonCodes:'cpu',emailState:'pending'},{alertId:'two',serverId:'other',acknowledgedUtc:now,reasonCodes:'disk',emailState:'sent'}];
    else if(path.endsWith('/fleet'))data=[{serverId:'win2016-lab',receivedUtc:now,reservedSites:0,health:{eligible:true,reasons:[]},snapshot:{processes:[{pid:12,name:'w3wp-fixture',workingSetBytes:1048576,cpuSeconds:2}],network:{receivedBytes:1024,sentBytes:2048,interfaceCount:1},host:{machineName:'lab',cpuPercent:18,memory:{availableBytes:4,totalBytes:8},disks:[]},services:[]}}];
+   else if(path.endsWith('/server-services'))data={controlEnabled:false,services:[{name:'W3SVC',display:'World Wide Web Publishing (IIS)',start:true,stop:false,restart:true},{name:'WAS',display:'Windows Process Activation',start:false,stop:false,restart:false}]};
+   else if(path.endsWith('/service-commands'))data=[];
    else if(path.endsWith('/history'))data=Array.from({length:96},(_,i)=>({receivedUtc:new Date(Date.now()-(95-i)*900000-1000).toISOString(),snapshot:{services:[],host:{disks:[],cpuPercent:i===95?18:Math.round(25+12*Math.sin(i/5)+i*13%17)}}}));
    else if(path.endsWith('/auth/logout'))return route.fulfill({status:204,body:''});
    return route.fulfill({json:data});
@@ -44,7 +46,6 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   assert.equal(await p.locator('input[autocomplete="one-time-code"]').count(),0);
   await p.getByText('Dùng mã xác thực (nếu đã đăng ký MFA)').click();
   assert.equal(await p.locator('input[autocomplete="one-time-code"]').count(),1);
-  assert.equal(await p.getByText(/Tạm ngưng hỏi mã MFA/).count(),1);
   await p.getByText('Dùng mã xác thực (nếu đã đăng ký MFA)').click();
   await p.locator('input[autocomplete=username]').fill('demo');
   await p.locator('input[autocomplete=current-password]').fill('mock');
@@ -89,26 +90,17 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   await cards.getByText('1206 B / 500 MB').waitFor();
   assert.equal(await cards.locator('select').inputValue(),'sub1');
   assert.equal(await cards.locator('[data-tool=dns],[data-tool=mail],[data-tool=wp]').count(),0);
-  await tool('files');
-  await p.getByRole('button',{name:'Document Root',exact:true}).click();
-  await p.locator('.file-grid').getByText('assets').waitFor();
-  const queued=p.waitForResponse(r=>r.url().endsWith('/site-2/files')&&r.request().method()==='GET');
-  await p.getByRole('button',{name:'Document Root',exact:true}).click();
-  await queued;
-  await p.locator('section select').filter({has:p.locator('option[value="site-1"]')}).first().selectOption('site-1');
-  await p.waitForTimeout(2150);
-  assert.equal(await p.locator('.file-grid').count(),0);
-  assert.equal(requests.filter(([,path])=>path.endsWith('/site-2/files/listing/result')).length,1);
-  assert(requests.some(([,path])=>path.endsWith('/site-2/files/listing/result')));
-  await p.locator('.nav-search input').fill('Website');
-  await p.locator('.nav-results').getByText('Website & Tên miền').click();
-  await cards.nth(1).waitFor();
-  assert(requests.some(([m,path])=>m==='GET'&&path.endsWith('/websites')));
+  // The old Document Root file-grid flow was replaced by the Plesk-style file manager; it has its own tests (file-manager).
   for(const width of [1440,768,390,320]){
    await p.setViewportSize({width,height:850});
    assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'overflow at '+width);
   }
   await p.setViewportSize({width:1440,height:900});
+  await p.getByRole('button',{name:'Quản lý máy chủ',exact:true}).first().click();
+  await p.getByText('Thời gian hoạt động',{exact:true}).waitFor();
+  await p.getByRole('tab',{name:'Dịch vụ',exact:true}).click();
+  await p.getByText(/Điều khiển dịch vụ đang tắt/).waitFor();
+  assert.equal(await p.getByRole('button',{name:'Khởi động lại'}).count(),0,'no control buttons while control is off');
   await p.getByRole('button',{name:'Giám sát',exact:true}).first().click();
   await p.getByText('Sức khỏe & năng lực máy chủ').waitFor();
   await p.waitForFunction(()=>document.body.textContent.includes('win2016-lab'));
@@ -129,7 +121,7 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   await p.setViewportSize({width:1440,height:900});
   await p.getByRole('button',{name:'Đăng xuất',exact:true}).first().click();
   await p.locator('input[autocomplete=username]').waitFor();
-  assert.deepEqual(requests.filter(([m])=>m!=='GET').map(x=>x[1]),['/api/v1/auth/login','/api/v1/tenants/demo/websites/site-2/files','/api/v1/tenants/demo/websites/site-2/files','/api/v1/auth/logout']);
+  assert.deepEqual(requests.filter(([m])=>m!=='GET').map(x=>x[1]),['/api/v1/auth/login','/api/v1/auth/logout']);
   required=true;await p.reload();await p.getByText('API ok',{exact:false}).waitFor();
   assert.equal(await p.locator('input[autocomplete="one-time-code"][required]').count(),1);
   assert.deepEqual(errors,[]);

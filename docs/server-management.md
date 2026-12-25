@@ -1,0 +1,22 @@
+# Server management (admin only)
+
+Pages under **Công cụ & Cài đặt → Quản lý máy chủ**: overview, services, tasks & backup, logs, notifications.
+They are visible and callable only for an active **Admin** session; customers and resellers never get them, and no page has a Tenant field.
+
+| Page | Data | Writes |
+| --- | --- | --- |
+| Overview | Fleet telemetry: CPU, RAM, disks, uptime (new `uptimeSeconds`), health, key services | none |
+| Services | Agent telemetry `serviceCatalog` merged with the fixed allow-list (`ServerServiceCatalog`) | queued start/stop/restart, **off by default** |
+| Tasks & backup | Backup storage of the server, open backup/SSL alerts | none (links to Backup, Migration, Job recovery) |
+| Logs | `audit_events` (latest 200), filter by group/outcome | none |
+| Notifications | Alert center / alert email status from environment settings, recipient masked | none |
+
+## Service control (restricted)
+
+* API: `ESC_PANEL_SERVICE_CONTROL=1`; Agent: `ESC_AGENT_SERVICE_CONTROL=1` (and the production execution flags, or the lab gate `ESC_AGENT_LAB_SERVICE_CONTROL=DISPOSABLE_VM_ONLY`). Unset means read-only.
+* Allow-list in code, no free-form names or commands: `W3SVC` (start, restart only — never stop, because the panel runs behind IIS) and `FTPSVC` (start, stop, restart). Everything else, including `WAS`, database services and the Agent, is read-only.
+* The administrator retypes the service name; the API checks it again. One open command per server. The Agent claims it under a 3-minute lease (queued commands expire after 10 minutes), calls the Windows service API for that exact name and reports the resulting state.
+* Audit rows: `server.service.<action>.<service>` (queued, by the administrator) and `server.service.complete` (by the server id).
+* Migration `060_server_service_commands.sql` creates `server_service_commands`. Rolling back the panel leaves the table unused.
+
+Firewall, Windows updates and reboot remain **Sắp có** (planned, not implemented).

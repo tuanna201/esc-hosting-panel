@@ -603,6 +603,26 @@ public sealed partial class LocalLabAgentClient : IDisposable
         return result.Success?LabAgentResult.Succeeded:LabAgentResult.NeedsAttention;
     }
 
+    // Allow-listed Windows service start/stop/restart requested by an administrator. Off unless ESC_AGENT_SERVICE_CONTROL=1.
+    internal async Task<LabAgentResult> RunServiceCommandOnceAsync(CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var response=await http.PostAsync("/agent/v1/service-commands/claim",null,cancellationToken);
+        if(response.StatusCode==HttpStatusCode.NoContent||response.StatusCode==HttpStatusCode.NotFound)return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease=await response.Content.ReadFromJsonAsync<LabServiceCommandLease>(cancellationToken)??throw new InvalidOperationException("Missing service command.");
+        if(lease.CommandId==Guid.Empty||lease.LeaseToken==Guid.Empty||lease.ExpiresUtc.ToUniversalTime()<=DateTime.UtcNow.AddSeconds(30))
+            throw new InvalidOperationException("Invalid service command lease.");
+        ServiceControlResult result;
+        try{result=await WindowsServiceControl.ExecuteAsync(lease.Service,lease.Action,cancellationToken);}
+        catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+        catch{result=new(false,"unknown","service-command-failed");}
+        using var report=await http.PostAsJsonAsync($"/agent/v1/service-commands/{lease.CommandId:D}/complete",
+            new{leaseToken=lease.LeaseToken,success=result.Success,resultState=result.State,errorCode=result.ErrorCode},cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success?LabAgentResult.Succeeded:LabAgentResult.NeedsAttention;
+    }
+
     internal async Task<LabAgentResult> RunFileOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
@@ -746,6 +766,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
         }
     }
 
+    private sealed record LabServiceCommandLease(Guid CommandId,Guid LeaseToken,string Service,string Action,DateTime ExpiresUtc);
     private sealed record LabGithubDeployLease(Guid JobId,Guid LeaseToken,Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string RepoOwner,string RepoName,string BranchName,string? RequestedCommit,string DocumentRoot,DateTime ExpiresUtc);
     private sealed record LabUsageSite(Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string DocumentRoot);
     private sealed record LabFsrmQuota(Guid SubscriptionId,int DiskQuotaMb,string QuotaState);

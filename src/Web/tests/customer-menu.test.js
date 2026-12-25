@@ -20,7 +20,7 @@ test('unmeasured usage is flagged so the page shows a dash',()=>{
 });
 test('tools hub groups mirror the Plesk server-management groups and only link to real pages',()=>{
  const groups=hubGroups();
- assert.deepEqual(groups.map(g=>g.id),['security','services','tasks','notifications','api','system']);
+ assert.deepEqual(groups.map(g=>g.id),['security','server','services','tasks','notifications','api','system']);
  const src=readFileSync(new URL('../src/main.js',import.meta.url),'utf8');
  for(const i of groups.flatMap(g=>g.items).filter(i=>i.id))assert.ok(src.includes("id:'"+i.id+"'"),i.id+' is a real page');
 });

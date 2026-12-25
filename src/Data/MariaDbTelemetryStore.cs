@@ -80,6 +80,14 @@ ON DUPLICATE KEY UPDATE received_utc=VALUES(received_utc),snapshot_json=VALUES(s
         var serviceNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var service in telemetry.Services)
             if (service is null || service.Name is not ("W3SVC" or "WAS") || !serviceNames.Add(service.Name) || !allowedStates.Contains(service.State)) return false;
+        if (telemetry.ServiceCatalog is { } catalog)
+        {
+            if (catalog.Count > 16) return false;
+            var catalogNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var service in catalog)
+                if (service is null || ServerServiceCatalog.Find(service.Name) is null || !catalogNames.Add(service.Name) || !allowedStates.Contains(service.State)) return false;
+        }
+        if (telemetry.UptimeSeconds is < 0 or > 315360000) return false;
         if (telemetry.DatabaseEngines is { } engines)
         {
             if (engines.Count > 3) return false;
