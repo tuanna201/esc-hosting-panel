@@ -1406,6 +1406,24 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapDelete("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/domains/{domainId:guid}", async (string tenantId, Guid siteId, Guid domainId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.RemoveDomainAsync(session.AccountId, session.SessionId, tenantId, siteId, domainId, token);
+            return result switch
+            {
+                AccountStateResult.Success => Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites", async (string tenantId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);

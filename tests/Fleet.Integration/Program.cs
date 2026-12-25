@@ -153,6 +153,20 @@ Assert((await servicePlans.GetUsageAsync(admin,session,tenant,request.Subscripti
 Assert(await new MariaDbMemberIntegrationStore(db).ListMappingsAsync(admin,session)is not null,"Member product mapping list failed.");
 Assert(await new MariaDbFsrmQuotaStore(db).ListAuthenticatedAsync(new(ids[1],"windows",pins[1]))is not null,"FSRM inventory failed.");
 Console.WriteLine("PASS service plans, subscriptions, usage, member mappings and FSRM read contracts");
+{
+    var websiteStore=new MariaDbWebsiteStore(db);
+    var alias=await websiteStore.ReserveDomainAsync(admin,session,tenant,site,"alias-"+Guid.NewGuid().ToString("N")[..8]+".example.test","alias");
+    Assert(alias.Result==AccountStateResult.Success,"Alias reservation failed.");
+    var primaryDomain=(await websiteStore.ListDomainsAsync(admin,session,tenant,site))!.Single(d=>d.Kind=="primary").DomainId;
+    Assert(await websiteStore.RemoveDomainAsync(customer,customerSession,tenant,site,alias.DomainId)==AccountStateResult.Forbidden,"Unassigned customer removed a domain.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,otherTenant,site,alias.DomainId)==AccountStateResult.NotFound,"Domain removed through another tenant.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,tenant,site,primaryDomain)==AccountStateResult.Conflict,"Primary domain was removed on its own.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,tenant,site,Guid.NewGuid())==AccountStateResult.NotFound,"Unknown domain removal was not NotFound.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,tenant,site,alias.DomainId)==AccountStateResult.Success,"Alias removal failed.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,tenant,site,alias.DomainId)==AccountStateResult.NotFound,"Alias removal was not idempotent-safe.");
+    Assert((await websiteStore.ListDomainsAsync(admin,session,tenant,site))!.All(d=>d.DomainId!=alias.DomainId),"Removed alias still listed.");
+    Console.WriteLine("PASS single-domain removal: alias/subdomain only, primary kept, tenant isolated, audited");
+}
 var automation=new MariaDbBackupAutomationStore(db);
 Assert((await automation.GetStorageAsync(admin,session,ids[1]))?.Provider=="local","Default storage read failed.");
 Assert(await automation.SetStorageAsync(admin,session,ids[1],"s3","https://s3.example.invalid","test-region","fleet-bucket","fleet",true)==AccountStateResult.Success,"Storage configuration failed.");

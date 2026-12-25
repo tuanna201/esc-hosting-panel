@@ -10,6 +10,7 @@ export default {
   const rows=ref([]), total=ref(0), page=ref(0), size=ref(25), search=ref(''), appliedSearch=ref('');
   const loading=ref(false), saving=ref(false), error=ref(''), message=ref('');
   const checked=ref([]), statusMenu=ref(false), statusPlan=ref(null), statusBusy=ref(false), statusResults=ref([]), dnsDismissed=ref(false);
+  const removeBusy=ref(false), removeResults=ref([]);
   const dialog=ref(null), mode=ref(''), tenantId=ref(''), assigned=ref(true);
   const customers=ref([]), tenants=ref([]), hostname=ref('');
   const primaryDomain=ref(''), primaryTemp=ref(false), primarySetup=ref(false), childSaving=ref(false);
@@ -21,6 +22,37 @@ export default {
   const allChecked=computed(()=>rows.value.length>0&&rows.value.every(row=>checked.value.includes(row.domainId)));
   const dnsRows=computed(()=>rows.value.filter(row=>!row.removed&&row.kind!=='primary'));
   const hasSelection=computed(()=>selectedRows.value.length>0);
+  // Only reserved aliases/subdomains can be removed one by one; a primary domain is the website itself.
+  const removable=computed(()=>selectedRows.value.filter(row=>!row.removed&&row.kind!=='primary'));
+  const removeBlocked=computed(()=>selectedRows.value.length-removable.value.length);
+  const canRemove=computed(()=>removable.value.length>0&&removeBlocked.value===0);
+  const removeHint=computed(()=>!hasSelection.value?t('Chọn ít nhất một tên miền phụ hoặc bí danh','Select at least one subdomain or alias'):
+   removeBlocked.value?t('Tên miền chính chỉ gỡ cùng website: dùng Gỡ bỏ ở trang Thuê bao','A primary domain goes away with its website: use Remove on the Subscriptions page'):
+   t('Gỡ các tên miền phụ/bí danh đã chọn','Remove the selected subdomains/aliases'));
+  function openRemove(){
+   if(!canRemove.value)return;
+   removeResults.value=[];error.value='';message.value='';
+   dialog.value.showModal();mode.value='remove';
+  }
+  async function applyRemove(){
+   if(!canRemove.value||removeBusy.value)return;
+   removeBusy.value=true;removeResults.value=[];
+   for(const row of removable.value){
+    try{
+     const response=await fetch('/api/v1/tenants/'+encodeURIComponent(row.tenantId)+'/websites/'+encodeURIComponent(row.siteId)+'/domains/'+encodeURIComponent(row.domainId),{
+      method:'DELETE',signal:controller.signal,cache:'no-store',headers:{Authorization:'Bearer '+props.token}
+     });
+     if(!response.ok)throw Error('HTTP '+response.status);
+     removeResults.value.push({domainId:row.domainId,hostname:row.hostname,ok:true});
+    }catch(e){
+     if(controller.signal.aborted)return;
+     removeResults.value.push({domainId:row.domainId,hostname:row.hostname,ok:false,code:explain(e,props.lang)});
+    }
+   }
+   removeBusy.value=false;
+   if(removeResults.value.some(r=>r.ok))message.value=t('Đã gỡ ','Removed ')+removeResults.value.filter(r=>r.ok).length+t(' tên miền.',' domain(s).');
+   await load();
+  }
   function toggleAll(on){checked.value=on?rows.value.map(row=>row.domainId):[];}
   function openStatus(next){
    statusMenu.value=false;statusResults.value=[];error.value='';
@@ -106,7 +138,7 @@ export default {
    dialog.value.showModal();
   }
   function close(){
-   if(saving.value||childSaving.value||statusBusy.value)return;
+   if(saving.value||childSaving.value||statusBusy.value||removeBusy.value)return;
    statusPlan.value=null;
    dialog.value.close();
    mode.value='';
@@ -136,7 +168,7 @@ export default {
    load(true);
   }
   return {rows,total,page,size,search,loading,saving,error,message,dialog,mode,tenantId,assigned,
-   owners,owner,selected,selectedRows,allChecked,dnsRows,hasSelection,checked,statusMenu,statusPlan,statusBusy,statusResults,dnsDismissed,toggleAll,openStatus,applyStatus,hostname,primaryDomain,primaryTemp,primarySetup,childSaving,t,pageCount,bytes,domainStatus,load,move,addPrimary,reserve,close,save,onCreated};
+   owners,owner,selected,selectedRows,allChecked,dnsRows,hasSelection,checked,statusMenu,statusPlan,statusBusy,statusResults,dnsDismissed,removeBusy,removeResults,removable,canRemove,removeHint,openRemove,applyRemove,toggleAll,openStatus,applyStatus,hostname,primaryDomain,primaryTemp,primarySetup,childSaving,t,pageCount,bytes,domainStatus,load,move,addPrimary,reserve,close,save,onCreated};
  },
  template:`<section class="customer-page admin-domain-page">
  <div class="customer-heading"><div><h2>{{t('Tên miền','Domains')}}</h2><p>{{t('Quản lý tên miền theo website và khách hàng.','Manage domains by website and customer.')}}</p></div></div>
@@ -150,7 +182,7 @@ export default {
     <li role="none"><button type="button" role="menuitem" class="language" data-status="suspended" @click="openStatus('suspended')">{{t('Đã đình chỉ','Suspended')}}</button></li>
     <li role="none"><button type="button" role="menuitem" class="language" data-status="active" @click="openStatus('active')">{{t('Hoạt động','Active')}}</button></li>
    </ul></span>
-  <button type="button" class="language" data-action="remove" disabled :title="t('Chưa hỗ trợ gỡ tên miền riêng lẻ. Để gỡ website, dùng Gỡ bỏ ở trang Thuê bao.','Removing a single domain is not supported yet. To remove a website, use Remove on the Subscriptions page.')">{{t('Gỡ bỏ','Remove')}}</button>
+  <button type="button" class="language" data-action="remove" :disabled="!canRemove" :title="removeHint" @click="openRemove">{{t('Gỡ bỏ','Remove')}}</button>
  </div>
  <div v-if="dnsRows.length&&!dnsDismissed" class="notice" role="status" data-role="dns-warning">
   <strong>{{t('DNS cần chú ý','DNS needs attention')}}</strong> · {{dnsRows.length}} {{t('tên miền phụ hoặc bí danh mới được giữ chỗ trên trang này; cần tạo bản ghi DNS và binding IIS thủ công.','subdomains or aliases on this page are reserved only; DNS records and the IIS binding must be set up manually.')}}
@@ -184,9 +216,16 @@ export default {
   <button type="button" class="language" :disabled="loading||page+1>=pageCount" @click="move(1)">{{t('Sau','Next')}}</button>
  </div>
  <dialog ref="dialog" class="domain-dialog" aria-labelledby="domain-dialog-title" @cancel.prevent="close">
-  <header><h2 id="domain-dialog-title">{{mode==='status'?t('Đặt trạng thái tên miền','Set domain status'):mode==='alias'?t('Thêm bí danh tên miền','Add domain alias'):mode==='subdomain'?t('Thêm tên miền phụ','Add subdomain'):t('Thêm miền mới','Add a domain')}}</h2><button type="button" class="language" :disabled="saving||childSaving" @click="close" :aria-label="t('Đóng','Close')">×</button></header>
+  <header><h2 id="domain-dialog-title">{{mode==='remove'?t('Gỡ bỏ tên miền','Remove domains'):mode==='status'?t('Đặt trạng thái tên miền','Set domain status'):mode==='alias'?t('Thêm bí danh tên miền','Add domain alias'):mode==='subdomain'?t('Thêm tên miền phụ','Add subdomain'):t('Thêm miền mới','Add a domain')}}</h2><button type="button" class="language" :disabled="saving||childSaving" @click="close" :aria-label="t('Đóng','Close')">×</button></header>
   <p v-if="error" role="alert">{{error}}</p>
-  <template v-if="mode==='status'&&statusPlan">
+  <template v-if="mode==='remove'">
+   <p>{{t('Gỡ các tên miền phụ/bí danh sau khỏi website của chúng. Website, tệp và tên miền chính không bị ảnh hưởng.','Remove these subdomains/aliases from their websites. The website, its files and its primary domain are not affected.')}}</p>
+   <p class="notice">{{t('Các tên miền này chỉ được giữ chỗ trong bảng quản lý, chưa có binding IIS nên không cần dọn IIS. Hành động được ghi nhật ký kiểm toán.','These names were only reserved in the catalog and have no IIS binding, so no IIS cleanup is needed. The action is audited.')}}</p>
+   <ul><li v-for="row in removable" :key="row.domainId"><strong>{{row.hostname}}</strong> · {{row.customerName}}</li></ul>
+   <ul v-if="removeResults.length" data-role="remove-results"><li v-for="r in removeResults" :key="r.domainId">{{r.hostname}}: {{r.ok?t('Đã gỡ','Removed'):r.code}}</li></ul>
+   <div class="actions"><button type="button" data-action="confirm-remove" :disabled="removeBusy||!canRemove||removeResults.length>0" @click="applyRemove">{{t('Xác nhận gỡ bỏ','Confirm removal')}}</button><button type="button" class="language" :disabled="removeBusy" @click="close">{{t('Đóng','Close')}}</button></div>
+  </template>
+  <template v-else-if="mode==='status'&&statusPlan">
    <p>{{statusPlan.next==='suspended'?t('Dừng website của các tên miền sau (xếp hàng tác vụ IIS). Khách truy cập sẽ không vào được cho tới khi chạy lại.','Stop the websites of these domains (IIS jobs are queued). Visitors lose access until started again.'):t('Chạy lại website của các tên miền sau (xếp hàng tác vụ IIS).','Start the websites of these domains (IIS jobs are queued).')}}</p>
    <p class="notice">{{t('Trạng thái áp dụng cho cả website, nên tên miền phụ và bí danh đi theo website của chúng.','Status applies to the whole website, so subdomains and aliases follow their website.')}}</p>
    <ul><li v-for="row in statusPlan.sites" :key="row.siteId"><strong>{{row.hostname}}</strong> · {{row.customerName}}</li></ul>
