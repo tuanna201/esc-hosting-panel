@@ -41,8 +41,8 @@ export function percentUsed(available,total) {
 }
 export function helpText(page,lang) {
   const tips={
-    home:['Xem tình trạng API, máy chủ và gói của tenant được chọn. Mở chức năng chi tiết để thao tác.','Review API, server and selected-tenant status; open a module to act.'],
-    websites:['Chọn tenant và gói còn hoạt động; kiểm tra máy chủ, tên miền trước khi xếp hàng. Trạng thái tác vụ không chứng minh website đang chạy.','Select tenant and active subscription; verify server and domain before enqueueing. A job state does not prove the site is online.'],
+    home:['Xem tình trạng API, máy chủ và gói của khách hàng được chọn. Mở chức năng chi tiết để thao tác.','Review API, server and selected-customer status; open a module to act.'],
+    websites:['Chọn khách hàng và gói còn hoạt động; kiểm tra máy chủ, tên miền trước khi xếp hàng. Trạng thái tác vụ không chứng minh website đang chạy.','Select customer and active subscription; verify server and domain before enqueueing. A job state does not prove the site is online.'],
     subscriptions:['Tìm thuê bao và mở Mức sử dụng để xem dung lượng, lưu lượng và hạn mức.','Find a subscription and open Usage to review storage, traffic and limits.'],
     backup:['Chọn website; tải danh sách backup và kiểm tra checksum, thời hạn trước khi phục hồi.','Select a website; review backups, checksums and retention before restoring.'],
     databases:['Chọn website; xem engine được bật trên máy chủ và danh sách database.','Choose a website; inspect enabled engines and databases.'],
@@ -54,9 +54,9 @@ export function helpText(page,lang) {
     processes:['Chọn máy chủ rồi tìm theo tên hoặc PID. CPU là tổng số giây đã dùng.','Select a server and search by name or PID. CPU is cumulative seconds.'],
     alerts:['Lọc theo máy chủ và trạng thái. Đánh dấu đã xem không đóng sự cố.','Filter by server and state. Acknowledging an alert does not resolve it.'],
     monitoring:['Xem telemetry có thời điểm nhận; dữ liệu cũ không chứng minh máy chủ khỏe.','Review telemetry timestamps; stale data does not establish server health.'],
-    servers:['Kiểm tra đăng ký, kết nối Agent và quyền gán tenant trước thay đổi.','Check enrollment, Agent connection and tenant assignments before changes.'],
+    servers:['Kiểm tra đăng ký, kết nối Agent và quyền gán khách hàng trước thay đổi.','Check enrollment, Agent connection and customer assignments before changes.'],
     accounts:['Xem danh sách tài khoản và vai trò; thay đổi quyền có thể thu hồi phiên.','Review accounts and roles; permission changes may revoke sessions.'],
-    tenants:['Chọn tenant để xem và quản lý thành viên.','Select a tenant to inspect and manage membership.'],
+    tenants:['Chọn khách hàng để xem và quản lý thành viên.','Select a customer to inspect and manage membership.'],
     audit:['Dùng lọc hành động/kết quả để kiểm tra nhật ký, sau đó làm mới.','Filter action/outcome to inspect audit records; refresh after changes.'],
     migrations:['Kiểm tra backup nguồn, tài nguyên đích và staging; không chuyển DNS trước kiểm chứng.','Verify source backup, destination capacity and staging before DNS cutover.'],
     recovery:['Kiểm tra tác vụ cần xử lý trước khi cách ly; không tự chạy lại.','Review affected jobs before quarantine; do not replay automatically.'],

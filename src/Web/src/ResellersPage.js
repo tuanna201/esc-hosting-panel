@@ -99,7 +99,7 @@ export default {
   async function convert(targets) {
    if (!targets.length) return false;
    if (!confirmAction(t('Chuyển đại lý thành khách hàng? Các phiên đăng nhập sẽ bị thu hồi và phân quyền hiện tại sẽ bị xóa.',
-    'Convert the reseller to a customer? Sessions will be revoked and current tenant assignments removed.'))) return false;
+    'Convert the reseller to a customer? Sessions will be revoked and current customer assignments removed.'))) return false;
    const ok = await run(async () => {
     for (const row of targets) await request('/accounts/' + encodeURIComponent(row.accountId) + '/role', { method: 'PUT', body: { role: 'Customer' } });
    });
@@ -178,7 +178,7 @@ export default {
       type="button" role="tab" :aria-selected="tab===item[0]" :class="{active:tab===item[0]}" @click="tab=item[0]">{{item[1]}}</button>
     </div>
     <div class="plesk-toolbar">
-     <button type="button" disabled :title="t('Thêm miền được thực hiện từ trang Khách hàng của tenant.','Add domains from the tenant’s customer page.')">＋ {{t('Thêm miền','Add domain')}}</button>
+     <button type="button" disabled :title="t('Thêm miền được thực hiện từ trang Khách hàng.','Add domains from the Customers page.')">＋ {{t('Thêm miền','Add domain')}}</button>
      <span class="menu-wrap">
       <button type="button" class="language" aria-haspopup="menu" :aria-expanded="menu==='detail'" :disabled="busy" @click="menu=menu==='detail'?'':'detail'">{{t('Đặt trạng thái','Set status')}} ▾</button>
       <ul v-if="menu==='detail'" class="plesk-menu" role="menu">
@@ -197,7 +197,7 @@ export default {
     <div v-else-if="tab==='subscriptions'" class="table-wrap"><table v-if="detail.subscriptions.length"><thead><tr><th>{{t('Thuê bao','Subscription')}}</th><th>{{t('Khách hàng','Customer')}}</th><th>{{t('Trạng thái','Status')}}</th><th>{{t('Hết hạn','Ends')}}</th></tr></thead>
      <tbody><tr v-for="s in detail.subscriptions" :key="s.tenantId+':'+s.displayName"><td>{{s.displayName}}</td><td>{{s.customerName}}</td><td>{{s.status}}</td><td>{{date(s.endsUtc)}}</td></tr></tbody></table>
      <p v-else>{{t('Không có mục nào.','No items.')}}</p></div>
-    <div v-else class="table-wrap"><table v-if="detail.customers.length"><thead><tr><th>{{t('Khách hàng','Customer')}}</th><th>Tenant</th><th>{{t('Thuê bao','Subscriptions')}}</th><th>{{t('Website','Websites')}}</th><th>{{t('Ngày tạo','Created')}}</th></tr></thead>
+    <div v-else class="table-wrap"><table v-if="detail.customers.length"><thead><tr><th>{{t('Khách hàng','Customer')}}</th><th>{{t('Mã khách hàng','Customer ID')}}</th><th>{{t('Thuê bao','Subscriptions')}}</th><th>{{t('Website','Websites')}}</th><th>{{t('Ngày tạo','Created')}}</th></tr></thead>
      <tbody><tr v-for="c in detail.customers" :key="c.tenantId"><td>{{c.displayName}}</td><td>{{c.tenantId}}</td><td>{{c.subscriptionCount}}</td><td>{{c.websiteCount}}</td><td>{{date(c.createdUtc)}}</td></tr></tbody></table>
      <p v-else>{{t('Không có mục nào.','No items.')}}</p></div>
    </div>

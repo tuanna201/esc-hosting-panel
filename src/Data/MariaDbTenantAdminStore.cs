@@ -4,7 +4,7 @@ namespace Esc.Panel.Data;
 
 public sealed record TenantSummary(string TenantId, string DisplayName, DateTime CreatedUtc);
 public sealed record TenantMembership(Guid AccountId, string Username, string Role);
-public sealed record AdminCustomerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, string? TenantId, string? CustomerName, string? SubscriptionNames, string? Hostnames, int WebsiteCount, string? ServerIds);
+public sealed record AdminCustomerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, string? TenantId, string? CustomerName, string? SubscriptionNames, string? Hostnames, int WebsiteCount, string? ServerIds, string? ResellerNames = null);
 
 public sealed record AdminResellerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, int CustomerCount, int SubscriptionCount, int WebsiteCount);
 public sealed record AdminResellerCustomer(string TenantId, string DisplayName, DateTime CreatedUtc, int SubscriptionCount, int WebsiteCount);
@@ -92,7 +92,10 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
                    GROUP_CONCAT(DISTINCT d.hostname ORDER BY d.hostname SEPARATOR ', '),
                    COUNT(DISTINCT w.site_id),
                    COALESCE(GROUP_CONCAT(DISTINCT w.server_id ORDER BY w.server_id SEPARATOR ', '),
-                            GROUP_CONCAT(DISTINCT ts.server_id ORDER BY ts.server_id SEPARATOR ', '))
+                            GROUP_CONCAT(DISTINCT ts.server_id ORDER BY ts.server_id SEPARATOR ', ')),
+                   (SELECT GROUP_CONCAT(ra.username ORDER BY ra.username SEPARATOR ', ')
+                      FROM account_tenants rm JOIN panel_accounts ra ON ra.account_id=rm.account_id
+                     WHERE rm.tenant_id=t.tenant_id AND ra.role_name='Reseller')
             FROM panel_accounts a
             LEFT JOIN account_tenants m ON m.account_id=a.account_id
             LEFT JOIN panel_tenants t ON t.tenant_id=m.tenant_id
@@ -116,7 +119,8 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
                     rows.IsDBNull(6) ? null : rows.GetString(6),
                     rows.IsDBNull(7) ? null : rows.GetString(7),
                     checked((int)rows.GetInt64(8)),
-                    rows.IsDBNull(9) ? null : rows.GetString(9)));
+                    rows.IsDBNull(9) ? null : rows.GetString(9),
+                    rows.IsDBNull(10) ? null : rows.GetString(10)));
         await tx.CommitAsync(token);
         return result;
     }
