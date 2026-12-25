@@ -47,7 +47,7 @@ async function run() {
     await form.getByLabel('Tên khách hàng').fill('Browser Customer Fixture');
     await form.getByLabel('Tên đăng nhập').fill(username);
     await form.getByRole('button', { name: 'Tạo mật khẩu' }).click();
-    const select = form.getByLabel('Gói dịch vụ', { exact: true });
+    const select = form.getByLabel('Gói dịch vụ');
     await select.getByRole('option', { name: 'Browser Hosting Fixture · ' + plan }).waitFor({ state: 'attached' });
     await select.selectOption({ label: 'Browser Hosting Fixture · ' + plan });
     await form.getByLabel('Tên miền đã đăng ký', { exact: false }).fill(domain);
