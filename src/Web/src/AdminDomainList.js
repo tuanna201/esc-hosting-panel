@@ -125,7 +125,7 @@ export default {
    <td>{{domainStatus(row)}}</td>
    <td><div class="actions"><button type="button" class="language" @click="$emit('manage',row,'websites')">{{t('Website','Website')}}</button>
    <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'files')">{{t('Tệp','Files')}}</button>
-   <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'transfer')">FTPS / SFTP</button>
+   <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'transfer')">FTP</button>
    <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'databases')">{{t('CSDL','Databases')}}</button></div></td>
   </tr></tbody>
  </table></div>
