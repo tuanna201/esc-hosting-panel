@@ -171,7 +171,8 @@ try
                     Assert(response.IsSuccessStatusCode, $"Could not set live IIS subscription to {status}: {response.StatusCode}.");
                 }
                 await WindowsIisAcceptance.RunAsync(db, iisRoot, manifest, caPath, workerPfx, workerPassword,
-                    changeSubscriptionStatus: ChangeHostingStatus);
+                    changeSubscriptionStatus: ChangeHostingStatus,
+                    fileManager: new WindowsIisAcceptance.FileManagerFixture(api, "browser-customer-" + nonce, nonce));
                 var hostname = "quota-reject-" + nonce + ".example.invalid";
                 var site = new { serverId = subscription.GetProperty("serverId").GetString(), platform = "windows",
                     name = "quota-reject-" + nonce, hostname, port = 49377,
