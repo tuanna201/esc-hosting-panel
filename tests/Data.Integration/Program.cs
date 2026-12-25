@@ -328,6 +328,7 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
   else Console.WriteLine("SKIP site removal steps (no unused job available)");
  }
  Console.WriteLine("PASS admin-only subscription removal request, duplicate/reactivation guards, completion and audit-ready state");
+ await SubscriptionPurgeIntegration.RunAsync(connectionString, conn);
 }
 return 0;
 

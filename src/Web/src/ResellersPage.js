@@ -2,14 +2,18 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { explain } from './feedback.js';
 import { FIELD_ERRORS, PAGE_SIZES, accountsOf, customerRowsFor, filterByText, filterResellers, generatePassword, moveOwners, pageSlice, resellerPlanSupported,
  resellerRemoveSupported, resellerSubscriptionActionsSupported, sortResellers, validateReseller } from './resellers.js';
+import ContactFields from './ContactFields.js';
+import ContactPanel from './ContactPanel.js';
+import { contactPayload, emptyContact, validateContact } from './contactProfile.js';
 import { applyCustomerStatus, convertRequest, moveRequest, ownershipError, planCustomerStatus } from './customerActions.js';
 
 // Admin-only reseller pages (list, detail, create). A reseller is a panel account with
 // the Reseller role; its "customers" are the tenants assigned to that account. Actions the
-// backend cannot do safely yet (contact profile, suspend, delete, impersonation) stay disabled.
+// backend cannot do safely yet (delete, impersonation) stay disabled.
 export default {
+ components: { ContactFields, ContactPanel },
  props: { token: String, lang: String, principal: Object },
- emits: ['assign-access'],
+ emits: ['assign-access', 'login-as'],
  setup(props, { emit }) {
   const t = (vi, en) => props.lang === 'vi' ? vi : en;
   const admin = computed(() => props.principal?.role === 'Admin');
@@ -17,9 +21,10 @@ export default {
   const busy = ref(false), error = ref(''), notice = ref('');
   const search = ref(''), size = ref(10), page = ref(1), sortKey = ref('username'), sortDesc = ref(false);
   const selected = ref([]), menu = ref('');
-  const draft = ref(emptyDraft()), showPassword = ref(false), fieldErrors = ref({});
+  const draft = ref(emptyDraft()), contact = ref(emptyContact()), contactErrors = ref({}), showPassword = ref(false), fieldErrors = ref({});
   // Detail view state. accounts = customer accounts (GET /customers) matched to the reseller's tenants.
   const accounts = ref([]), tenantSel = ref([]), cSearch = ref(''), cSize = ref(10), cPage = ref(1), sSearch = ref('');
+  const plans = ref([]), planChoice = ref(''), createPlan = ref('');
   const dialog = ref(null), dialogBusy = ref(false), dialogError = ref(''), results = ref([]), moveOwner = ref('admin'), owners = ref([]);
   const scope = new AbortController();
   onUnmounted(() => scope.abort());
@@ -59,7 +64,24 @@ export default {
    accounts.value = await request('/customers');
    tenantSel.value = tenantSel.value.filter(tenantId => detail.value.customers.some(c => c.tenantId === tenantId));
   });
-  onMounted(() => { if (admin.value) loadList(); });
+  async function loadPlans() {
+   try { plans.value = (await request('/service-plans')).filter(item => item.enabled); }
+   catch (e) { if (!scope.signal.aborted) plans.value = []; }
+  }
+  onMounted(() => { if (admin.value) { loadList(); loadPlans(); } });
+  function openPlan(reseller) { planChoice.value = reseller.planId || ''; openDialog({ kind: 'plan', reseller }); }
+  async function confirmPlan() {
+   if (dialog.value?.kind !== 'plan' || dialogBusy.value) return false;
+   dialogBusy.value = true; dialogError.value = '';
+   try {
+    await request('/resellers/' + encodeURIComponent(dialog.value.reseller.accountId) + '/plan', { method: 'PUT', body: { planId: planChoice.value || null } });
+    notice.value = t('Đã lưu gói dịch vụ của đại lý.', 'Reseller service plan saved.');
+    dialog.value = null; await refreshCurrent(); return true;
+   } catch (e) {
+    if (!scope.signal.aborted) dialogError.value = explain(e, props.lang);
+    return false;
+   } finally { if (!scope.signal.aborted) dialogBusy.value = false; }
+  }
 
   function sortBy(key) {
    if (sortKey.value === key) sortDesc.value = !sortDesc.value;
@@ -78,18 +100,25 @@ export default {
    if (!await loadDetail(row.accountId)) detail.value = null;
   }
   function backToList() { view.value = 'list'; detail.value = null; error.value = ''; menu.value = ''; loadList(); }
-  function openCreate() { view.value = 'create'; draft.value = emptyDraft(); fieldErrors.value = {}; showPassword.value = false; error.value = ''; notice.value = ''; }
+  function openCreate() { createPlan.value = ''; view.value = 'create'; draft.value = emptyDraft(); contact.value = emptyContact(); contactErrors.value = {}; fieldErrors.value = {}; showPassword.value = false; error.value = ''; notice.value = ''; }
   function generate() { const secret = generatePassword(); draft.value.password = secret; draft.value.confirm = secret; showPassword.value = true; }
 
   async function create() {
    fieldErrors.value = validateReseller(draft.value);
-   if (Object.keys(fieldErrors.value).length) return false;
+   contactErrors.value = validateContact(contact.value);
+   if (Object.keys(fieldErrors.value).length || Object.keys(contactErrors.value).length) return false;
    const body = { username: draft.value.username, password: draft.value.password, role: 'Reseller' };
-   const ok = await run(async () => { await request('/accounts', { method: 'POST', body }); });
+   let accountId = null;
+   const ok = await run(async () => { accountId = (await request('/accounts', { method: 'POST', body }))?.accountId; });
    draft.value.password = ''; draft.value.confirm = ''; showPassword.value = false;
    if (ok) {
     notice.value = t('Đã tạo đại lý ', 'Reseller created: ') + draft.value.username;
-    draft.value = emptyDraft(); view.value = 'list'; await loadList();
+    if (accountId && createPlan.value && !await run(async () => { await request('/resellers/' + encodeURIComponent(accountId) + '/plan', { method: 'PUT', body: { planId: createPlan.value } }); }))
+     notice.value += t('. Chưa gán được gói dịch vụ: mở đại lý và chọn “Thay đổi gói dịch vụ”.', '. The service plan was not assigned: open the reseller and use “Change service plan”.');
+    // The account exists now; if the contact save fails the person can retry from "Edit contact information".
+    if (accountId && !await run(async () => { await request('/accounts/' + encodeURIComponent(accountId) + '/contact', { method: 'PUT', body: contactPayload(contact.value) }); }))
+     notice.value += t('. Chưa lưu được thông tin liên hệ: mở đại lý và chọn “Chỉnh sửa thông tin liên hệ”.', '. Contact details were not saved: open the reseller and use “Edit contact information”.');
+    draft.value = emptyDraft(); contact.value = emptyContact(); view.value = 'list'; await loadList();
    }
    return ok;
   }
@@ -190,13 +219,14 @@ export default {
    else await loadList();
   }
   function assignAccess(row) { emit('assign-access', row.accountId); }
+  function loginAs(row, role) { if (row?.accountId) emit('login-as', { accountId: row.accountId, username: row.username, role }); }
 
   return { t, admin, view, rows, detail, tab, busy, error, notice, search, size, sizes, page, sortKey, sortDesc, selected, selectedRows, menu,
-   draft, showPassword, fieldErrors, FIELD_ERRORS, filtered, pageView: view_, allChosen, date, statusText, loadList, sortBy, chooseAll, setSize,
-   openDetail, backToList, openCreate, generate, create, assignAccess,
+   draft, contact, contactErrors, showPassword, fieldErrors, FIELD_ERRORS, filtered, pageView: view_, allChosen, date, statusText, loadList, sortBy, chooseAll, setSize,
+   openDetail, backToList, openCreate, generate, create, assignAccess, loginAs,
    accounts, tenantSel, cSearch, cSize, cPage, sSearch, customerRows, cFiltered, cView, selectedTenants, cAllChosen, subRows, chooseAllTenants, setCSize, label,
    dialog, dialogBusy, dialogError, results, moveOwner, owners, closeDialog, openResellerStatus, openCustomerStatus, confirmStatus, openToCustomer, confirmToCustomer,
-   openToReseller, confirmToReseller, accountsOfSelected, statusHint, subHint, planHint, openMove, confirmMove, openRemove, confirmRemove, resellerPlanSupported, resellerRemoveSupported, resellerSubscriptionActionsSupported };
+   openToReseller, confirmToReseller, accountsOfSelected, statusHint, subHint, planHint, openMove, confirmMove, openRemove, confirmRemove, plans, planChoice, createPlan, openPlan, confirmPlan, resellerPlanSupported, resellerRemoveSupported, resellerSubscriptionActionsSupported };
  },
  template: `
 <section class="resellers-page customer-page" v-if="admin">
@@ -236,9 +266,9 @@ export default {
     <td class="chk"><input type="checkbox" v-model="selected" :value="row.accountId" :aria-label="row.username"></td>
     <td><span class="plesk-state" :class="row.enabled?'on':'off'" :title="statusText(row.enabled)" role="img" :aria-label="statusText(row.enabled)">{{row.enabled?'✓':'!'}}</span>
      <button type="button" class="linklike plesk-link" @click="openDetail(row)">{{row.username}}</button></td>
-    <td>—</td><td>{{date(row.createdUtc)}}</td>
+    <td data-col="plan">{{row.planName||'—'}}</td><td>{{date(row.createdUtc)}}</td>
     <td><button type="button" class="linklike plesk-link" @click="openDetail(row)">{{row.customerCount}}</button></td>
-    <td><span class="plesk-link disabled" :title="t('Chưa bật: đăng nhập thay đại lý cần thiết kế impersonation an toàn (MFA, nhật ký, thời hạn).','Disabled: impersonation needs a safe design (MFA, audit trail, time limit).')">{{t('Đăng nhập là đại lý','Log in as reseller')}}</span></td>
+    <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="!row.enabled" :title="row.enabled?'':t('Tài khoản đang bị đình chỉ.','This account is suspended.')" @click="loginAs(row,'Reseller')">{{t('Đăng nhập là đại lý','Log in as reseller')}}</button></td>
    </tr></tbody></table></div>
   <p v-else-if="!busy&&!error">{{t('Chưa có đại lý phù hợp.','No matching resellers.')}}</p>
   <div v-if="pageView.pages>1" class="domain-pagination"><button type="button" class="language" :disabled="pageView.page<=1" @click="page=pageView.page-1">‹</button>
@@ -313,7 +343,7 @@ export default {
       <tbody><tr v-for="c in cView.rows" :key="c.tenantId">
        <td class="chk"><input type="checkbox" v-model="tenantSel" :value="c.tenantId" :disabled="!c.accounts.length" :aria-label="c.displayName" :title="c.accounts.length?'':t('Khách hàng chưa có tài khoản đăng nhập nên chưa thể thao tác.','This customer has no login account yet, so account actions are unavailable.')"></td>
        <td>{{c.displayName}}<small class="muted"> · {{c.tenantId}}</small></td><td>{{c.subscriptionCount}}</td><td>{{date(c.createdUtc)}}</td>
-       <td><span class="plesk-link disabled" :title="t('Chưa bật: đăng nhập thay khách hàng cần thiết kế impersonation an toàn (MFA, nhật ký, thời hạn).','Disabled: impersonation needs a safe design (MFA, audit trail, time limit).')">{{t('Đăng nhập là khách hàng','Log in as customer')}}</span></td>
+       <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="c.accounts.length!==1||!c.accounts[0].enabled" :title="c.accounts.length===1?'':t('Cần đúng một tài khoản đăng nhập; xem trang Khách hàng.','Needs exactly one login account; use the Customers page.')" @click="loginAs(c.accounts[0],'Customer')">{{t('Đăng nhập là khách hàng','Log in as customer')}}</button></td>
       </tr></tbody></table>
       <p v-else>{{t('Không có mục nào.','No items.')}}</p></div>
      <div v-if="cView.pages>1" class="domain-pagination"><button type="button" class="language" :disabled="cView.page<=1" @click="cPage=cView.page-1">‹</button>
@@ -321,17 +351,11 @@ export default {
     </template>
    </div>
    <aside class="reseller-side">
-    <section class="plesk-panel"><h3>{{t('Thông tin chung','General information')}}</h3>
-     <dl><dt>{{t('Tên liên hệ','Contact name')}}</dt><dd>{{detail.reseller.username}}</dd>
-      <dt>{{t('Địa chỉ email','Email address')}}</dt><dd>—</dd>
-      <dt>{{t('Ngày tạo','Created')}}</dt><dd>{{date(detail.reseller.createdUtc)}}</dd>
-      <dt>{{t('Trạng thái','Status')}}</dt><dd><span class="plesk-state" :class="detail.reseller.enabled?'on':'off'" aria-hidden="true">{{detail.reseller.enabled?'✓':'!'}}</span> {{statusText(detail.reseller.enabled)}}</dd>
-      <dt>{{t('Mô tả của chủ sở hữu','Owner description')}}</dt><dd>—</dd></dl>
-     <button type="button" class="linklike" disabled :title="t('Chưa hỗ trợ: backend chưa lưu thông tin liên hệ đại lý.','Not supported: the backend does not store reseller contact details.')">{{t('Chỉnh sửa thông tin liên hệ','Edit contact information')}}</button>
-    </section>
+    <contact-panel :key="detail.reseller.accountId" :token="token" :lang="lang" :account-id="detail.reseller.accountId"
+     :rows="[[t('Tên người dùng','Username'),detail.reseller.username],[t('Ngày tạo','Created'),date(detail.reseller.createdUtc)],[t('Trạng thái','Status'),statusText(detail.reseller.enabled)]]"/>
     <section class="plesk-panel"><h3>{{t('Tài nguyên','Resources')}}</h3>
-     <dl><dt>{{t('Gói dịch vụ','Service plan')}}</dt><dd data-panel="plan">{{t('Chưa có (không có gói đại lý)','None (no reseller plans)')}} <small>({{t('Đã khóa','Locked')}})</small>
-       <span class="plan-links"><span class="plesk-link disabled" :title="planHint">{{t('Thay đổi gói dịch vụ','Change service plan')}}</span> | <span class="plesk-link disabled" :title="planHint">{{t('Tùy biến','Customize')}}</span> | <span class="plesk-link disabled" :title="planHint">{{t('Mở khóa và Đồng bộ','Unlock and sync')}}</span></span></dd>
+     <dl><dt>{{t('Gói dịch vụ','Service plan')}}</dt><dd data-panel="plan">{{detail.reseller.planName||t('Chưa có','None')}}
+       <span class="plan-links"><button type="button" class="linklike plesk-link" data-action="change-plan" @click="openPlan(detail.reseller)">{{t('Thay đổi gói dịch vụ','Change service plan')}}</button> | <span class="plesk-link disabled" :title="planHint">{{t('Tùy biến','Customize')}}</span> | <span class="plesk-link disabled" :title="planHint">{{t('Mở khóa và Đồng bộ','Unlock and sync')}}</span></span></dd>
       <dt>{{t('Khách hàng của đại lý','Reseller customers')}}</dt><dd>{{detail.reseller.customerCount}}</dd>
       <dt>{{t('Các thuê bao của đại lý','Reseller subscriptions')}}</dt><dd>{{detail.reseller.subscriptionCount}}</dd>
       <dt>{{t('Website','Websites')}}</dt><dd>{{detail.reseller.websiteCount}}</dd></dl>
@@ -344,19 +368,7 @@ export default {
   <h2>{{t('Thêm đại lý mới','Add new reseller')}}</h2>
   <p>{{t('Tạo tài khoản đại lý để quản lý các khách hàng bạn gán cho họ.','Create a reseller account to manage the customers you assign to it.')}}</p>
   <form class="plesk-form" novalidate @submit.prevent="create">
-   <p class="notice">{{t('Thông tin liên hệ, mô tả, gói dịch vụ và kích hoạt qua email chưa lưu được vì backend chưa có hồ sơ đại lý. Các trường đó được khóa; chỉ tên người dùng và mật khẩu được tạo.','Contact details, description, service plan and email activation cannot be stored yet because the backend has no reseller profile. Those fields are locked; only username and password are created.')}}</p>
-   <fieldset disabled class="plesk-locked"><legend>{{t('Thông tin liên hệ','Contact information')}}</legend>
-    <label>{{t('Tên liên hệ','Contact name')}} *<input></label>
-    <label>{{t('Địa chỉ email','Email address')}} *<input type="email"></label>
-    <label>{{t('Tên công ty','Company name')}}<input></label>
-    <label>{{t('Số điện thoại','Phone')}}<input></label>
-    <label>{{t('Địa chỉ','Address')}}<textarea rows="2"></textarea></label>
-    <label>{{t('Thành phố','City')}}<input></label>
-    <label>{{t('Quốc gia','Country')}}<select><option>{{t('Chưa chỉ định','Not specified')}}</option></select></label>
-    <label>{{t('Thông tin bổ sung','Additional information')}}<textarea rows="3"></textarea></label>
-   </fieldset>
-   <fieldset disabled class="plesk-locked"><legend>{{t('Thông tin cho quản trị viên','Administrator-only information')}}</legend>
-    <label>{{t('Mô tả','Description')}}<textarea rows="3"></textarea></label></fieldset>
+   <contact-fields v-model="contact" :lang="lang" :errors="contactErrors" :disabled="busy"/>
    <fieldset :disabled="busy"><legend>{{t('Truy cập vào bảng điều khiển','Panel access')}}</legend>
     <label>{{t('Tên người dùng','Username')}} *<input v-model.trim="draft.username" required minlength="3" maxlength="64" autocomplete="off" :aria-invalid="!!fieldErrors.username"></label>
     <p v-if="fieldErrors.username" role="alert">{{FIELD_ERRORS.username[lang==='vi'?0:1]}}</p>
@@ -366,11 +378,10 @@ export default {
     <p v-if="fieldErrors.password" role="alert">{{FIELD_ERRORS.password[lang==='vi'?0:1]}}</p>
     <label>{{t('Nhập lại mật khẩu','Confirm password')}} *<input v-model="draft.confirm" :type="showPassword?'text':'password'" required autocomplete="new-password" :aria-invalid="!!fieldErrors.confirm"></label>
     <p v-if="fieldErrors.confirm" role="alert">{{FIELD_ERRORS.confirm[lang==='vi'?0:1]}}</p>
-    <label class="check"><input type="checkbox" disabled> {{t('Kích hoạt tài khoản bằng e-mail (chưa hỗ trợ)','Activate account by email (not supported yet)')}}</label>
    </fieldset>
-   <fieldset disabled class="plesk-locked"><legend>{{t('Thuê bao','Subscription')}}</legend>
-    <label>{{t('Gói dịch vụ','Service plan')}}<select><option>—</option></select></label>
-    <label class="check"><input type="checkbox"> {{t('Tiếp tục tùy biến thuê bao sau khi tạo','Customize the subscription after creation')}}</label></fieldset>
+   <fieldset><legend>{{t('Thuê bao','Subscription')}}</legend>
+    <label>{{t('Gói dịch vụ','Service plan')}}<select v-model="createPlan" data-field="plan"><option value="">—</option><option v-for="p in plans" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option></select></label>
+    <p class="notice">{{t('Gói dùng chung được gán cho đại lý để hiển thị và làm mặc định; hạn mức chưa bị áp dụng cho đại lý.','The shared plan is assigned to the reseller for display and as a default; its limits are not enforced on the reseller yet.')}}</p></fieldset>
    <p>* {{t('Các trường bắt buộc','Required fields')}}</p>
    <div class="actions"><button :disabled="busy">{{t('Đồng ý','OK')}}</button><button type="button" class="language" :disabled="busy" @click="backToList">{{t('Hủy bỏ','Cancel')}}</button></div>
   </form>
@@ -398,6 +409,12 @@ export default {
    <p>{{t('Tài khoản khách hàng sẽ trở thành tài khoản đại lý. Chỉ có gói Tùy biến: toàn bộ tài nguyên, quyền và ứng dụng của các thuê bao được giữ nguyên. Hoặc tất cả cùng đổi, hoặc không có gì thay đổi.','Customer accounts become reseller accounts. Only the Custom plan exists: all resources, permissions and apps of the subscriptions are kept. Either everything changes or nothing does.')}}</p>
    <p v-if="dialogError" role="alert">{{dialogError}}</p>
    <div class="actions"><button type="button" data-action="confirm" :disabled="dialogBusy" @click="confirmToReseller">{{t('Đồng ý','OK')}}</button><button type="button" class="language" :disabled="dialogBusy" @click="closeDialog">{{t('Hủy bỏ','Cancel')}}</button></div>
+  </template>
+  <template v-else-if="dialog.kind==='plan'">
+   <h3>{{t('Thay đổi gói dịch vụ của đại lý','Change the reseller service plan')}} · {{dialog.reseller.username}}</h3>
+   <label>{{t('Gói dịch vụ','Service plan')}}<select v-model="planChoice"><option value="">{{t('Không có','None')}}</option><option v-for="p in plans" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option></select></label>
+   <p v-if="dialogError" role="alert">{{dialogError}}</p>
+   <div class="actions"><button type="button" data-action="confirm" :disabled="dialogBusy" @click="confirmPlan">{{t('Đồng ý','OK')}}</button><button type="button" class="language" :disabled="dialogBusy" @click="closeDialog">{{t('Hủy bỏ','Cancel')}}</button></div>
   </template>
   <template v-else-if="dialog.kind==='move'">
    <h3>{{t('Chuyển các khách hàng sang một chủ sở hữu khác','Move customers to another owner')}}</h3>

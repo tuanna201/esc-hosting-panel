@@ -6,7 +6,7 @@ public sealed record TenantSummary(string TenantId, string DisplayName, DateTime
 public sealed record TenantMembership(Guid AccountId, string Username, string Role);
 public sealed record AdminCustomerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, string? TenantId, string? CustomerName, string? SubscriptionNames, string? Hostnames, int WebsiteCount, string? ServerIds, string? ResellerNames = null);
 
-public sealed record AdminResellerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, int CustomerCount, int SubscriptionCount, int WebsiteCount);
+public sealed record AdminResellerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, int CustomerCount, int SubscriptionCount, int WebsiteCount, Guid? PlanId = null, string? PlanName = null);
 public sealed record AdminResellerCustomer(string TenantId, string DisplayName, DateTime CreatedUtc, int SubscriptionCount, int WebsiteCount);
 public sealed record AdminResellerSubscription(string TenantId, string CustomerName, string DisplayName, string Status, DateTime? EndsUtc);
 public sealed record AdminResellerDomain(string TenantId, string CustomerName, string Hostname, string Kind);
@@ -135,7 +135,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = ResellerSummarySql + " GROUP BY a.account_id,a.username,a.enabled,a.created_utc ORDER BY a.username LIMIT 500";
+        cmd.CommandText = ResellerSummarySql + " GROUP BY a.account_id,a.username,a.enabled,a.created_utc,rp.plan_id,sp.display_name ORDER BY a.username LIMIT 500";
         var result = new List<AdminResellerSummary>();
         await using (var rows = await cmd.ExecuteReaderAsync(token))
             while (await rows.ReadAsync(token)) result.Add(ReadResellerSummary(rows));
@@ -154,7 +154,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         await using (var cmd = conn.CreateCommand())
         {
             cmd.Transaction = tx;
-            cmd.CommandText = ResellerSummarySql + " AND a.account_id=@id GROUP BY a.account_id,a.username,a.enabled,a.created_utc";
+            cmd.CommandText = ResellerSummarySql + " AND a.account_id=@id GROUP BY a.account_id,a.username,a.enabled,a.created_utc,rp.plan_id,sp.display_name";
             cmd.Parameters.AddWithValue("@id", resellerId.ToString("D"));
             await using var rows = await cmd.ExecuteReaderAsync(token);
             if (await rows.ReadAsync(token)) summary = ReadResellerSummary(rows);
@@ -212,8 +212,11 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
 
     private const string ResellerSummarySql = """
         SELECT a.account_id,a.username,a.enabled,a.created_utc,
-               COUNT(DISTINCT m.tenant_id),COUNT(DISTINCT hs.subscription_id),COUNT(DISTINCT w.site_id)
+               COUNT(DISTINCT m.tenant_id),COUNT(DISTINCT hs.subscription_id),COUNT(DISTINCT w.site_id),
+               rp.plan_id,sp.display_name
         FROM panel_accounts a
+        LEFT JOIN reseller_plan_assignments rp ON rp.account_id=a.account_id
+        LEFT JOIN hosting_service_plans sp ON sp.plan_id=rp.plan_id
         LEFT JOIN account_tenants m ON m.account_id=a.account_id
         LEFT JOIN hosting_subscriptions hs ON hs.tenant_id=m.tenant_id
         LEFT JOIN hosting_websites w ON w.tenant_id=m.tenant_id
@@ -223,7 +226,44 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
     private static AdminResellerSummary ReadResellerSummary(System.Data.Common.DbDataReader rows) => new(
         Guid.Parse(rows.GetString(0)), rows.GetString(1), rows.GetBoolean(2),
         DateTime.SpecifyKind(rows.GetDateTime(3), DateTimeKind.Utc),
-        checked((int)rows.GetInt64(4)), checked((int)rows.GetInt64(5)), checked((int)rows.GetInt64(6)));
+        checked((int)rows.GetInt64(4)), checked((int)rows.GetInt64(5)), checked((int)rows.GetInt64(6)),
+        rows.IsDBNull(7) ? null : Guid.Parse(rows.GetString(7)), rows.IsDBNull(8) ? null : rows.GetString(8));
+
+    // Assign (or clear, planId null) the shared hosting plan of a reseller account. Admin-only, one transaction, audited.
+    public async Task<AccountStateResult> SetResellerPlanAsync(Guid actorId, Guid sessionId, Guid resellerId, Guid? planId, CancellationToken token = default)
+    {
+        if (resellerId == Guid.Empty || planId == Guid.Empty) throw new ArgumentException("Invalid reseller plan.");
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return AccountStateResult.Forbidden;
+        var account = await ReadRowAsync(conn, tx, "SELECT role_name FROM panel_accounts WHERE account_id=@a FOR UPDATE", token, ("@a", resellerId.ToString("D")));
+        if (account is null) return AccountStateResult.NotFound;
+        if ((string?)account[0] != "Reseller") return AccountStateResult.Conflict;
+        if (planId is { } plan)
+        {
+            var row = await ReadRowAsync(conn, tx, "SELECT enabled FROM hosting_service_plans WHERE plan_id=@p FOR UPDATE", token, ("@p", plan.ToString("D")));
+            if (row is null) return AccountStateResult.NotFound;
+            if (!Convert.ToBoolean(row[0])) return AccountStateResult.Conflict;
+            await using var up = conn.CreateCommand();
+            up.Transaction = tx;
+            up.CommandText = "INSERT INTO reseller_plan_assignments (account_id,plan_id,assigned_utc) VALUES (@a,@p,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE plan_id=VALUES(plan_id),assigned_utc=VALUES(assigned_utc)";
+            up.Parameters.AddWithValue("@a", resellerId.ToString("D"));
+            up.Parameters.AddWithValue("@p", plan.ToString("D"));
+            await up.ExecuteNonQueryAsync(token);
+        }
+        else
+        {
+            await using var del = conn.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM reseller_plan_assignments WHERE account_id=@a";
+            del.Parameters.AddWithValue("@a", resellerId.ToString("D"));
+            await del.ExecuteNonQueryAsync(token);
+        }
+        await AuditAsync(conn, tx, actorId, resellerId.ToString("D"), planId is null ? "reseller.plan.clear" : "reseller.plan.set", token);
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
+    }
 
     public async Task<AccountStateResult> CreateAsync(Guid actorId, Guid sessionId, string? tenantId, string? displayName, CancellationToken token = default)
     {

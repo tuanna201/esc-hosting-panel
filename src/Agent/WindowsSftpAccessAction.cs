@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using Esc.Panel.Core;
 
 namespace Esc.Panel.Agent;
 
@@ -44,6 +45,9 @@ internal static class WindowsSftpAccessAction
 
     [DllImport("Netapi32.dll")]
     private static extern int NetApiBufferFree(IntPtr buffer);
+
+    [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserDel(string? servername, string username);
 
     [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)]
     private static extern int NetUserSetInfo(string? servername, string username, int level, ref USER_INFO_1008 buf, out uint parm_err);
@@ -92,6 +96,38 @@ internal static class WindowsSftpAccessAction
                 SetUserEnabled(sftp.LoginName, false);
             }
         }
+    }
+
+    /// <summary>
+    /// Subscription data deletion: removes the sshd block, key file and Windows account of one SFTP login. Only when the
+    /// marker file proves the account belongs to exactly this website; anything else is refused untouched.
+    /// </summary>
+    internal static string Remove(Guid siteId, string siteParent, string login)
+    {
+        AgentExecutionPolicy.Require("ESC_AGENT_LAB_SFTP", "SFTP");
+        if (siteId == Guid.Empty || !ValidLogin(login)) throw new PurgeRefusedException("bad_login");
+        var marker = Path.Combine(Path.GetFullPath(siteParent), ".esc-identities", login + ".sftp");
+        var hasMarker = File.Exists(marker) && (File.GetAttributes(marker) & FileAttributes.ReparsePoint) == 0;
+        var ours = hasMarker && string.Equals(File.ReadAllText(marker).Trim(), siteId.ToString("D"), StringComparison.OrdinalIgnoreCase);
+        var exists = UserExists(login);
+        if (!exists && !ours) return PurgeItemReport.Absent;
+        if (exists && !ours) throw new PurgeRefusedException("unmanaged_account");
+
+        var configPath = RequiredSafeFile(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_SSHD_CONFIG", "ESC_AGENT_LAB_SSHD_CONFIG"));
+        var sshdExe = RequiredSafeFile(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_SSHD_EXE", "ESC_AGENT_LAB_SSHD_EXE"));
+        var keyRoot = RequiredSafeDirectory(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_SFTP_KEYS_ROOT", "ESC_AGENT_LAB_SFTP_KEYS_ROOT"));
+        if (File.ReadAllText(configPath).Contains("# BEGIN ESC-HOSTING-SFTP " + login, StringComparison.Ordinal))
+            UpdateSshdConfig(configPath, sshdExe, login, siteParent, null, null);
+        var keyFile = Path.Combine(keyRoot, login);
+        if (File.Exists(keyFile) && (File.GetAttributes(keyFile) & FileAttributes.ReparsePoint) == 0) File.Delete(keyFile);
+        if (exists)
+        {
+            SetUserEnabled(login, false);
+            var result = NetUserDel(null, login);
+            if (result is not (NERR_Success or NERR_UserNotFound) || UserExists(login)) throw new InvalidOperationException("SFTP Windows account deletion failed.");
+        }
+        File.Delete(marker);
+        return exists ? PurgeItemReport.Deleted : PurgeItemReport.Absent;
     }
 
     private static void EnsureEscUser(string login, string marker, Guid siteId)

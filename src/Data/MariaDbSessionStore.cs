@@ -21,15 +21,20 @@ public sealed class MariaDbSessionStore(string connectionString)
         return await cmd.ExecuteNonQueryAsync(token) == 1;
     }
 
-    public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, CancellationToken token = default)
+    // An impersonation session (log in as customer/reseller) is only active while the administrator session
+    // that started it is, and the token's "impersonator" claim must agree with the session row.
+    public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, CancellationToken token = default) => await IsActiveAsync(accountId, sessionId, false, token);
+
+    public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, bool impersonation, CancellationToken token = default)
     {
         if (accountId == Guid.Empty || sessionId == Guid.Empty) return false;
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6)";
+        cmd.CommandText = "SELECT 1 FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) AND (s.impersonator_session_id IS NOT NULL)=@imp AND (s.impersonator_session_id IS NULL OR EXISTS (SELECT 1 FROM panel_sessions p JOIN panel_accounts pa ON pa.account_id=p.account_id AND pa.enabled=1 AND pa.role_name='Admin' WHERE p.session_id=s.impersonator_session_id AND p.account_id=s.impersonator_account_id AND p.impersonator_session_id IS NULL AND p.revoked_utc IS NULL AND p.expires_utc>UTC_TIMESTAMP(6)))";
         cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
         cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
+        cmd.Parameters.AddWithValue("@imp", impersonation);
         return await cmd.ExecuteScalarAsync(token) is not null;
     }
 
@@ -41,14 +46,14 @@ public sealed class MariaDbSessionStore(string connectionString)
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 SET s.expires_utc=GREATEST(s.expires_utc,LEAST(DATE_ADD(UTC_TIMESTAMP(6),INTERVAL @idle SECOND),DATE_ADD(s.created_utc,INTERVAL @max SECOND))) WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) AND DATE_ADD(s.created_utc,INTERVAL @max SECOND)>UTC_TIMESTAMP(6)";
+        cmd.CommandText = "UPDATE panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 SET s.expires_utc=GREATEST(s.expires_utc,LEAST(DATE_ADD(UTC_TIMESTAMP(6),INTERVAL @idle SECOND),DATE_ADD(s.created_utc,INTERVAL @max SECOND))) WHERE s.account_id=@account AND s.session_id=@session AND s.impersonator_session_id IS NULL AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) AND DATE_ADD(s.created_utc,INTERVAL @max SECOND)>UTC_TIMESTAMP(6)";
         cmd.Parameters.AddWithValue("@idle", (long)policy.Idle.TotalSeconds);
         cmd.Parameters.AddWithValue("@max", (long)policy.MaxLifetime.TotalSeconds);
         cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
         cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
         await cmd.ExecuteNonQueryAsync(token);
         cmd.Parameters.Clear();
-        cmd.CommandText = "SELECT s.expires_utc,s.created_utc FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6)";
+        cmd.CommandText = "SELECT s.expires_utc,s.created_utc FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.session_id=@session AND s.impersonator_session_id IS NULL AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6)";
         cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
         cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
         await using var row = await cmd.ExecuteReaderAsync(token);
@@ -63,7 +68,7 @@ public sealed class MariaDbSessionStore(string connectionString)
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT s.session_id,s.created_utc,s.expires_utc FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) ORDER BY s.created_utc DESC,s.session_id LIMIT 100";
+        cmd.CommandText = "SELECT s.session_id,s.created_utc,s.expires_utc FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.impersonator_session_id IS NULL AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) ORDER BY s.created_utc DESC,s.session_id LIMIT 100";
         cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
         var result = new List<SessionSummary>();
         await using var rows = await cmd.ExecuteReaderAsync(token);

@@ -74,3 +74,23 @@ test('Tenant menu entry is gone from the sidebar but the page stays routable for
  assert.ok(visiblePages(all,{role:'Admin'},false).some(i=>i.id==='tenants'));
  assert.ok(!visiblePages(all,{role:'Customer'},false).some(i=>i.id==='tenants'));
 });
+test('customer menu is a flat Plesk-style group; admins keep their own menu',()=>{
+ const all=mainGroups(),customer={role:'Customer'},admin={role:'Admin'};
+ const shown=sidebarGroups(all,customer);
+ const mine=shown.find(g=>g.en==='My services');
+ assert.deepEqual(mine.items.map(i=>i.id),['websites','files','databases','transfer','backup','scheduled','stats']);
+ assert.ok(!shown.some(g=>g.en==='Server management'),'customers see no server group');
+ assert.deepEqual(shown.map(g=>g.en),['Overview','Hosting services','My services','Personal']);
+ const adminShown=sidebarGroups(all,admin);
+ assert.ok(!adminShown.some(g=>g.en==='My services'));
+ assert.ok(adminShown.find(g=>g.en==='Server management').items.some(i=>i.id==='backup'));
+ assert.ok(!sidebarGroups(all,null).some(g=>g.en==='My services'));
+});
+test('customer routes stay reachable and unique, admin pages stay blocked',()=>{
+ const all=mainGroups();
+ const ids=visiblePages(all,{role:'Customer'},false).map(i=>i.id);
+ assert.equal(new Set(ids).size,ids.length);
+ for(const id of ['stats','backup','files','databases','transfer','scheduled','websites','redirects','github'])assert.ok(ids.includes(id),id);
+ for(const id of ['tools','servers','audit','accounts'])assert.ok(!ids.includes(id),id);
+ assert.deepEqual(pageReads('stats','Customer',true,false),['catalog']);
+});

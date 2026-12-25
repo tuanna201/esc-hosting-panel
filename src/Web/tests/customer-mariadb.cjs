@@ -45,6 +45,8 @@ async function run() {
     await page.getByRole('button', { name: '+ Thêm khách hàng' }).click();
     const form = page.locator('.onboarding form');
     await form.getByLabel('Tên khách hàng').fill('Browser Customer Fixture');
+    await form.getByLabel('Tên liên hệ *', { exact: true }).fill('Browser Owner');
+    await form.getByLabel('Địa chỉ email *', { exact: true }).fill(username + '@example.com');
     await form.getByLabel('Tên đăng nhập').fill(username);
     await form.getByRole('button', { name: 'Tạo mật khẩu' }).click();
     const select = form.getByLabel('Gói dịch vụ');
@@ -104,6 +106,8 @@ async function run() {
     await page.locator('nav').getByRole('button', { name: 'Đại lý', exact: true }).click();
     await page.getByRole('button', { name: /Thêm đại lý/ }).click();
     const resellerForm = page.locator('.resellers-page form');
+    await resellerForm.getByLabel('Tên liên hệ *', { exact: true }).fill('Browser Reseller');
+    await resellerForm.getByLabel('Địa chỉ email *', { exact: true }).fill(reseller + '@example.com');
     await resellerForm.getByLabel('Tên người dùng *', { exact: true }).fill(reseller);
     await resellerForm.getByLabel('Mật khẩu *', { exact: true }).fill(password);
     await resellerForm.getByLabel('Nhập lại mật khẩu *', { exact: true }).fill(password);

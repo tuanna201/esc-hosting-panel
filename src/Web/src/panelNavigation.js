@@ -1,10 +1,12 @@
 // Pure navigation and metrics rules. No network or write actions.
 export function visiblePages(groups, principal, signInOnly) {
-  return groups.flatMap(g=>g.items).filter(p=>p.id==='account'||(principal&&!signInOnly&&(!p.admin||principal.role==='Admin')));
+  const seen=new Set();
+  return groups.flatMap(g=>g.items).filter(p=>p.id==='account'||(principal&&!signInOnly&&(!p.admin||principal.role==='Admin'))).filter(p=>!seen.has(p.id)&&seen.add(p.id));
 }
 // Groups marked hidden stay routable (navigate, search, titles) but are not drawn in the sidebar.
-export function sidebarGroups(groups) {
-  return groups.filter(g=>!g.hidden);
+// Groups marked customerMenu are the Plesk-style customer menu: drawn only for a signed-in non-admin.
+export function sidebarGroups(groups, principal) {
+  return groups.filter(g=>!g.hidden&&(!g.customerMenu||(!!principal&&principal.role!=='Admin'))&&(!principal||g.items.some(i=>!i.admin||principal.role==='Admin')));
 }
 // Cheap, admin-only reads for the sidebar count badges of the hosting group.
 export function hostingCountRequests() {
@@ -24,7 +26,7 @@ export function chooseServer(servers, selected) {
   if(enabled.some(s=>s.serverId===selected)) return selected;
   return enabled.length===1?enabled[0].serverId:'';
 }
-const tenantPages=new Set(['websites','subscriptions','files','transfer','redirects','scheduled','databases','backup','github']);
+const tenantPages=new Set(['websites','subscriptions','stats','files','transfer','redirects','scheduled','databases','backup','github']);
 export function needsTenantList(page, loaded) {
   return tenantPages.has(page)&&!loaded;
 }
@@ -62,6 +64,7 @@ export function helpText(page,lang) {
     recovery:['Kiểm tra tác vụ cần xử lý trước khi cách ly; không tự chạy lại.','Review affected jobs before quarantine; do not replay automatically.'],
     plans:['Đối chiếu quota và quyền gói trước khi lưu hoặc thay đổi giá.','Review quotas and plan permissions before saving.'],
     tools:['Chỉ tạo API key theo quyền tối thiểu; không dùng key quản trị trong AI chat.','Create least-privilege API keys; never paste administrative keys into AI chat.'],
+    stats:['Xem mức dùng đĩa, lưu lượng và số lượng tài nguyên của gói; nhật ký truy cập sẽ có khi Agent hỗ trợ.','Review disk, traffic and resource counts of the plan; access logs arrive once the Agent supports them.'],
     account:['Quản lý phiên và bảo mật tài khoản; lưu mã khôi phục an toàn.','Manage sessions and account security; store recovery codes securely.']
   };
   return (tips[page]||tips.home)[lang==='vi'?0:1];

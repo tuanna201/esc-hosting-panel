@@ -7,10 +7,13 @@ public sealed record SubscriptionRemovalResult(Guid SubscriptionId,string Outcom
 /// <summary>
 /// Admin-requested, paced subscription removal. Requesting suspends the subscription and records ordered steps.
 /// <see cref="AdvanceAsync"/> performs at most one step per call and only for one removal at a time.
-/// Steps: removeIis (existing, audited website operation) then purgeData (blocked: no agent executor yet).
+/// Steps: removeIis (existing, audited website operation) then purgeData. purgeData stays 'blocked' (removal ends in
+/// 'waitingData') unless <paramref name="dataDeletionEnabled"/> is set (ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1); then each
+/// purgeData step becomes a leased <c>subscription_purge_operations</c> row that the Agent executes (see MariaDbSubscriptionPurgeStore).
 /// </summary>
-public sealed class MariaDbSubscriptionRemovalStore(string connectionString)
+public sealed class MariaDbSubscriptionRemovalStore(string connectionString,bool dataDeletionEnabled=false)
 {
+    public bool DataDeletionEnabled=>dataDeletionEnabled;
     public const int MaxAttempts = 3;
 
     public async Task<IReadOnlyList<SubscriptionRemovalResult>?> RequestRemovalAsync(Guid accountId,Guid sessionId,IReadOnlyList<Guid> subscriptionIds,TimeSpan grace,CancellationToken token=default)
@@ -87,21 +90,31 @@ public sealed class MariaDbSubscriptionRemovalStore(string connectionString)
         await using(var pick=conn.CreateCommand())
         {
             pick.Transaction=tx;pick.CommandText=@"SELECT removal_id,subscription_id,state FROM subscription_removals
-WHERE state IN('queued','running') AND not_before_utc<=UTC_TIMESTAMP(6)
+WHERE (state IN('queued','running') OR (@data=1 AND state='waitingData')) AND not_before_utc<=UTC_TIMESTAMP(6)
 ORDER BY (state='running') DESC,created_utc LIMIT 1 FOR UPDATE SKIP LOCKED";
+            pick.Parameters.AddWithValue("@data",dataDeletionEnabled?1:0);
             await using var r=await pick.ExecuteReaderAsync(token);
             if(!await r.ReadAsync(token))return null;
             removalId=r.GetString(0);subscriptionId=r.GetString(1);state=r.GetString(2);
         }
-        string? stepKind=null,stepSite=null,stepState=null,operationId=null;int stepNo=0,attempts=0;
+        if(dataDeletionEnabled)
+        {
+            // Operator turned data deletion on: purge steps that were parked as blocked become runnable (still strictly after their site's removeIis step).
+            await using var unblock=conn.CreateCommand();unblock.Transaction=tx;
+            unblock.CommandText="UPDATE subscription_removal_steps SET state='pending',error_code=NULL,not_before_utc=UTC_TIMESTAMP(6) WHERE removal_id=@r AND step_kind='purgeData' AND state='blocked' AND error_code='purge_executor_unavailable'";
+            unblock.Parameters.AddWithValue("@r",removalId);await unblock.ExecuteNonQueryAsync(token);
+        }
+        string? stepKind=null,stepSite=null,stepState=null,operationId=null;int stepNo=0,attempts=0;bool stepDue=false;
         await using(var next=conn.CreateCommand())
         {
-            next.Transaction=tx;next.CommandText=@"SELECT step_no,site_id,step_kind,state,operation_id,attempts FROM subscription_removal_steps
-WHERE removal_id=@r AND state IN('pending','queued') AND not_before_utc<=UTC_TIMESTAMP(6) ORDER BY step_no LIMIT 1 FOR UPDATE";
+            // Strictly the first unfinished step: a later step never runs while an earlier one is still delayed.
+            next.Transaction=tx;next.CommandText=@"SELECT step_no,site_id,step_kind,state,operation_id,attempts,not_before_utc<=UTC_TIMESTAMP(6) FROM subscription_removal_steps
+WHERE removal_id=@r AND state IN('pending','queued') ORDER BY step_no LIMIT 1 FOR UPDATE";
             next.Parameters.AddWithValue("@r",removalId);
             await using var r=await next.ExecuteReaderAsync(token);
-            if(await r.ReadAsync(token)){stepNo=r.GetInt32(0);stepSite=r.GetString(1);stepKind=r.GetString(2);stepState=r.GetString(3);operationId=r.IsDBNull(4)?null:r.GetString(4);attempts=r.GetInt32(5);}
+            if(await r.ReadAsync(token)){stepNo=r.GetInt32(0);stepSite=r.GetString(1);stepKind=r.GetString(2);stepState=r.GetString(3);operationId=r.IsDBNull(4)?null:r.GetString(4);attempts=r.GetInt32(5);stepDue=r.GetBoolean(6);}
         }
+        if(stepKind is not null&&!stepDue){await tx.CommitAsync(token);return null;}
         if(stepKind is null)
         {
             // Nothing runnable: either all steps are finished/blocked, or the next step is still delayed.
@@ -110,13 +123,31 @@ WHERE removal_id=@r AND state IN('pending','queued') AND not_before_utc<=UTC_TIM
             long pending,blocked,failed;await using(var r=await open.ExecuteReaderAsync(token)){await r.ReadAsync(token);pending=r.IsDBNull(0)?0:Convert.ToInt64(r.GetValue(0));blocked=r.IsDBNull(1)?0:Convert.ToInt64(r.GetValue(1));failed=r.IsDBNull(2)?0:Convert.ToInt64(r.GetValue(2));}
             if(pending>0){await tx.CommitAsync(token);return null;}
             var finalState=failed>0?"needsAttention":blocked>0?"waitingData":"completed";
-            await SetRemovalStateAsync(conn,tx,removalId,subscriptionId,finalState,failed>0?"step_failed":blocked>0?"purge_executor_unavailable":null,token);
+            string? finalError=failed>0?"step_failed":blocked>0?"purge_executor_unavailable":null;
+            if(finalState=="completed")
+            {
+                // Final consistency check: nothing recorded for this subscription's websites may remain undeleted.
+                long left=0;
+                await using(var sites=conn.CreateCommand())
+                {
+                    sites.Transaction=tx;sites.CommandText="SELECT w.site_id FROM hosting_websites w WHERE w.subscription_id=@s AND EXISTS(SELECT 1 FROM subscription_removal_steps st WHERE st.removal_id=@r AND st.site_id=w.site_id AND st.step_kind='purgeData' AND st.state='done')";
+                    sites.Parameters.AddWithValue("@s",subscriptionId);sites.Parameters.AddWithValue("@r",removalId);
+                    var ids=new List<string>();await using(var rd=await sites.ExecuteReaderAsync(token))while(await rd.ReadAsync(token))ids.Add(rd.GetString(0));
+                    foreach(var id in ids)left+=await MariaDbSubscriptionPurgeStore.RemainingAsync(conn,tx,id,"",token);
+                }
+                if(left>0){finalState="needsAttention";finalError="consistency_remaining";}
+            }
+            await SetRemovalStateAsync(conn,tx,removalId,subscriptionId,finalState,finalError,token);
             await AuditAsync(conn,tx,Guid.Empty,"hosting.subscription.removal."+finalState,subscriptionId,Guid.Parse(removalId),token);
             await tx.CommitAsync(token);return finalState;
         }
-        if(state=="queued")await SetRemovalStateAsync(conn,tx,removalId,subscriptionId,"running",null,token);
+        if(state!="running")await SetRemovalStateAsync(conn,tx,removalId,subscriptionId,"running",null,token);
         string outcome;
-        if(stepState=="pending")
+        if(stepKind=="purgeData")
+        {
+            outcome=await AdvancePurgeStepAsync(conn,tx,removalId,subscriptionId,stepNo,stepSite!,stepState!,operationId,attempts,stepDelay,token);
+        }
+        else if(stepState=="pending")
         {
             var op=Guid.NewGuid();
             await using var ins=conn.CreateCommand();ins.Transaction=tx;
@@ -145,6 +176,7 @@ SELECT @op,@site,r.requested_by,'removeIis','subscription','queued',@key,UTC_TIM
             if(opState=="succeeded")
             {
                 await UpdateStepAsync(conn,tx,removalId,stepNo,"done",operationId,attempts,null,stepDelay,token,finished:true);
+                await DelayNextStepsAsync(conn,tx,removalId,stepNo,stepDelay,token);
                 await AuditAsync(conn,tx,Guid.Empty,"hosting.subscription.removal.iis_removed",stepSite!,Guid.Parse(removalId),token);
                 outcome="stepDone";
             }
@@ -167,6 +199,66 @@ SELECT @op,@site,r.requested_by,'removeIis','subscription','queued',@key,UTC_TIM
         }
         await tx.CommitAsync(token);
         return outcome;
+    }
+
+    /// <summary>A purgeData step: queue a purge operation for the Agent, then wait for its result (retry up to MaxAttempts).</summary>
+    private static async Task<string> AdvancePurgeStepAsync(MySqlConnection conn,MySqlTransaction tx,string removalId,string subscriptionId,int stepNo,string siteId,string stepState,string? operationId,int attempts,TimeSpan stepDelay,CancellationToken token)
+    {
+        if(stepState=="pending")
+        {
+            // Refuse unless the site really is deprovisioned and belongs to this removal's subscription.
+            await using var ins=conn.CreateCommand();ins.Transaction=tx;
+            ins.CommandText=@"INSERT INTO subscription_purge_operations(operation_id,removal_id,step_no,attempt_no,subscription_id,site_id,state,created_utc)
+SELECT @op,@r,@n,@attempt,r.subscription_id,w.site_id,'queued',UTC_TIMESTAMP(6) FROM subscription_removals r JOIN hosting_websites w ON w.site_id=@site AND w.subscription_id=r.subscription_id AND w.deprovisioned_utc IS NOT NULL WHERE r.removal_id=@r";
+            var op=Guid.NewGuid();
+            ins.Parameters.AddWithValue("@op",op.ToString("D"));ins.Parameters.AddWithValue("@r",removalId);ins.Parameters.AddWithValue("@n",stepNo);ins.Parameters.AddWithValue("@attempt",attempts+1);ins.Parameters.AddWithValue("@site",siteId);
+            if(await ins.ExecuteNonQueryAsync(token)!=1)
+            {
+                await UpdateStepAsync(conn,tx,removalId,stepNo,"pending",null,attempts,"site_not_deprovisioned",stepDelay,token);
+                return "purgeNotReady";
+            }
+            await UpdateStepAsync(conn,tx,removalId,stepNo,"queued",op.ToString("D"),attempts+1,null,TimeSpan.Zero,token);
+            await AuditAsync(conn,tx,Guid.Empty,"hosting.subscription.purge.queued",siteId,Guid.Parse(removalId),token);
+            return "purgeQueued";
+        }
+        string? opState=null;
+        await using(var q=conn.CreateCommand())
+        {
+            q.Transaction=tx;
+            // An expired lease is never trusted: the Agent may have been interrupted midway. Deletion is idempotent, so the retry is safe.
+            q.CommandText="UPDATE subscription_purge_operations SET state='needsAttention',lease_token=NULL,lease_until_utc=NULL,finished_utc=UTC_TIMESTAMP(6),error_code='lease_expired' WHERE operation_id=@op AND state='leased' AND lease_until_utc<=UTC_TIMESTAMP(6)";
+            q.Parameters.AddWithValue("@op",operationId);await q.ExecuteNonQueryAsync(token);
+        }
+        await using(var q=conn.CreateCommand()){q.Transaction=tx;q.CommandText="SELECT state FROM subscription_purge_operations WHERE operation_id=@op";q.Parameters.AddWithValue("@op",operationId);opState=await q.ExecuteScalarAsync(token) as string;}
+        if(opState=="succeeded")
+        {
+            await UpdateStepAsync(conn,tx,removalId,stepNo,"done",operationId,attempts,null,stepDelay,token,finished:true);
+            await DelayNextStepsAsync(conn,tx,removalId,stepNo,stepDelay,token);
+            await AuditAsync(conn,tx,Guid.Empty,"hosting.subscription.removal.data_purged",siteId,Guid.Parse(removalId),token);
+            return "stepDone";
+        }
+        if(opState is null||opState=="needsAttention")
+        {
+            if(attempts>=MaxAttempts)
+            {
+                await UpdateStepAsync(conn,tx,removalId,stepNo,"failed",operationId,attempts,"purge_"+(opState??"missing"),TimeSpan.Zero,token,finished:true);
+                await SetRemovalStateAsync(conn,tx,removalId,subscriptionId,"needsAttention","step_failed",token);
+                await AuditAsync(conn,tx,Guid.Empty,"hosting.subscription.removal.needs_attention",siteId,Guid.Parse(removalId),token);
+                return "needsAttention";
+            }
+            await UpdateStepAsync(conn,tx,removalId,stepNo,"pending",null,attempts,"purge_"+(opState??"missing"),TimeSpan.FromTicks(stepDelay.Ticks*(attempts+1)),token);
+            return "retryScheduled";
+        }
+        return "waiting";
+    }
+
+    /// <summary>After a step finishes, the next unfinished step waits at least the configured step delay (slow, paced removal).</summary>
+    private static async Task DelayNextStepsAsync(MySqlConnection conn,MySqlTransaction tx,string removal,int step,TimeSpan delay,CancellationToken token)
+    {
+        await using var c=conn.CreateCommand();c.Transaction=tx;
+        c.CommandText="UPDATE subscription_removal_steps SET not_before_utc=GREATEST(not_before_utc,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL @delay MICROSECOND)) WHERE removal_id=@r AND step_no>@n AND state IN('pending','queued')";
+        c.Parameters.AddWithValue("@delay",(long)delay.TotalMilliseconds*1000);c.Parameters.AddWithValue("@r",removal);c.Parameters.AddWithValue("@n",step);
+        await c.ExecuteNonQueryAsync(token);
     }
 
     private static async Task UpdateStepAsync(MySqlConnection conn,MySqlTransaction tx,string removal,int step,string state,string? operation,int attempts,string? error,TimeSpan delay,CancellationToken token,bool finished=false)

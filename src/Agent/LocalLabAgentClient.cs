@@ -366,6 +366,33 @@ public sealed partial class LocalLabAgentClient : IDisposable
         finally { journal?.Dispose(); }
     }
 
+    /// <summary>Claims one subscription data-deletion lease and executes it. Never runs unless <see cref="SubscriptionPurgeAction.Enabled"/>.</summary>
+    internal async Task<LabAgentResult> RunSubscriptionPurgeOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if (!SubscriptionPurgeAction.Enabled) return LabAgentResult.NoJobs;
+        if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
+        using var response = await http.PostAsync("/agent/v1/subscription-purge/claim", null, cancellationToken);
+        if (response.StatusCode is HttpStatusCode.NoContent or HttpStatusCode.NotFound) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<PurgeLease>(cancellationToken) ?? throw new InvalidOperationException("Missing purge lease.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty) throw new InvalidOperationException("Invalid purge lease.");
+        IReadOnlyList<PurgeItemReport> items;
+        try
+        {
+            if (lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(30)) throw new PurgeRefusedException("lease_too_short");
+            items = await SubscriptionPurgeAction.ExecuteAsync(privateRoot, lease, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (PurgeRefusedException refused) { items = [new("lease", lease.OperationId.ToString("D"), PurgeItemReport.Refused, refused.Code)]; }
+        catch (Exception error) { items = [new("lease", lease.OperationId.ToString("D"), PurgeItemReport.Failed, "error_" + error.GetType().Name)]; }
+        var success = SubscriptionPurgeAction.Succeeded(items);
+        using var complete = await http.PostAsJsonAsync($"/agent/v1/subscription-purge/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, success, items }, CancellationToken.None);
+        complete.EnsureSuccessStatusCode();
+        return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
     internal async Task<LabAgentResult> RunRetentionCleanupOnceAsync(CancellationToken cancellationToken = default)
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");

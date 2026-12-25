@@ -1,0 +1,4 @@
+.login-as-banner { position:sticky; top:0; z-index:60; display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:10px 16px; color:#fff; background:#b3261e; border-radius:3px; margin-bottom:12px; }
+.login-as-banner span { flex:1 1 320px; font-weight:600; }
+.login-as-banner button { background:#fff; color:#b3261e; border:0; font-weight:700; }
+.login-as-rules { margin:0 0 12px; padding-left:20px; }

@@ -180,15 +180,19 @@ test('subscriptions tab is read-only: every toolbar action is disabled and the e
  assert.match(html,/Thêm khách hàng/);assert.match(html,/Đăng nhập là khách hàng/);
 });
 
-test('create posts only username, password and the Reseller role, then clears the secret',async()=>{
- const calls=stubFetch(url=>url.endsWith('/resellers')?{body:rows}:{status:201,body:{}});
+test('create posts username, password and the Reseller role, then saves contact details and clears the secret',async()=>{
+ const calls=stubFetch(url=>url.endsWith('/resellers')?{body:rows}:{status:201,body:{accountId:'new-id'}});
  const ui=page();
  ui.openCreate();
  ui.draft.value={username:'new.reseller',password:'a-long-password-1',confirm:'a-long-password-1'};
+ ui.contact.value={...ui.contact.value,contactName:'New Reseller',email:'reseller@example.com'};
  assert.equal(await ui.create(),true);
  const post=calls.find(c=>c.method==='POST');
  assert.equal(post.url,'/api/v1/admin/accounts');
  assert.deepEqual(post.body,{username:'new.reseller',password:'a-long-password-1',role:'Reseller'});
+ const put=calls.find(c=>c.method==='PUT');
+ assert.equal(put.url,'/api/v1/admin/accounts/new-id/contact');
+ assert.equal(put.body.email,'reseller@example.com');assert.equal(put.body.company,null);
  assert.equal(ui.draft.value.password,'');
  assert.equal(ui.view.value,'list');
 });
@@ -201,7 +205,9 @@ test('invalid create is blocked before any request and a failed create reports t
  assert.equal(await ui.create(),false);
  assert.equal(calls.length,0);
  assert.ok(ui.fieldErrors.value.username);
+ assert.equal(ui.contactErrors.value.contactName,'required');
  ui.draft.value={username:'taken',password:'a-long-password-1',confirm:'a-long-password-1'};
+ ui.contact.value={...ui.contact.value,contactName:'Taken',email:'taken@example.com'};
  assert.equal(await ui.create(),false);
  assert.match(ui.error.value,/HTTP 409/);
  assert.equal(ui.draft.value.password,'');
@@ -217,4 +223,12 @@ test('detail loads by account id and assign-access is emitted for the existing t
  assert.equal(ui.view.value,'detail');
  ui.assignAccess(rows[0]);
  assert.deepEqual(emitted,[['assign-access','a']]);
+});
+
+test('reseller plan: list column, detail change-plan dialog and create select exist',()=>{
+ const html=ResellersPage.template;
+ assert.match(html,/data-col="plan"/);
+ assert.match(html,/data-action="change-plan"/);
+ assert.match(html,/dialog\.kind==='plan'/);
+ assert.match(html,/data-field="plan"/);
 });

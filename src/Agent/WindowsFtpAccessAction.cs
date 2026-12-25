@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using Esc.Panel.Core;
 using Microsoft.Web.Administration;
 
 namespace Esc.Panel.Agent;
@@ -44,6 +45,8 @@ internal static class WindowsFtpAccessAction
     [DllImport("Netapi32.dll")]
     private static extern int NetApiBufferFree(IntPtr buffer);
     [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserDel(string? servername, string username);
+    [DllImport("Netapi32.dll", CharSet = CharSet.Unicode)]
     private static extern int NetUserSetInfo(string? servername, string username, int level, ref USER_INFO_1003 buf, out uint parm_err);
     [DllImport("Netapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "NetUserSetInfo")]
     private static extern int NetUserSetFlags(string? servername, string username, int level, ref USER_INFO_1008 buf, out uint parm_err);
@@ -84,6 +87,31 @@ internal static class WindowsFtpAccessAction
             ApplyDocumentAcl(contentRoot, profile.LoginName, true);
         });
         return new(profile.AccessId, password);
+    }
+
+    /// <summary>
+    /// Subscription data deletion: removes the Windows account of one FTPS login. The account is only deleted when the
+    /// marker file written at creation proves it belongs to exactly this website; anything else is refused untouched.
+    /// </summary>
+    internal static string Remove(Guid siteId, string siteParent, string login)
+    {
+        AgentExecutionPolicy.Require("ESC_AGENT_LAB_FTP", "FTPS");
+        if (siteId == Guid.Empty || !ValidLogin(login)) throw new PurgeRefusedException("bad_login");
+        var identityRoot = Path.Combine(Path.GetFullPath(siteParent), ".esc-identities");
+        var marker = Path.Combine(identityRoot, login + ".ftp");
+        var hasMarker = File.Exists(marker) && (File.GetAttributes(marker) & FileAttributes.ReparsePoint) == 0;
+        var ours = hasMarker && string.Equals(File.ReadAllText(marker).Trim(), siteId.ToString("D"), StringComparison.OrdinalIgnoreCase);
+        if (!UserExists(login))
+        {
+            if (ours) File.Delete(marker);
+            return PurgeItemReport.Absent;
+        }
+        if (!ours) throw new PurgeRefusedException("unmanaged_account");
+        SetEnabled(login, false);
+        var result = NetUserDel(null, login);
+        if (result is not (NERR_Success or NERR_UserNotFound) || UserExists(login)) throw new InvalidOperationException("FTP Windows account deletion failed.");
+        File.Delete(marker);
+        return PurgeItemReport.Deleted;
     }
 
     private static void ConfigureIisFtps(string siteName, string hostname, string login, int port, Action prepareAccount)
