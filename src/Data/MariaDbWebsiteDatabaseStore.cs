@@ -74,6 +74,7 @@ ON DUPLICATE KEY UPDATE engine_version=VALUES(engine_version),enabled=VALUES(ena
         var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
         if(quota is not null&&!await MariaDbHostingQuota.CanAddDatabaseAsync(conn,tx,siteId,quota,quotaMb,token))
             return(AccountStateResult.Conflict,Guid.Empty,Guid.Empty);
+        if(!await MariaDbResellerLimits.AllowsAsync(conn,tx,tenantId,ResellerResource.Databases,accountId,token))return(AccountStateResult.Conflict,Guid.Empty,Guid.Empty);
         await using(var cap=conn.CreateCommand()){cap.Transaction=tx;cap.CommandText="SELECT server_id FROM server_database_catalog WHERE server_id=@server AND engine=@engine AND enabled=1 FOR UPDATE";cap.Parameters.AddWithValue("@server",server.ServerId);cap.Parameters.AddWithValue("@engine",engine);if(await cap.ExecuteScalarAsync(token) is null)return(AccountStateResult.Conflict,Guid.Empty,Guid.Empty);}
         await using(var count=conn.CreateCommand()){count.Transaction=tx;count.CommandText="SELECT COUNT(*) FROM website_databases WHERE site_id=@site AND state<>'deleted'";count.Parameters.AddWithValue("@site",siteId.ToString("D"));if(Convert.ToInt64(await count.ExecuteScalarAsync(token))>=20)return(AccountStateResult.Conflict,Guid.Empty,Guid.Empty);}
         var databaseId=Guid.NewGuid();var operationId=Guid.NewGuid();var suffix=databaseId.ToString("N");var dbName="escd_"+suffix;var login="escu_"+suffix;

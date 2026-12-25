@@ -172,7 +172,7 @@ test('subscriptions tab is read-only: every toolbar action is disabled and the e
  await ui.openDetail(rows[0]);
  assert.equal(ui.subRows.value.length,0);
  assert.equal(ui.resellerSubscriptionActionsSupported,false);
- assert.equal(ui.resellerPlanSupported,false);
+ assert.equal(ui.resellerPlanSupported,true);
  const html=ResellersPage.template;
  const toolbar=html.slice(html.indexOf('data-toolbar="subscriptions"'),html.indexOf('data-toolbar="subscriptions"')+1400);
  for(const label of ['Thêm thuê bao','Thay đổi gói dịch vụ','Thay đổi người đăng ký','Đặt trạng thái','Gỡ bỏ']) assert.match(toolbar,new RegExp('<button type="button"[^>]*disabled[^>]*>[^<]*'+label));

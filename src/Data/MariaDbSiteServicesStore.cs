@@ -152,6 +152,8 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
         if (creatingTransfer && transferQuota is not null &&
             !await MariaDbHostingQuota.CanAddTransferAccountAsync(conn, tx, siteId, transferQuota, token))
             return (AccountStateResult.Conflict, Guid.Empty);
+        if (creatingTransfer && !await MariaDbResellerLimits.AllowsAsync(conn, tx, tenantId, ResellerResource.TransferAccounts, accountId, token))
+            return (AccountStateResult.Conflict, Guid.Empty);
         if (protocol == "ftp")
         {
             await using var portCheck = conn.CreateCommand();

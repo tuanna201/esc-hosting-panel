@@ -86,6 +86,7 @@ MariaDbWebsiteDatabaseStore? websiteDatabases = null;
 MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
+MariaDbResellerPlanStore? resellerPlans = null;
 MariaDbSubscriptionRemovalStore? subscriptionRemovals = null;
 MariaDbSubscriptionOwnerStore? subscriptionOwners = null;
 MariaDbSubscriptionPurgeStore? subscriptionPurge = null;
@@ -267,6 +268,7 @@ if (accountAuthentication)
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
     servicePlans = new MariaDbServicePlanStore(db);
+    resellerPlans = new MariaDbResellerPlanStore(db);
     // Irreversible deletion of customer data stays OFF unless ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1 (see docs/subscription-removal.md).
     var subscriptionDataDeletion = config["ESC_PANEL_SUBSCRIPTION_DATA_DELETION"] == "1";
     subscriptionRemovals = new MariaDbSubscriptionRemovalStore(db, subscriptionDataDeletion);
@@ -2165,6 +2167,7 @@ if (accountAuthentication)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    // Assigns or clears the reseller plan. dryRun previews the overuse; a plan below current usage needs confirmOveruse.
     app.MapPut("/api/v1/admin/resellers/{accountId:guid}/plan", async (Guid accountId, ResellerPlanRequest request, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2172,14 +2175,56 @@ if (accountAuthentication)
         context.Response.Headers.CacheControl = "no-store";
         try
         {
-            return await tenantAdmin!.SetResellerPlanAsync(session.AccountId, session.SessionId, accountId, request.PlanId, token) switch
+            var result = await resellerPlans!.AssignAsync(session.AccountId, session.SessionId, accountId, request.PlanId, request.DryRun, request.ConfirmOveruse, token);
+            return result?.Outcome switch
             {
-                AccountStateResult.Success => (IResult)Results.NoContent(),
-                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
-                AccountStateResult.NotFound => Results.NotFound(),
-                _ => Results.Conflict()
+                null => Results.StatusCode(StatusCodes.Status403Forbidden),
+                "notFound" => Results.NotFound(),
+                "notReseller" or "planUnavailable" => Results.Conflict(new { code = result.Outcome }),
+                _ => Results.Ok(result)
             };
         }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/reseller-plans", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await resellerPlans!.ListAsync(session.AccountId, session.SessionId, token);
+        return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/reseller-plans", async (ResellerPlanBody request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var (result, id) = await resellerPlans!.CreateAsync(session.AccountId, session.SessionId, request.PlanCode, request.DisplayName, request.Limits ?? new(null, null, null, null, null, null, null, null), request.OverusePolicy ?? "block", request.Permissions ?? new(true, true, true, true), token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { planId = id }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.Conflict(new { code = "plan_code_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/reseller-plans/{planId:guid}", async (Guid planId, ResellerPlanBody request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return ServerStateResponse(await resellerPlans!.UpdateAsync(session.AccountId, session.SessionId, planId, request.PlanCode, request.DisplayName, request.Enabled ?? true, request.Limits ?? new(null, null, null, null, null, null, null, null), request.OverusePolicy ?? "block", request.Permissions ?? new(true, true, true, true), token));
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/admin/reseller-plans/{planId:guid}", async (Guid planId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try { return ServerStateResponse(await resellerPlans!.DeleteAsync(session.AccountId, session.SessionId, planId, token)); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
     app.MapGet("/api/v1/admin/resellers/{accountId:guid}", async (Guid accountId, HttpContext context, CancellationToken token) =>
@@ -2914,7 +2959,8 @@ public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,boo
 }
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
-public record ResellerPlanRequest(Guid? PlanId);
+public record ResellerPlanRequest(Guid? PlanId, bool DryRun = false, bool ConfirmOveruse = false);
+public sealed record ResellerPlanBody(string? PlanCode, string? DisplayName, bool? Enabled, ResellerPlanLimits? Limits, string? OverusePolicy, ResellerPlanPermissions? Permissions);
 public record SubscriptionOwnerRequest(string? TenantId, bool? Confirm);
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);

@@ -89,6 +89,8 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         var domainQuota = await MariaDbHostingQuota.LockSiteQuotaAsync(conn, tx, tenantId, siteId, token);
         if (domainQuota is not null && !await MariaDbHostingQuota.CanAddDomainAsync(conn, tx, siteId, domainQuota, token))
             return (AccountStateResult.Conflict, Guid.Empty);
+        if (!await MariaDbResellerLimits.AllowsAsync(conn, tx, tenantId, ResellerResource.Domains, accountId, token))
+            return (AccountStateResult.Conflict, Guid.Empty);
         if (string.Equals(primary, host, StringComparison.OrdinalIgnoreCase) ||
             (kind == "subdomain" && !host.EndsWith("." + primary.ToLowerInvariant(), StringComparison.Ordinal)))
             throw new ArgumentException("Invalid hostname for selected website.");
