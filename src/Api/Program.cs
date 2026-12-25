@@ -63,6 +63,8 @@ MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
 MariaDbWebsiteStore? websites = null;
 MariaDbSiteServicesStore? siteServices = null;
+UploadStaging? uploadStaging = null;
+var uploadSweepLock = new SemaphoreSlim(1, 1);
 MariaDbServerRuntimeStore? serverRuntimes = null;
 MariaDbAutomaticSslStore? automaticSsl = null;
 MariaDbJobRecoveryStore? recovery = null;
@@ -247,6 +249,7 @@ if (accountAuthentication)
     jobs = new MariaDbJobQueue(db);
     websites = new MariaDbWebsiteStore(db);
     siteServices = new MariaDbSiteServicesStore(db);
+    uploadStaging = UploadStaging.TryCreate(config["ESC_PANEL_UPLOAD_STAGING_ROOT"], config["ESC_PANEL_UPLOAD_STAGING_MAX_BYTES"]);
     websiteDatabases = new MariaDbWebsiteDatabaseStore(db, databaseProtector);
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
@@ -836,6 +839,128 @@ if (accountAuthentication)
             return result.Result switch
             {
                 AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files/uploads", async (string tenantId, Guid siteId, UploadStartRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (uploadStaging is null) return Results.Json(new { code = "upload_staging_unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        if (request.SizeBytes > FileOperationLimits.UploadBytes) return Results.Json(new { code = "upload_too_large" }, statusCode: StatusCodes.Status413PayloadTooLarge);
+        try
+        {
+            var created = await siteServices!.CreateUploadAsync(session.AccountId, session.SessionId, tenantId, siteId, request.RelativePath, request.SizeBytes, uploadStaging.MaxStagedBytes, token);
+            if (created.Result != AccountStateResult.Success || created.Session is null)
+                return created.Result switch
+                {
+                    AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                    AccountStateResult.NotFound => Results.NotFound(),
+                    _ => Results.Conflict()
+                };
+            var upload = created.Session;
+            try
+            {
+                if (!uploadStaging.HasRoomFor(upload.SizeBytes)) throw new IOException("Staging disk is full.");
+                uploadStaging.Allocate(upload.UploadId, upload.SizeBytes);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                await siteServices.AbortUploadAsync(new UploadActor(session.AccountId, session.SessionId), tenantId, siteId, upload.UploadId, CancellationToken.None);
+                return Results.Json(new { code = "upload_staging_full" }, statusCode: StatusCodes.Status507InsufficientStorage);
+            }
+            await SweepUploadsAsync();
+            return Results.Json(UploadView(upload, includeTicket: true), statusCode: StatusCodes.Status201Created);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files/uploads/{uploadId:guid}", async (string tenantId, Guid siteId, Guid uploadId, HttpContext context, CancellationToken token) =>
+    {
+        var actor = await UploadCaller(context, tenantId, siteId, uploadId, token);
+        if (actor is null) return Results.Unauthorized();
+        try
+        {
+            var read = await siteServices!.GetUploadAsync(actor, tenantId, siteId, uploadId, token);
+            return read.Session is not null ? Results.Ok(UploadView(read.Session)) : read.Result == AccountStateResult.Forbidden
+                ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.NotFound();
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files/uploads/{uploadId:guid}/chunks/{index:int}", async (string tenantId, Guid siteId, Guid uploadId, int index, HttpContext context, CancellationToken token) =>
+    {
+        // The global body limit is tiny on purpose; only this route accepts one fixed-size chunk.
+        var sizeFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (sizeFeature is not null && !sizeFeature.IsReadOnly) sizeFeature.MaxRequestBodySize = FileOperationLimits.UploadChunkBytes;
+        var actor = await UploadCaller(context, tenantId, siteId, uploadId, token);
+        if (actor is null) return Results.Unauthorized();
+        if (uploadStaging is null) return Results.Json(new { code = "upload_staging_unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        var claimed = context.Request.Headers["X-Chunk-Sha256"].ToString();
+        if (claimed.Length != 64 || !claimed.All(Uri.IsHexDigit)) return Results.BadRequest();
+        try
+        {
+            var begin = await siteServices!.BeginUploadChunkAsync(actor, tenantId, siteId, uploadId, index, token);
+            if (begin.Session is null)
+                return begin.Result switch
+                {
+                    AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                    AccountStateResult.NotFound => Results.NotFound(),
+                    _ => Results.Conflict()
+                };
+            var expected = FileOperationLimits.UploadChunkLength(begin.Session.SizeBytes, index);
+            if (context.Request.ContentLength != expected) return Results.BadRequest();
+            string? actual;
+            try { actual = await uploadStaging.WriteChunkAsync(uploadId, index, expected, context.Request.Body, token); }
+            catch (FileNotFoundException) { return Results.Conflict(); }
+            if (actual is null || !string.Equals(actual, claimed, StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { code = "chunk_corrupt" }, statusCode: StatusCodes.Status422UnprocessableEntity);
+            return await siteServices.RecordUploadChunkAsync(actor, tenantId, siteId, uploadId, index, actual, token) == AccountStateResult.Success
+                ? Results.NoContent() : Results.Conflict();
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files/uploads/{uploadId:guid}/complete", async (string tenantId, Guid siteId, Guid uploadId, HttpContext context, CancellationToken token) =>
+    {
+        var actor = await UploadCaller(context, tenantId, siteId, uploadId, token);
+        if (actor is null) return Results.Unauthorized();
+        if (uploadStaging is null) return Results.Json(new { code = "upload_staging_unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        try
+        {
+            var read = await siteServices!.GetUploadAsync(actor, tenantId, siteId, uploadId, token);
+            if (read.Session is null)
+                return read.Result == AccountStateResult.Forbidden ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.NotFound();
+            if (read.Session.State == "queued" && read.Session.OperationId is Guid queued)
+                return Results.Json(new { operationId = queued }, statusCode: StatusCodes.Status202Accepted);
+            if (read.Session.State != "uploading" || read.Session.ReceivedChunks.Count != read.Session.ChunkCount)
+                return Results.Json(new { code = "upload_incomplete" }, statusCode: StatusCodes.Status409Conflict);
+            string sha;
+            try { sha = await uploadStaging.HashAsync(uploadId, read.Session.SizeBytes, token); }
+            catch (Exception ex) when (ex is FileNotFoundException or InvalidDataException) { return Results.Conflict(); }
+            var result = await siteServices.FinishUploadAsync(actor, tenantId, siteId, uploadId, sha, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files/uploads/{uploadId:guid}", async (string tenantId, Guid siteId, Guid uploadId, HttpContext context, CancellationToken token) =>
+    {
+        var actor = await UploadCaller(context, tenantId, siteId, uploadId, token);
+        if (actor is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.AbortUploadAsync(actor, tenantId, siteId, uploadId, token);
+            if (result == AccountStateResult.Success) { uploadStaging?.Delete(uploadId); await SweepUploadsAsync(); }
+            return result switch
+            {
+                AccountStateResult.Success => Results.NoContent(),
                 AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
                 AccountStateResult.NotFound => Results.NotFound(),
                 _ => Results.Conflict()
@@ -2029,11 +2154,14 @@ if (agentMtls)
     {
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
-        var lease = await fileOperationLeases!.TryClaimAuthenticatedAsync(identity, token, extended: context.Request.Headers["X-ESC-File-Operations"] == "2");
+        var fileOperationsVersion = context.Request.Headers["X-ESC-File-Operations"].ToString();
+        var lease = await fileOperationLeases!.TryClaimAuthenticatedAsync(identity, token,
+            extended: fileOperationsVersion is "2" or "3", stagedUploads: fileOperationsVersion == "3" && uploadStaging is not null);
         return lease is null ? Results.NoContent() : Results.Ok(new {
             lease.OperationId, lease.LeaseToken, lease.SiteId, lease.SubscriptionId, lease.StorageLayoutVersion, lease.Kind, lease.RelativePath, lease.DestinationPath,
             contentBase64 = lease.ContentPayload is null ? null : Convert.ToBase64String(lease.ContentPayload),
-            lease.DocumentRoot, lease.ExpiresUtc
+            lease.DocumentRoot, lease.ExpiresUtc,
+            uploadSizeBytes = lease.UploadSizeBytes, uploadSha256 = lease.UploadSha256
         });
     });
     app.MapPost("/agent/v1/file-operations/{operationId:guid}/complete", async (Guid operationId, AgentFileCompletion request, HttpContext context, CancellationToken token) =>
@@ -2047,8 +2175,30 @@ if (agentMtls)
             try { resultBytes = Convert.FromBase64String(request.ResultBase64); }
             catch (FormatException) { return Results.BadRequest(); }
         }
-        return await fileOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, resultBytes, request.ErrorCode, token)
-            ? Results.NoContent() : Results.Conflict();
+        var completed = await fileOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, resultBytes, request.ErrorCode, token);
+        if (completed) await SweepUploadsAsync();
+        return completed ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapGet("/agent/v1/file-operations/{operationId:guid}/content", async (Guid operationId, Guid leaseToken, HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        if (uploadStaging is null) return Results.Json(new { code = "upload_staging_unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        var upload = await fileOperationLeases!.FindLeasedUploadAuthenticatedAsync(identity, operationId, leaseToken, token);
+        if (upload is null) return Results.Conflict();
+        FileStream stream;
+        try { stream = uploadStaging.OpenRead(upload.UploadId); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return Results.StatusCode(StatusCodes.Status410Gone); }
+        if (stream.Length != upload.SizeBytes) { await stream.DisposeAsync(); return Results.StatusCode(StatusCodes.Status410Gone); }
+        context.Response.ContentLength = upload.SizeBytes;
+        return Results.File(stream, "application/octet-stream", enableRangeProcessing: false);
+    });
+    app.MapPost("/agent/v1/file-operations/{operationId:guid}/renew", async (Guid operationId, AgentLeaseRenewal request, HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var expires = await fileOperationLeases!.RenewAuthenticatedAsync(identity, operationId, request.LeaseToken, token);
+        return expires is null ? Results.Conflict() : Results.Ok(new { expiresUtc = expires });
     });
     // Non-destructive artifact proof only. No IIS reconstruction or purge endpoint is exposed.
     app.MapPost("/agent/v1/retention-verifications/claim", async (HttpContext context, CancellationToken token) =>
@@ -2238,6 +2388,33 @@ if (labFirewallEnabled)
     WebsiteFirewallEndpoints.Map(app, new MariaDbWebsiteFirewallStore(firewallDb), ActiveSession, FindAgent);
 }
 app.Run();
+object UploadView(FileUploadSession upload, bool includeTicket = false) => new
+{
+    ticket = includeTicket ? upload.Ticket : null,
+    uploadId = upload.UploadId, relativePath = upload.RelativePath, sizeBytes = upload.SizeBytes, chunkBytes = upload.ChunkBytes,
+    chunkCount = upload.ChunkCount, state = upload.State, expiresUtc = upload.ExpiresUtc, receivedChunks = upload.ReceivedChunks, operationId = upload.OperationId
+};
+// Frees staged bytes of aborted, abandoned and finished uploads. Best effort: a failure only delays cleanup.
+async Task SweepUploadsAsync()
+{
+    if (uploadStaging is null || siteServices is null || !await uploadSweepLock.WaitAsync(0)) return;
+    try
+    {
+        var releasable = await siteServices.ListReleasableUploadsAsync(50);
+        foreach (var id in releasable) uploadStaging.Delete(id);
+        await siteServices.ForgetUploadsAsync(releasable);
+    }
+    catch (Exception ex) when (ex is MySqlException or IOException or InvalidOperationException) { }
+    finally { uploadSweepLock.Release(); }
+}
+// Chunk, status, complete and cancel calls use the per-upload ticket so a 10 minute sign-in session cannot cut a long upload short.
+async Task<UploadActor?> UploadCaller(HttpContext context, string tenantId, Guid siteId, Guid uploadId, CancellationToken token)
+{
+    var ticket = context.Request.Headers["X-Upload-Ticket"].ToString();
+    if (ticket.Length > 0) return await siteServices!.ResolveUploadTicketAsync(tenantId, siteId, uploadId, ticket, token);
+    var session = await ActiveSession(context, token);
+    return session is null ? null : new UploadActor(session.AccountId, session.SessionId);
+}
 async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token)
 {
     var authorization = context.Request.Headers.Authorization.ToString();
@@ -2305,6 +2482,8 @@ public record AgentBackupCompletion(Guid LeaseToken, bool Success, ulong TotalSi
 public record AgentDatabaseCredential(Guid LeaseToken, Guid DatabaseId, string? Password);
 public record AgentDatabaseCompletion(Guid LeaseToken, bool VerifiedSuccess, string? ErrorCode);
 public record AgentTransferCredential(Guid OperationId, Guid LeaseToken, string? Password);
+public record UploadStartRequest(string? RelativePath, long SizeBytes);
+public record AgentLeaseRenewal(Guid LeaseToken);
 public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultBase64, string? ErrorCode);
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);

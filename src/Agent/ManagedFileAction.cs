@@ -9,8 +9,11 @@ internal static class ManagedFileAction
 {
     internal sealed record Result(bool Success, byte[]? Payload, string? ErrorCode);
 
+    // A large upload that the panel staged for streaming: size and SHA-256 are announced up front and re-proven while copying.
+    internal sealed record StagedUpload(long SizeBytes, string Sha256, Func<CancellationToken, Task<Stream>> OpenAsync);
+
     internal static async Task<Result> ExecuteAsync(Guid siteId, string privateRoot, string documentRoot, string kind,
-        string relativePath, string? destinationPath, byte[]? content, CancellationToken token)
+        string relativePath, string? destinationPath, byte[]? content, CancellationToken token, StagedUpload? staged = null)
     {
         AgentExecutionPolicy.Require("ESC_IIS_LAB_CONFIRM", "File Manager");
         if (relativePath == "." && kind != "list" || destinationPath == ".")
@@ -33,6 +36,13 @@ internal static class ManagedFileAction
                 switch (kind)
                 {
                     case "upload":
+                        if (staged is not null)
+                        {
+                            if (content is not null || staged.SizeBytes is < 1 or > FileOperationLimits.UploadBytes)
+                                throw new InvalidDataException("Invalid upload content.");
+                            await ManagedFileArchive.UploadStreamAsync(path, staged, token);
+                            break;
+                        }
                         if (content is null || content.Length > FileOperationLimits.TransferBytes)
                             throw new InvalidDataException("Invalid upload content.");
                         await ManagedFileArchive.UploadAsync(path, content, token);

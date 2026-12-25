@@ -251,4 +251,39 @@ if (!PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/") ||
 }
 else Console.WriteLine("PASS public panel sign-in route boundary");
 
+// Chunked 1 GiB uploads: chunk arithmetic and the integrity proof used between panel, staging disk and agent.
+{
+    var chunkOk = FileOperationLimits.UploadChunkCount(1) == 1 && FileOperationLimits.UploadChunkCount(FileOperationLimits.UploadChunkBytes) == 1 &&
+        FileOperationLimits.UploadChunkCount(FileOperationLimits.UploadChunkBytes + 1) == 2 &&
+        FileOperationLimits.UploadChunkCount(FileOperationLimits.UploadBytes) == FileOperationLimits.UploadMaxChunks &&
+        FileOperationLimits.UploadChunkLength(FileOperationLimits.UploadBytes, FileOperationLimits.UploadMaxChunks - 1) == FileOperationLimits.UploadChunkBytes &&
+        FileOperationLimits.UploadChunkLength(FileOperationLimits.UploadChunkBytes + 7, 1) == 7;
+    var total = 0L; for (var i = 0; i < FileOperationLimits.UploadChunkCount(10_000_001); i++) total += FileOperationLimits.UploadChunkLength(10_000_001, i);
+    chunkOk &= total == 10_000_001;
+    foreach (var bad in new long[] { 0, -1, FileOperationLimits.UploadBytes + 1 })
+        try { FileOperationLimits.UploadChunkCount(bad); chunkOk = false; } catch (ArgumentOutOfRangeException) { }
+    try { FileOperationLimits.UploadChunkLength(5, 1); chunkOk = false; } catch (ArgumentOutOfRangeException) { }
+    if (FileOperationLimits.UploadBytes != 1024L * 1024 * 1024 || FileOperationLimits.TransferBytes != 1024 * 1024) chunkOk = false;
+    if (!chunkOk) { failed++; Console.Error.WriteLine("FAIL upload chunk arithmetic"); } else Console.WriteLine("PASS upload chunk arithmetic and 1 GiB ceiling");
+
+    var payload = RandomNumberGenerator.GetBytes(3 * 1024 * 1024 + 123);
+    var proof = Convert.ToHexString(SHA256.HashData(payload));
+    async Task<string> Copy(byte[] source, long announced, string sha)
+    {
+        await using var output = new MemoryStream();
+        try { await VerifiedStreamCopy.CopyAsync(new MemoryStream(source), output, announced, sha, CancellationToken.None); return output.Length == announced ? "ok" : "short-output"; }
+        catch (InvalidDataException) { return "rejected"; }
+    }
+    var transferVerified = await Copy(payload, payload.Length, proof) == "ok" &&
+        await Copy(payload, payload.Length, proof.ToLowerInvariant()) == "ok" &&
+        await Copy(payload, payload.Length - 1, proof) == "rejected" &&      // larger than announced
+        await Copy(payload, payload.Length + 1, proof) == "rejected" &&      // shorter than announced
+        await Copy(payload, payload.Length, new string('0', 64)) == "rejected"; // wrong checksum
+    var flipped = (byte[])payload.Clone(); flipped[^1] ^= 1;
+    transferVerified &= await Copy(flipped, flipped.Length, proof) == "rejected";
+    foreach (var invalid in new[] { "", "xyz", new string('G', 64) })
+        try { await Copy(payload, payload.Length, invalid); transferVerified = false; } catch (ArgumentException) { }
+    if (!transferVerified) { failed++; Console.Error.WriteLine("FAIL transferVerified stream copy"); } else Console.WriteLine("PASS verified stream copy rejects oversize, short and corrupted transfers");
+}
+
 return failed == 0 ? 0 : 1;

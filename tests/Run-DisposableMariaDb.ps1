@@ -39,6 +39,8 @@ try {
  $env:ESC_PANEL_TEST_AUTH_FIXTURE='1'
  & dotnet run --project tests\Data.Integration --no-build
  if($LASTEXITCODE -ne 0){throw 'MariaDB integration test failed.'}
+ & dotnet run --project tests\Upload.Integration
+ if($LASTEXITCODE -ne 0){throw 'Chunked upload integration test failed.'}
  if ($WindowsCustomerIis) {
   if ($env:ESC_PANEL_TEST_WINDOWS_IIS -ne 'DISPOSABLE_VM_ONLY') { throw 'IIS test requires a disposable Windows runner.' }
   & dotnet build src/Api/Api.csproj --configuration Release
