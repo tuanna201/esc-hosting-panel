@@ -9,6 +9,7 @@ using Esc.Panel.Core;
 SessionPolicyTests.Run();
 SubscriptionPurgeTests.Run();
 LoginAsTests.Run();
+MfaPolicyTests.Run();
 WebLogTests.Run();
 PleskImportTests.Run();
 ServerServiceTests.Run();

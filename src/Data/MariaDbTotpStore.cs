@@ -66,7 +66,7 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
     // Login consumes a TOTP counter and creates its session in the same transaction.
     // An enabled enrollment is never bypassed when the encryption key is unavailable.
     public async Task<bool> CreateLoginSessionAsync(Guid accountId, IssuedSession issued, string? code, CancellationToken token = default, string? recoveryCode = null, bool requireMfa = false,
-        Action<long, DateTime>? verified = null, VerifiedAccount? login = null)
+        Action<long, DateTime>? verified = null, VerifiedAccount? login = null, bool skipMfa = false)
     {
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
@@ -83,9 +83,10 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
             if (login.Id != accountId || login.VerifiedHash is null ||
                 !string.Equals(login.VerifiedHash, await check.ExecuteScalarAsync(token) as string, StringComparison.Ordinal)) return false;
         }
-        if (requireMfa && row?.Enabled != true) return false;
+        // skipMfa (ESC_PANEL_MFA_DISABLED): password-only sign-in. The stored secret, counter and recovery codes are not touched.
+        if (requireMfa && !skipMfa && row?.Enabled != true) return false;
         long? verifiedCounter = null;
-        if (row?.Enabled == true)
+        if (!skipMfa && row?.Enabled == true)
         {
             if (!string.IsNullOrEmpty(recoveryCode))
             {
