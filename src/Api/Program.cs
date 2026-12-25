@@ -83,6 +83,7 @@ MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
 MariaDbSubscriptionRemovalStore? subscriptionRemovals = null;
+MariaDbSubscriptionPurgeStore? subscriptionPurge = null;
 MariaDbWebsiteUsageStore? websiteUsage = null;
 MariaDbMemberIntegrationStore? memberIntegration = null;
 MariaDbPartnerApiStore? partnerApi = null;
@@ -259,7 +260,10 @@ if (accountAuthentication)
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
     servicePlans = new MariaDbServicePlanStore(db);
-    subscriptionRemovals = new MariaDbSubscriptionRemovalStore(db);
+    // Irreversible deletion of customer data stays OFF unless ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1 (see docs/subscription-removal.md).
+    var subscriptionDataDeletion = config["ESC_PANEL_SUBSCRIPTION_DATA_DELETION"] == "1";
+    subscriptionRemovals = new MariaDbSubscriptionRemovalStore(db, subscriptionDataDeletion);
+    subscriptionPurge = subscriptionDataDeletion ? new MariaDbSubscriptionPurgeStore(db) : null;
     if (config["ESC_PANEL_SUBSCRIPTION_REMOVAL"] != "0")
     {
         builder.Services.AddSingleton(subscriptionRemovals);
@@ -2363,6 +2367,21 @@ if (agentMtls)
         return await retentionVerificationLeases!.CompleteAuthenticatedAsync(identity,verificationId,request.LeaseToken,request.Verified,request.EvidenceSha256,token)
             ?Results.NoContent():Results.Conflict();
     });
+    app.MapPost("/agent/v1/subscription-purge/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (subscriptionPurge is null) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await subscriptionPurge.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/subscription-purge/{operationId:guid}/complete", async (Guid operationId, AgentSubscriptionPurgeCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if (subscriptionPurge is null) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await subscriptionPurge.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, request.Items, token) ? Results.NoContent() : Results.Conflict();
+    });
     app.MapPost("/agent/v1/website-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
@@ -2647,6 +2666,7 @@ public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultB
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
+public record AgentSubscriptionPurgeCompletion(Guid LeaseToken, bool Success, IReadOnlyList<Esc.Panel.Core.PurgeItemReport>? Items);
 public record PasswordResetRequest(string? Username, string? RecoveryCode, string? TotpCode, string? NewPassword);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null, bool RememberBrowser = false);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);

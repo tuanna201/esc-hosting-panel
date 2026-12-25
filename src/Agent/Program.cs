@@ -167,6 +167,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeRestore = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY");
             var executeRetentionProof = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION_VERIFY") == "DISPOSABLE_VM_ONLY";
             var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
+            var executeSubscriptionPurge = SubscriptionPurgeAction.Enabled;
             var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
             var collectUsage = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_USAGE") == "DISPOSABLE_VM_ONLY";
             var executeFsrm = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM") == "DISPOSABLE_VM_ONLY";
@@ -175,10 +176,10 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
             var privateRoot = Environment.GetEnvironmentVariable(production ? "ESC_AGENT_PRODUCTION_PRIVATE_ROOT" : "ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
-            if (remoteUri is not null && !remoteExecution && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
+            if (remoteUri is not null && !remoteExecution && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeSubscriptionPurge || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
                 throw new InvalidOperationException("Remote QA permits telemetry only.");
             if(remoteExecution&&executeRetention)throw new InvalidOperationException("Remote QA backup deletion remains disabled.");
-            if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore || executeRetentionProof || collectUsage || executeFsrm || executeGithubDeploy) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
+            if ((executeSubscriptionPurge || executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore || executeRetentionProof || collectUsage || executeFsrm || executeGithubDeploy) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
             if (executeAcmeStaging && (string.IsNullOrWhiteSpace(acmeEmail) || string.IsNullOrWhiteSpace(acmeKeyFile) || !Path.IsPathFullyQualified(acmeKeyFile)))
                 throw new InvalidOperationException("ACME staging email and protected account key path are required.");
@@ -236,6 +237,11 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var cleanup = await client.RunRetentionCleanupOnceAsync(token);
                         logger.LogInformation("Lab retention cleanup result: {Result}", cleanup);
+                    }
+                    if (executeSubscriptionPurge)
+                    {
+                        var purge = await client.RunSubscriptionPurgeOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Subscription data deletion result: {Result}", purge);
                     }
                     if (executeExport)
                     {
