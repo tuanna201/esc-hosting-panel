@@ -185,6 +185,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         revoke.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@target AND revoked_utc IS NULL";
         revoke.Parameters.AddWithValue("@target", targetId.ToString("D"));
         await revoke.ExecuteNonQueryAsync(token);
+        await MariaDbTrustedDeviceStore.RevokeAllAsync(conn, tx, targetId, token);
         await AuditAsync(conn, tx, actorId, tenantId, assigned ? "tenant.member.assign" : "tenant.member.remove", token);
         await AuditAsync(conn, tx, actorId, targetId.ToString("D"), assigned ? "account.tenant.assign" : "account.tenant.remove", token);
         await tx.CommitAsync(token);

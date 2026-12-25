@@ -12,10 +12,12 @@ public static class PublicPanelSignIn
             return false;
 
         if (method == "POST")
-            return path is "/api/v1/auth/login" or "/api/v1/auth/logout" or "/api/v1/auth/reset-password";
+            return path is "/api/v1/auth/login" or "/api/v1/auth/logout" or "/api/v1/auth/reset-password" or "/api/v1/auth/session/extend" or "/api/v1/auth/device/resume";
         if (method == "DELETE" && path.StartsWith("/api/v1/auth/sessions/", StringComparison.Ordinal))
             return Guid.TryParseExact(path["/api/v1/auth/sessions/".Length..], "D", out _);
-        if (method == "GET" && path is ("/api/v1/auth/me" or "/api/v1/auth/sessions"))
+        if (method == "DELETE" && path.StartsWith("/api/v1/auth/devices/", StringComparison.Ordinal))
+            return Guid.TryParseExact(path["/api/v1/auth/devices/".Length..], "D", out _);
+        if (method == "GET" && path is ("/api/v1/auth/me" or "/api/v1/auth/sessions" or "/api/v1/auth/devices"))
             return true;
         if (method is not ("GET" or "HEAD")) return false;
         if (path is "/" or "/index.html") return true;

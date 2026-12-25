@@ -6,7 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Esc.Panel.Data;
 using Esc.Panel.Core;
-BrowserMfaTests.Run();
+SessionPolicyTests.Run();
 if(!AgentRemoteAccess.Allowed("POST","/agent/v1/telemetry",false)||AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",false)||!AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",true))throw new Exception("Remote execution gate failed.");
 foreach(var unsafePath in new[]{"/api/v1/admin/servers","/agent/v1/../api","/agent/v1/%2e%2e/api","/agent/v1//jobs","/agent/v1/backup-retention/claim"})
     if(AgentRemoteAccess.Allowed("POST",unsafePath,true))throw new Exception("Unsafe remote route accepted.");
@@ -159,7 +159,7 @@ var tokenChecks = new (string Name, bool Passed)[] {
  ("token missing rejected", tokenService.Validate(null) is null)
 };
 foreach (var check in tokenChecks) { if (!check.Passed) { failed++; Console.Error.WriteLine($"FAIL {check.Name}"); } else Console.WriteLine($"PASS {check.Name}"); }
-try { tokenService.Issue(tokenAccount, TimeSpan.FromHours(1)); failed++; Console.Error.WriteLine("FAIL long session rejected"); } catch (ArgumentException) { Console.WriteLine("PASS long session rejected"); }
+try { tokenService.Issue(tokenAccount, TimeSpan.FromHours(25)); failed++; Console.Error.WriteLine("FAIL long session rejected"); } catch (ArgumentException) { Console.WriteLine("PASS long session rejected"); }
 var trace = new List<string>();
 var rolledBack = await ProvisioningWorkflow.ExecuteAsync([new FakeProvisioningStep("pool", trace), new FakeProvisioningStep("acl", trace), new FakeProvisioningStep("site", trace, "clean-fail")]);
 if (rolledBack.Outcome != ProvisioningOutcome.RolledBack || string.Join(",", trace) != "apply:pool,apply:acl,apply:site,undo:acl,undo:pool") { failed++; Console.Error.WriteLine("FAIL rollback order"); } else Console.WriteLine("PASS rollback order");
@@ -235,6 +235,13 @@ if (!PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "GET", "/assets/index-ab_c.js") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/login") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/reset-password") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/session/extend") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/device/resume") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/api/v1/auth/devices") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "DELETE", "/api/v1/auth/devices/00000000-0000-0000-0000-000000000001") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "DELETE", "/api/v1/auth/devices/not-a-guid") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/api/v1/auth/session/extend") ||
+    PublicPanelSignIn.Allows(signInHost, false, signInHost, null, "POST", "/api/v1/auth/device/resume") ||
     PublicPanelSignIn.Allows(signInHost, false, signInHost, 443, "POST", "/api/v1/auth/reset-password") ||
     PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "GET", "/api/v1/auth/reset-password") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "DELETE", "/api/v1/auth/sessions/00000000-0000-0000-0000-000000000001") ||
