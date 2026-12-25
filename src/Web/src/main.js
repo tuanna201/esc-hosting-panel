@@ -645,20 +645,96 @@ createApp({
    }
   }
   function loadFileResult(op){return runFiles((request,signal)=>showResult(request,op,signal));}
-  function queueFileOp(kind,relativePath,{destinationPath=null,content='',bytes=null,download=false}={}){
+  const uploadChunkRetries=3,uploadChunkParallel=3;
+  const uploadProgress=ref(null);
+  function cancelFileUpload(){
+   if(!uploadProgress.value)return;
+   fileController?.abort();
+   fileNotice.value=lang.value==='vi'?'Đã hủy tải lên.':'Upload cancelled.';
+  }
+  async function sha256Hex(buffer){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',buffer)),b=>b.toString(16).padStart(2,'0')).join('');}
+  async function uploadErrorCode(response){
+   const data=await response.json().catch(()=>null);
+   return typeof data?.code==='string'?data.code:'HTTP '+response.status;
+  }
+  // Large files go to the panel in 4 MiB pieces (each checked with SHA-256) and the Windows Agent then pulls them as a stream.
+  async function chunkedUpload(relativePath,file,signal){
+   const vi=lang.value==='vi',base=serviceBase()+'/files/uploads',json={...authHeaders(),'Content-Type':'application/json'};
+   const started=await fetch(base,{method:'POST',signal,cache:'no-store',headers:json,body:JSON.stringify({relativePath,sizeBytes:file.size})});
+   if(!started.ok)throw Error(await uploadErrorCode(started));
+   const session=await started.json(),uploadId=session.uploadId,{chunkBytes,chunkCount}=session;
+   // Sign-in sessions last 10 minutes; this ticket only covers this one upload, so a long transfer is not cut short.
+   const ticket={'X-Upload-Ticket':session.ticket};
+   const pending=[],received=new Set(session.receivedChunks||[]);
+   for(let i=0;i<chunkCount;i++)if(!received.has(i))pending.push(i);
+   let doneBytes=received.size*chunkBytes,finished=false;
+   const report=()=>{
+    const shown=Math.min(doneBytes,file.size);
+    uploadProgress.value={name:file.name,percent:Math.floor(shown*100/file.size)};
+    fileNotice.value=(vi?'Đang tải lên ':'Uploading ')+uploadProgress.value.percent+'% · '+file.name;
+   };
+   report();
+   async function sendChunk(index){
+    const start=index*chunkBytes,piece=file.slice(start,Math.min(start+chunkBytes,file.size));
+    const data=await piece.arrayBuffer(),digest=await sha256Hex(data);
+    for(let attempt=1;;attempt++){
+     signal.throwIfAborted();
+     let r=null;
+     try{
+      r=await fetch(base+'/'+encodeURIComponent(uploadId)+'/chunks/'+index,{method:'PUT',signal,cache:'no-store',
+       headers:{...ticket,'Content-Type':'application/octet-stream','X-Chunk-Sha256':digest},body:data});
+     }catch(e){if(signal.aborted||attempt>=uploadChunkRetries)throw e;}
+     if(r?.ok)return data.byteLength;
+     if(r&&(!(r.status>=500||[408,422,429].includes(r.status))||attempt>=uploadChunkRetries))throw Error(await uploadErrorCode(r));
+     await new Promise(resolve=>setTimeout(resolve,500*attempt));
+    }
+   }
+   try{
+    const workers=Array.from({length:Math.min(uploadChunkParallel,pending.length)},async()=>{
+     while(pending.length){const index=pending.shift();doneBytes+=await sendChunk(index);report();}
+    });
+    await Promise.all(workers);
+    signal.throwIfAborted();
+    uploadProgress.value=null;
+    fileNotice.value=vi?'Đang xác minh tệp trên máy chủ panel…':'Verifying the file on the panel server…';
+    const completed=await fetch(base+'/'+encodeURIComponent(uploadId)+'/complete',{method:'POST',signal,cache:'no-store',headers:ticket});
+    if(!completed.ok)throw Error(await uploadErrorCode(completed));
+    finished=true;
+    return (await completed.json()).operationId;
+   }finally{
+    uploadProgress.value=null;
+    if(!finished)fetch(base+'/'+encodeURIComponent(uploadId),{method:'DELETE',cache:'no-store',headers:ticket,keepalive:true}).catch(()=>{});
+   }
+  }
+  function queueFileOp(kind,relativePath,{destinationPath=null,content='',bytes=null,file=null,download=false}={}){
    const vi=lang.value==='vi';
    return runFiles(async(request,signal)=>{
-    const contentBase64=kind==='upload'?encodeBytes(bytes):kind==='write'?encodeBytes(new TextEncoder().encode(content)):null;
-    const body={kind,relativePath,destinationPath,contentBase64};
-    const {operationId}=await request('',body);
+    let operationId;
+    if(kind==='upload'&&file){
+     operationId=await chunkedUpload(relativePath,file,signal);
+    }else{
+     const contentBase64=kind==='upload'?encodeBytes(bytes):kind==='write'?encodeBytes(new TextEncoder().encode(content)):null;
+     const body={kind,relativePath,destinationPath,contentBase64};
+     ({operationId}=await request('',body));
+    }
     if(signal.aborted)return;
     if(!operationId)throw Error('Missing operation ID');
     fileNotice.value=vi?'Đang chờ Windows Agent…':'Waiting for Windows Agent…';
     readPath.value='';fileResultText.value='';
-    for(let attempt=0;attempt<16;attempt++){
+    // A staged upload also has to be copied to the Windows server, so allow up to 30 minutes.
+    const attempts=file?900:16;
+    for(let attempt=0;attempt<attempts;attempt++){
      if(attempt)await new Promise(resolve=>setTimeout(resolve,2000));
      if(signal.aborted)return;
-     const ops=await request();
+     let ops;
+     try{ops=await request();}
+     catch(e){
+      if(file&&String(e?.message)==='HTTP 401'){
+       fileNotice.value=vi?'Tệp đã gửi xong và đang được Agent xử lý, nhưng phiên đăng nhập đã hết hạn. Đăng nhập lại và kiểm tra lịch sử tác vụ.':'The file was sent and the Agent is processing it, but your sign-in expired. Sign in again and check the task history.';
+       return;
+      }
+      throw e;
+     }
      if(signal.aborted)return;
      fileOps.value=ops;
      const op=ops.find(o=>o.operationId===operationId);
@@ -1036,7 +1112,7 @@ createApp({
 
    openSite(tool,id);
   }
-  return {custSel,custPageSize,custPageNo,custStatusBusy,custPages,pagedCustomers,custAllSelected,toggleAllCustomers,bulkCustomerStatus,resetting,resetDone,usageAmount,browserMinutes,remember,rememberedUntil,receipt,stateLabel,explain,listing,fileNotice,readPath,siteAction,openSite,icons,Bell,Search,ChevronDown,folded,version,signInOnly,mfaRequired,useMfa,navSearch,navigationMatches,helpText,websiteFirewallEnabled,firewallServer,retentionSite,retentionView,retentionPreflight,retentionBusy,retentionError,retentionRequest,githubSite,githubView,githubBusy,githubError,githubOwner,githubRepo,githubBranch,githubEnabled,githubRotateTrigger,githubTriggerToken,githubCommit,githubRequest,migrations,migrationBusy,migrationError,migrationSourceTenant,migrationSourceSite,migrationSourceBackup,migrationSourceWebsites,migrationSourceBackups,migrationTargetTenant,migrationTargetSubscription,migrationTargetServer,migrationTargetSubscriptions,migrationTargetServers,migrationSiteName,migrationHostname,migrationPort,migrationLoadSource,migrationLoadTarget,migrationRequest,partnerClients,partnerBusy,partnerError,partnerTenant,partnerName,partnerRead,partnerWrite,partnerSecret,partnerClientRequest,memberMappings,memberMappingBusy,memberMappingError,memberProductId,memberPlanId,memberMappingEnabled,memberMappingRequest,servicePlans,planBusy,planError,planRequest,subscriptions,selectedSubscription,backupSite,backupList,backupItems,backupBusy,backupError,backupScope,backupRetentionDays,backupSelected,restoreConfirm,backupExports,backupScheduleEnabled,backupScheduleScope,backupCadence,backupDayOfWeek,backupTimeUtc,backupScheduleRetention,backupNextRunUtc,backupRequest,loadBackupItems,restoreBackup,backupScheduleRequest,backupExportRequest,loadBackupExports,downloadBackupExport,backupStorageServer,backupStorageBusy,backupStorageError,backupStorageProvider,backupStorageEndpoint,backupStorageRegion,backupStorageBucket,backupStoragePrefix,backupStorageEnabled,backupStorageAdmin,databaseSite,databaseList,databaseEngines,databaseBusy,databaseError,databaseEngine,databaseQuotaMb,databaseCredential,databaseRequest,revealDatabaseCredential,databaseServer,serverDatabaseEngines,databaseAdminBusy,databaseAdminError,newDatabaseEngine,newDatabaseVersion,databaseEngineAdmin,deleteDatabaseEngine,serviceSite,fileOps,fileBusy,fileError,fileResultText,loadFileOps,queueFileOp,loadFileResult,transferAccess,transferBusy,transferError,transferProtocol,transferLogin,transferKey,transferPort,transferEnabled,transferCredential,transferRequest,activateFtp,revealFtpCredential,httpRules,ruleBusy,ruleError,ruleKind,ruleSource,ruleTarget,ruleStatus,ruleRequest,scheduledTasks,taskBusy,taskError,taskName,taskActionKind,taskActionValue,taskScheduleKind,taskScheduleValue,taskEnabled,taskRequest,ensureServiceWebsites,sslSite,sslView,sslBusy,sslError,sslSettings,runtimeServer,serverRuntimes,runtimeBusy,runtimeError,newRuntimeKind,newRuntimeVersion,runtimeAdmin,settingsSite,runtimeOptions,settingsBusy,settingsError,documentRoot,runtimeKind,runtimeVersion,cpuLimitPercent,privateMemoryMb,hostingSettings,resetSettings,operationSite,operations,operationBusy,operationError,websiteOperation,resetOperations,domainSite,domains,domainHost,domainKind,domainBusy,domainError,domainRequest,resetDomains,websiteCatalog,websiteServers,websiteBusy,websiteError,loadWebsites,auditEvents,auditAction,auditOutcome,auditBusy,auditError,loadAudit,recoveryBusy,recoveryResult,recoveryError,recoverExpiredJobs,agentStatusLabels,certificateServer,certificateBase64,page,menuOpen,navGroups,navigate,adminServers,assignedServers,serverBusy,serverError,newServerId,serverTenant,selectedServer,serverRequest,adminTenants,tenantMembers,tenantBusy,tenantError,newTenantId,newTenantName,selectedTenant,selectedMember,tenantRequest,changeMembership,adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,resellerSearch,resellerFormOpen,resellerUsername,resellerPassword,resellerList,createReseller,manageReseller,convertReseller,customers,customerBusy,customerError,customerSearch,customerFormOpen,customerDomainDraft,filteredCustomers,loadCustomers,openCustomer,activeCustomer,closeCustomer,manageCustomerSite,manageCustomerAccess,manageSubscription,openDomainManagement,startCustomerFromDomains,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics,openSubscriptionSite};
+  return {custSel,custPageSize,custPageNo,custStatusBusy,custPages,pagedCustomers,custAllSelected,toggleAllCustomers,bulkCustomerStatus,resetting,resetDone,usageAmount,browserMinutes,remember,rememberedUntil,receipt,stateLabel,explain,listing,fileNotice,readPath,siteAction,openSite,icons,Bell,Search,ChevronDown,folded,version,signInOnly,mfaRequired,useMfa,navSearch,navigationMatches,helpText,websiteFirewallEnabled,firewallServer,retentionSite,retentionView,retentionPreflight,retentionBusy,retentionError,retentionRequest,githubSite,githubView,githubBusy,githubError,githubOwner,githubRepo,githubBranch,githubEnabled,githubRotateTrigger,githubTriggerToken,githubCommit,githubRequest,migrations,migrationBusy,migrationError,migrationSourceTenant,migrationSourceSite,migrationSourceBackup,migrationSourceWebsites,migrationSourceBackups,migrationTargetTenant,migrationTargetSubscription,migrationTargetServer,migrationTargetSubscriptions,migrationTargetServers,migrationSiteName,migrationHostname,migrationPort,migrationLoadSource,migrationLoadTarget,migrationRequest,partnerClients,partnerBusy,partnerError,partnerTenant,partnerName,partnerRead,partnerWrite,partnerSecret,partnerClientRequest,memberMappings,memberMappingBusy,memberMappingError,memberProductId,memberPlanId,memberMappingEnabled,memberMappingRequest,servicePlans,planBusy,planError,planRequest,subscriptions,selectedSubscription,backupSite,backupList,backupItems,backupBusy,backupError,backupScope,backupRetentionDays,backupSelected,restoreConfirm,backupExports,backupScheduleEnabled,backupScheduleScope,backupCadence,backupDayOfWeek,backupTimeUtc,backupScheduleRetention,backupNextRunUtc,backupRequest,loadBackupItems,restoreBackup,backupScheduleRequest,backupExportRequest,loadBackupExports,downloadBackupExport,backupStorageServer,backupStorageBusy,backupStorageError,backupStorageProvider,backupStorageEndpoint,backupStorageRegion,backupStorageBucket,backupStoragePrefix,backupStorageEnabled,backupStorageAdmin,databaseSite,databaseList,databaseEngines,databaseBusy,databaseError,databaseEngine,databaseQuotaMb,databaseCredential,databaseRequest,revealDatabaseCredential,databaseServer,serverDatabaseEngines,databaseAdminBusy,databaseAdminError,newDatabaseEngine,newDatabaseVersion,databaseEngineAdmin,deleteDatabaseEngine,serviceSite,fileOps,fileBusy,fileError,fileResultText,loadFileOps,queueFileOp,loadFileResult,transferAccess,transferBusy,transferError,transferProtocol,transferLogin,transferKey,transferPort,transferEnabled,transferCredential,transferRequest,activateFtp,revealFtpCredential,httpRules,ruleBusy,ruleError,ruleKind,ruleSource,ruleTarget,ruleStatus,ruleRequest,scheduledTasks,taskBusy,taskError,taskName,taskActionKind,taskActionValue,taskScheduleKind,taskScheduleValue,taskEnabled,taskRequest,ensureServiceWebsites,sslSite,sslView,sslBusy,sslError,sslSettings,runtimeServer,serverRuntimes,runtimeBusy,runtimeError,newRuntimeKind,newRuntimeVersion,runtimeAdmin,settingsSite,runtimeOptions,settingsBusy,settingsError,documentRoot,runtimeKind,runtimeVersion,cpuLimitPercent,privateMemoryMb,hostingSettings,resetSettings,operationSite,operations,operationBusy,operationError,websiteOperation,resetOperations,domainSite,domains,domainHost,domainKind,domainBusy,domainError,domainRequest,resetDomains,websiteCatalog,websiteServers,websiteBusy,websiteError,loadWebsites,auditEvents,auditAction,auditOutcome,auditBusy,auditError,loadAudit,recoveryBusy,recoveryResult,recoveryError,recoverExpiredJobs,agentStatusLabels,certificateServer,certificateBase64,page,menuOpen,navGroups,navigate,adminServers,assignedServers,serverBusy,serverError,newServerId,serverTenant,selectedServer,serverRequest,adminTenants,tenantMembers,tenantBusy,tenantError,newTenantId,newTenantName,selectedTenant,selectedMember,tenantRequest,changeMembership,adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,resellerSearch,resellerFormOpen,resellerUsername,resellerPassword,resellerList,createReseller,manageReseller,convertReseller,customers,customerBusy,customerError,customerSearch,customerFormOpen,customerDomainDraft,filteredCustomers,loadCustomers,openCustomer,activeCustomer,closeCustomer,manageCustomerSite,manageCustomerAccess,manageSubscription,openDomainManagement,startCustomerFromDomains,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics,openSubscriptionSite,cancelFileUpload,uploadProgress};
  },
  template:`<main class="panel-shell"><aside class="panel-sidebar" :class="{open:menuOpen}"><div class="brand"><span class="brand-mark" aria-hidden="true">ESC</span><div><strong>Hosting Panel</strong><small>Windows Edition</small></div></div>
  <nav aria-label="Main navigation"><div v-for="group in navGroups" :key="group.en" class="nav-group"><template v-if="(principal && !signInOnly && group.items.some(i=>!i.admin||principal.role==='Admin')) || group.en==='Personal'"><div v-if="group.en!=='Overview'" class="nav-label" role="button" tabindex="0" :aria-expanded="!folded[group.en]" @click="folded[group.en]=!folded[group.en]" @keydown.enter.prevent="$event.target.click()" @keydown.space.prevent="$event.target.click()">{{group[lang]}}<component :is="ChevronDown" :size="15"/></div><div v-show="!folded[group.en]"><template v-for="item in group.items" :key="item.id"><button v-if="(!item.admin || principal?.role==='Admin') && (principal || item.id==='account')" type="button" :class="{active:page===item.id}" :aria-current="page===item.id?'page':undefined" @click="navigate(item.id)"><component :is="icons[item.id]" class="nav-icon" :size="18" aria-hidden="true"/>{{item[lang]}}<small v-if="item.planned" class="planned-tag">{{lang==='vi'?'Sắp có':'Planned'}}</small></button></template></div></template></div></nav><div class="sidebar-foot">ESC · V.1.1</div></aside>
@@ -1137,7 +1213,7 @@ createApp({
   <FileManager :lang="lang" :scope="websiteCatalog?.some(w=>w.siteId===serviceSite) ? tenant+'/'+serviceSite : ''"
    :hostname="websiteCatalog?.find(w=>w.siteId===serviceSite)?.hostname" :listing="listing" :busy="fileBusy"
    :notice="fileNotice" :error="fileError" :operations="fileOps" :read-path="readPath" :read-text="fileResultText"
-   :run-operation="queueFileOp" :load-history="loadFileOps" :view-result="loadFileResult" @close-preview="readPath='';fileResultText=''">
+   :run-operation="queueFileOp" :cancel-upload="cancelFileUpload" :upload-progress="uploadProgress" :load-history="loadFileOps" :view-result="loadFileResult" @close-preview="readPath='';fileResultText=''">
    <TenantPicker v-model="tenant" :principal="principal" :admin-tenants="adminTenants" :lang="lang"/>
    <button class="file-manager-control" type="button" :disabled="websiteBusy||!tenant" @click="loadWebsites">{{lang==='vi'?'Tải website':'Load websites'}}</button>
    <label>Website<select v-model="serviceSite" :disabled="websiteBusy"><option value="">—</option><option v-for="w in websiteCatalog||[]" :key="w.siteId" :value="w.siteId">{{w.hostname}} · {{w.siteName}}</option></select></label>

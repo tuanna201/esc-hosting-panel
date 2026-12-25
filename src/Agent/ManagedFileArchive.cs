@@ -114,6 +114,20 @@ internal static class ManagedFileArchive
             await output.WriteAsync(content, token);
         });
 
+    // Streams a staged upload to disk without holding it in memory. The destination is checked before the
+    // transfer starts, so a name clash never costs a 1 GiB download; the final move still refuses to overwrite.
+    internal static async Task UploadStreamAsync(string destination, ManagedFileAction.StagedUpload staged, CancellationToken token)
+    {
+        if (File.Exists(destination) || Directory.Exists(destination)) throw new IOException("Target exists.");
+        await PublishFileAsync(destination, async temp =>
+        {
+            await using var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 256 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using var input = await staged.OpenAsync(token);
+            await VerifiedStreamCopy.CopyAsync(input, output, staged.SizeBytes, staged.Sha256, token);
+            await output.FlushAsync(token);
+        });
+    }
+
     private static IEnumerable<(string Item, string Name, bool Directory)> ReadTree(string root)
     {
         var count = 0;
