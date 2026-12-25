@@ -8,3 +8,21 @@
 .subscriptions-page .onboarding-step fieldset { border:0; margin:0; padding:0; min-width:0; }
 .subscriptions-page .onboarding-step legend { font-weight:600; }
 @media (max-width:700px) { .subscription-filters label:first-child { flex-basis:100%; } }
+
+.plesk-crumb { color:#667; font-size:.9rem; margin-bottom:4px; }
+.plesk-toolbar { margin:12px 0; flex-wrap:wrap; }
+.plesk-total { margin:8px 0; color:#556; }
+.plesk-drawer-backdrop { position:fixed; inset:0; background:rgba(20,30,50,.45); z-index:50; display:flex; justify-content:flex-end; }
+.plesk-drawer { width:min(560px,100%); height:100%; overflow:auto; background:#fff; margin:0; border-radius:0; padding:24px; }
+.method-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; margin:12px 0; }
+.method-card { display:flex; flex-direction:column; align-items:flex-start; gap:4px; text-align:left; padding:12px; background:#fff; color:inherit; border:1px solid #cbd3e0; }
+.method-card:disabled { opacity:.55; cursor:not-allowed; }
+.plesk-tabs { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid #d5dbe6; margin:12px 0; }
+.plesk-tabs button { background:none; color:inherit; border:0; border-bottom:3px solid transparent; border-radius:0; }
+.plesk-tabs button.chosen { border-bottom-color:#2d6cdf; font-weight:600; }
+.plesk-tabs button:disabled { opacity:.5; }
+.plesk-detail { display:grid; grid-template-columns:minmax(0,1fr) 280px; gap:16px; }
+.plesk-side dl { display:grid; grid-template-columns:auto 1fr; gap:6px 12px; margin:0; }
+.plesk-side dt { color:#667; }
+.plesk-side dd { margin:0; }
+@media (max-width:800px) { .plesk-detail { grid-template-columns:1fr; } }
