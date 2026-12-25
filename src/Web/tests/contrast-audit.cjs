@@ -66,7 +66,7 @@ const AUDIT=()=>{
    await open();await report('menu');
    const n=await p.locator('.panel-sidebar nav button').count();
    for(let i=0;i<n;i++){await open();const b=p.locator('.panel-sidebar nav button').nth(i);const name=(await b.textContent()).trim().slice(0,24);
-    if(await b.isDisabled())continue;await b.click();await p.waitForTimeout(250);await report('page '+name);}
+    if(await b.isDisabled())continue;await b.click();await p.mouse.move(width-3,3);await p.waitForTimeout(250);await report('page '+name);}
    await ctx.close();
   }
  }finally{await browser?.close();server.kill();}

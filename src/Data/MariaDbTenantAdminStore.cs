@@ -11,6 +11,7 @@ public sealed record AdminResellerCustomer(string TenantId, string DisplayName, 
 public sealed record AdminResellerSubscription(string TenantId, string CustomerName, string DisplayName, string Status, DateTime? EndsUtc);
 public sealed record AdminResellerDomain(string TenantId, string CustomerName, string Hostname, string Kind);
 public sealed record AdminResellerDetail(AdminResellerSummary Reseller, IReadOnlyList<AdminResellerCustomer> Customers, IReadOnlyList<AdminResellerSubscription> Subscriptions, IReadOnlyList<AdminResellerDomain> Domains, ResellerPlanSummary? Plan = null, IReadOnlyList<ResellerUsageLine>? Usage = null);
+public sealed record SslOverviewRow(Guid SiteId, string TenantId, string CustomerName, string Hostname, string ServerId, string Mode, int RenewBeforeDays, DateTime? NotAfterUtc, string? LastState, string? LastError, bool HttpsRedirect);
 public sealed record AdminDomainRow(Guid DomainId, Guid SiteId, string Hostname, string Kind, string TenantId,
     string CustomerName, string ServerId, string JobState, bool Removed, ulong? DiskBytes, ulong? BandwidthBytes);
 public sealed record AdminDomainPage(IReadOnlyList<AdminDomainRow> Items, long Total);
@@ -75,6 +76,41 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
                     reader.IsDBNull(10) ? null : reader.GetUInt64(10)));
         await tx.CommitAsync(token);
         return new(items, total);
+    }
+
+    // Read-only overview of every active website's certificate state. Admin only; capped so one call stays cheap.
+    public async Task<IReadOnlyList<SslOverviewRow>?> ListSslOverviewAsync(Guid actorId, Guid sessionId, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT w.site_id,w.tenant_id,t.display_name,d.hostname,w.server_id,
+                   COALESCE(p.mode,'off'),COALESCE(p.renew_before_days,30),
+                   (SELECT MAX(i.not_after_utc) FROM website_ssl_orders i WHERE i.site_id=w.site_id AND i.state='issued'),
+                   (SELECT l.state FROM website_ssl_orders l WHERE l.site_id=w.site_id ORDER BY l.created_utc DESC LIMIT 1),
+                   (SELECT l.last_error_code FROM website_ssl_orders l WHERE l.site_id=w.site_id ORDER BY l.created_utc DESC LIMIT 1),
+                   EXISTS (SELECT 1 FROM website_http_rules r WHERE r.site_id=w.site_id AND r.rule_kind='httpsRedirect' AND r.enabled=1)
+            FROM hosting_websites w
+            JOIN panel_tenants t ON t.tenant_id=w.tenant_id
+            JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
+            LEFT JOIN website_ssl_policies p ON p.site_id=w.site_id
+            WHERE w.deprovisioned_utc IS NULL
+            ORDER BY d.hostname,w.site_id
+            LIMIT 1000
+            """;
+        var rows = new List<SslOverviewRow>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                rows.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                    reader.GetString(5), reader.GetInt32(6),
+                    reader.IsDBNull(7) ? null : DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
+                    reader.IsDBNull(8) ? null : reader.GetString(8), reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetInt64(10) == 1));
+        await tx.CommitAsync(token);
+        return rows;
     }
 
     public async Task<IReadOnlyList<AdminCustomerSummary>?> ListCustomersAsync(Guid actorId, Guid sessionId, CancellationToken token = default)

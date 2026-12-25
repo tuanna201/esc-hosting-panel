@@ -1,0 +1,60 @@
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+
+// Admin overview of every website's certificate (read-only). Pure helpers are exported for tests.
+export const STATUS_ORDER = ['expired', 'critical', 'failed', 'expiring', 'pending', 'none', 'valid'];
+export const STATUS_LABEL = {
+ expired: ['Đã hết hạn', 'Expired'], critical: ['Sắp hết hạn (≤7 ngày)', 'Expires within 7 days'], failed: ['Phát hành lỗi', 'Issue failed'],
+ expiring: ['Trong vùng gia hạn', 'In renewal window'], pending: ['Đang xử lý', 'In progress'], none: ['Chưa có chứng chỉ', 'No certificate'], valid: ['Còn hạn', 'Valid']
+};
+export const needsAttention = status => ['expired', 'critical', 'failed', 'expiring'].includes(status);
+export function statusLabel(status, lang) { const l = STATUS_LABEL[status]; return l ? l[lang === 'vi' ? 0 : 1] : status; }
+export function filterRows(items, status, text) {
+ const q = String(text || '').trim().toLowerCase();
+ return (items || []).filter(r => (!status || (status === 'attention' ? needsAttention(r.status) : r.status === status)) &&
+  (!q || [r.hostname, r.customerName, r.tenantId, r.serverId].some(v => String(v || '').toLowerCase().includes(q))));
+}
+export function daysText(row, lang) {
+ if (row.daysLeft === null || row.daysLeft === undefined) return '—';
+ if (row.daysLeft <= 0) return lang === 'vi' ? 'đã hết hạn' : 'expired';
+ return row.daysLeft + (lang === 'vi' ? ' ngày' : ' days');
+}
+
+export default {
+ props: ['token', 'lang'],
+ setup(props) {
+  const data = ref(null), busy = ref(false), error = ref(''), status = ref(''), text = ref('');
+  const t = (vi, en) => props.lang === 'vi' ? vi : en;
+  const controller = new AbortController();
+  onUnmounted(() => controller.abort());
+  async function load() {
+   if (busy.value) return;
+   busy.value = true; error.value = '';
+   try {
+    const r = await fetch('/api/v1/admin/ssl-overview', { headers: { Authorization: 'Bearer ' + props.token }, cache: 'no-store', signal: controller.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    data.value = await r.json();
+   } catch (e) { if (e?.name !== 'AbortError') error.value = t('Không tải được danh sách chứng chỉ.', 'Could not load certificates.'); }
+   finally { busy.value = false; }
+  }
+  onMounted(load);
+  const rows = computed(() => filterRows(data.value?.items, status.value, text.value));
+  const counts = computed(() => data.value?.counts || {});
+  const attention = computed(() => (data.value?.items || []).filter(r => needsAttention(r.status)).length);
+  const date = v => v ? new Date(v).toLocaleDateString(props.lang === 'vi' ? 'vi-VN' : 'en-US') : '—';
+  return { data, busy, error, status, text, rows, counts, attention, load, t, date, statusLabel, daysText, STATUS_ORDER };
+ },
+ template: `<section data-page="ssl-overview"><h2>{{t('Chứng chỉ SSL','SSL certificates')}}</h2>
+ <p class="notice">{{t('Chỉ đọc. Hiển thị chứng chỉ phát hành qua ACME của từng website, ngày hết hạn và trạng thái tự gia hạn. Chứng chỉ do khách tự tải lên chưa được hỗ trợ. Việc gia hạn chạy bằng bộ lập lịch riêng (ESC_PANEL_SSL_RENEWAL_SCHEDULER=1); trang này không phát hành hay cài chứng chỉ.','Read only. Shows each website\\'s ACME certificate, expiry and auto-renew state. Customer-uploaded certificates are not supported. Renewal runs from a separate scheduler (ESC_PANEL_SSL_RENEWAL_SCHEDULER=1); this page never issues or installs certificates.')}}</p>
+ <p v-if="data" data-role="ssl-summary" :class="attention?'warn':''"><strong>{{attention}}</strong> {{t('website cần chú ý','websites need attention')}} · <span v-for="s in STATUS_ORDER" :key="s" v-show="counts[s]">{{statusLabel(s,lang)}}: {{counts[s]}} · </span></p>
+ <form class="customer-list-toolbar" @submit.prevent="load">
+  <label>{{t('Trạng thái','Status')}}<select v-model="status" data-field="status"><option value="">{{t('Tất cả','All')}}</option><option value="attention">{{t('Cần chú ý','Needs attention')}}</option><option v-for="s in STATUS_ORDER" :key="s" :value="s">{{statusLabel(s,lang)}}</option></select></label>
+  <label>{{t('Tìm tên miền hoặc khách hàng','Search domain or customer')}}<input v-model="text" type="search" maxlength="253"></label>
+  <button type="submit" :disabled="busy">{{t('Làm mới','Refresh')}}</button>
+ </form>
+ <p v-if="error" role="alert">{{error}}</p>
+ <div v-if="rows.length" class="table-wrap"><table><thead><tr><th>{{t('Tên miền','Domain')}}</th><th>{{t('Khách hàng','Customer')}}</th><th>{{t('Máy chủ','Server')}}</th><th>{{t('Trạng thái','Status')}}</th><th>{{t('Hết hạn','Expires')}}</th><th>{{t('Còn lại','Left')}}</th><th>{{t('Tự gia hạn','Auto-renew')}}</th><th>HTTPS</th></tr></thead><tbody>
+  <tr v-for="r in rows" :key="r.siteId" :data-status="r.status"><td><strong>{{r.hostname}}</strong></td><td>{{r.customerName}}<br><small>{{r.tenantId}}</small></td><td>{{r.serverId}}</td>
+  <td>{{statusLabel(r.status,lang)}}<br v-if="r.lastError&&r.status!=='valid'"><small v-if="r.lastError&&r.status!=='valid'">{{r.lastError}}</small></td><td>{{date(r.notAfterUtc)}}</td><td>{{daysText(r,lang)}}</td>
+  <td>{{r.autoRenew?t('Bật','On')+' ('+r.renewBeforeDays+' '+t('ngày trước hạn','days before')+')':t('Tắt','Off')}}</td><td>{{r.httpsRedirect?t('Chuyển hướng bật','Redirect on'):'—'}}</td></tr></tbody></table></div>
+ <p v-else-if="data&&!busy">{{t('Không có website phù hợp.','No matching websites.')}}</p></section>`
+};

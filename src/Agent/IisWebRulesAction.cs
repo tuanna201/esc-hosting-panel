@@ -24,13 +24,20 @@ internal static class IisWebRulesAction
             throw new InvalidOperationException("Managed site ownership differs.");
 
         var configuration = manager.GetApplicationHostConfiguration();
+        // Force-HTTPS is a separate opt-in on the Agent too: a request that carries it while the flag is off fails visibly
+        // instead of silently leaving the site on plain HTTP.
+        var forceHttps = rules.Any(r => r.Kind == "httpsRedirect");
+        if (forceHttps && Environment.GetEnvironmentVariable("ESC_AGENT_HTTPS_REDIRECT") != "1")
+            throw new InvalidOperationException("HTTPS redirect is not enabled on this Agent.");
         ApplyRedirects(configuration, siteName, rules.Where(r => r.Kind == "redirect").ToArray());
+        ApplyHttpsRedirect(configuration, siteName, forceHttps);
         ApplyErrors(configuration, siteName, contentRoot, rules.Where(r => r.Kind == "errorPage").ToArray());
         manager.CommitChanges();
 
         using var verify = new ServerManager();
         var verifyConfig = verify.GetApplicationHostConfiguration();
         VerifyRedirects(verifyConfig, siteName, rules.Where(r => r.Kind == "redirect").ToArray());
+        VerifyHttpsRedirect(verifyConfig, siteName, forceHttps);
         VerifyErrors(verifyConfig, siteName, rules.Where(r => r.Kind == "errorPage").ToArray());
     }
 
@@ -61,6 +68,48 @@ internal static class IisWebRulesAction
             action["redirectType"] = rule.StatusCode switch { 301 => "Permanent", 302 => "Found", _ => "Temporary" };
             collection.Add(item);
         }
+    }
+
+    internal const string HttpsRuleName = "ESC-HttpsRedirect";
+
+    // One rule at the top of the site's rewrite rules: plain-HTTP requests get a permanent redirect to the same host and path over HTTPS.
+    // The ACME HTTP-01 challenge path is excluded so certificate renewal keeps working.
+    private static void ApplyHttpsRedirect(Configuration configuration, string siteName, bool enabled)
+    {
+        Microsoft.Web.Administration.ConfigurationSection section;
+        try { section = configuration.GetSection("system.webServer/rewrite/rules", siteName); }
+        catch (Exception ex) { throw new InvalidOperationException("IIS URL Rewrite module is unavailable.", ex); }
+        var collection = section.GetCollection();
+        for (var i = collection.Count - 1; i >= 0; i--)
+            if (string.Equals(collection[i]["name"] as string, HttpsRuleName, StringComparison.Ordinal)) collection.RemoveAt(i);
+        if (!enabled) return;
+        var item = collection.CreateElement("rule");
+        item["name"] = HttpsRuleName;
+        item["stopProcessing"] = true;
+        item.GetChildElement("match")["url"] = "(.*)";
+        var conditions = item.GetChildElement("conditions");
+        var list = conditions.GetCollection();
+        var https = list.CreateElement("add");
+        https["input"] = "{HTTPS}";
+        https["pattern"] = "^OFF$";
+        list.Add(https);
+        var acme = list.CreateElement("add");
+        acme["input"] = "{REQUEST_URI}";
+        acme["pattern"] = "^/\\.well-known/acme-challenge/";
+        acme["negate"] = true;
+        list.Add(acme);
+        var action = item.GetChildElement("action");
+        action["type"] = "Redirect";
+        action["url"] = "https://{HTTP_HOST}/{R:1}";
+        action["redirectType"] = "Permanent";
+        collection.AddAt(0, item);
+    }
+
+    private static void VerifyHttpsRedirect(Configuration configuration, string siteName, bool enabled)
+    {
+        var present = configuration.GetSection("system.webServer/rewrite/rules", siteName).GetCollection().Cast<ConfigurationElement>()
+            .Any(x => string.Equals(x["name"] as string, HttpsRuleName, StringComparison.Ordinal));
+        if (present != enabled) throw new InvalidOperationException("HTTPS redirect verification failed.");
     }
 
     private static void ApplyErrors(Configuration configuration, string siteName, string contentRoot, IReadOnlyList<Rule> rules)

@@ -23,6 +23,7 @@ builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddFixedWindowLimiter("password-reset", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("local-login", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
+    options.AddFixedWindowLimiter("dns-check", limiter => { limiter.PermitLimit = 30; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("login-as", limiter => { limiter.PermitLimit = 20; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("device-resume", limiter => { limiter.PermitLimit = 30; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("partner-api", limiter => { limiter.PermitLimit = 120; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
@@ -31,6 +32,8 @@ var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
 var productionAgentMtls = config["ESC_PANEL_PRODUCTION_AGENT_MTLS"] == "1";
 var productionAgentExecution = config["ESC_PANEL_PRODUCTION_AGENT_EXECUTION"] == "1";
+// Backup management slice (delete, pre-restore safety snapshot, subscription backup, admin overview, global schedule). OFF unless =1; see docs/backup-management.md.
+var backupManage = config["ESC_PANEL_BACKUP_MANAGE"] == "1";
 var signInHost = config["ESC_PANEL_SIGNIN_HTTPS_HOST"];
 var productionSignIn = !string.IsNullOrEmpty(signInHost);
 var productionAdmin = config["ESC_PANEL_PRODUCTION_ADMIN"] == "1";
@@ -414,6 +417,26 @@ if (memberWebhookKey is { } memberKeyToClear) app.Lifetime.ApplicationStopped.Re
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
 var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
 var publicHealthHost = config["ESC_PANEL_PUBLIC_HEALTH_HOST"];
+// Optional administrator IP allowlist. Off unless ESC_PANEL_ADMIN_IP_ALLOWLIST is set. Env-only on purpose: a wrong value is fixed by
+// editing the environment and restarting, never locked in through the web UI. An invalid value stops startup rather than guessing.
+if (!AdminIpAllowlist.TryParse(config["ESC_PANEL_ADMIN_IP_ALLOWLIST"], out var adminIpAllowlist))
+    throw new InvalidOperationException("ESC_PANEL_ADMIN_IP_ALLOWLIST contains an invalid address or range.");
+// Behind a local reverse proxy the socket peer is loopback; only then, and only when asked for, the last X-Forwarded-For hop is used.
+var adminIpTrustForwarded = config["ESC_PANEL_ADMIN_IP_TRUST_FORWARDED"] == "1";
+if (adminIpAllowlist is not null)
+{
+    app.Use(async (context, next) =>
+    {
+        if (!AdminIpAllowlist.IsAdminPath(context.Request.Path.Value) || (productionAgentMtls && context.Connection.LocalPort == 18576)) { await next(); return; }
+        var client = context.Connection.RemoteIpAddress;
+        if (adminIpTrustForwarded && client is not null && IPAddress.IsLoopback(client) &&
+            context.Request.Headers["X-Forwarded-For"].ToString().Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).LastOrDefault() is { } hop &&
+            IPAddress.TryParse(hop, out var forwarded)) client = forwarded;
+        if (adminIpAllowlist.Allows(client)) { await next(); return; }
+        try { await LogDecision("anonymous", "admin.ip-allowlist", "denied", context.RequestAborted); } catch { /* denial must not depend on the audit store */ }
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+    });
+}
 app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
@@ -924,6 +947,17 @@ if (accountAuthentication)
         if (!request.Confirm) return Results.BadRequest(new { code = "restore_confirmation_required" });
         try
         {
+            if (backupManage && request.SafetySnapshot)
+            {
+                var safe = await backups!.RequestRestoreWithSafetyAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+                return safe.Result switch
+                {
+                    AccountStateResult.Success => (IResult)Results.Json(new { operationId = safe.OperationId, safetyBackupId = safe.SafetyBackupId }, statusCode: StatusCodes.Status202Accepted),
+                    AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                    AccountStateResult.NotFound => Results.NotFound(),
+                    _ => Results.Conflict()
+                };
+            }
             var result = await backups!.RequestRestoreAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
             return result.Result switch
             {
@@ -933,6 +967,58 @@ if (accountAuthentication)
                 _ => Results.Conflict()
             };
         }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/backup/features", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        return session is null ? Results.Unauthorized() : Results.Ok(new { manage = backupManage });
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/delete", async (string tenantId, Guid siteId, Guid backupId, BackupDeleteRequest request, HttpContext context, CancellationToken token) =>
+    {
+        if (!backupManage) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!request.Confirm) return Results.BadRequest(new { code = "delete_confirmation_required" });
+        try { return ServerStateResponse(await backups!.RequestDeleteAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token)); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/subscriptions/{subscriptionId:guid}/backups", async (string tenantId, Guid subscriptionId, BackupCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        if (!backupManage) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backups!.RequestSubscriptionBackupAsync(session.AccountId, session.SessionId, tenantId, subscriptionId, request.Scope, request.RetentionDays, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Json(result, statusCode: StatusCodes.Status202Accepted);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/backups/overview", async (string? tenantId, string? state, int? limit, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backupAutomation!.GetOverviewAsync(session.AccountId, session.SessionId, string.IsNullOrWhiteSpace(tenantId) ? null : tenantId, string.IsNullOrWhiteSpace(state) ? null : state, limit ?? 50, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/backup-schedule", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await backupAutomation!.GetGlobalScheduleAsync(session.AccountId, session.SessionId, token);
+        return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(new { schedule = result, manage = backupManage });
+    });
+    app.MapPut("/api/v1/admin/backup-schedule", async (BackupScheduleRequest request, HttpContext context, CancellationToken token) =>
+    {
+        if (!backupManage) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try { return ServerStateResponse(await backupAutomation!.SetGlobalScheduleAsync(session.AccountId, session.SessionId, request.Scope, request.Cadence, request.DayOfWeek, request.TimeUtc, request.RetentionDays, request.Enabled, token)); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-engines", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
@@ -1325,6 +1411,57 @@ if (accountAuthentication)
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    // HTTPS redirect (one reserved rule in the web-rule pipeline). Enabling is OFF unless ESC_PANEL_HTTPS_REDIRECT=1 and the Agent has
+    // ESC_AGENT_HTTPS_REDIRECT=1. Disabling is always allowed. Enabling also needs an issued, unexpired certificate for the site.
+    var httpsRedirectEnabled = config["ESC_PANEL_HTTPS_REDIRECT"] == "1";
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/https-redirect", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var on = await siteServices!.GetHttpsRedirectAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return on is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(new { enabled = on, available = httpsRedirectEnabled });
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/https-redirect", async (string tenantId, Guid siteId, AutomaticSslRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        if (request.Enabled && !httpsRedirectEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            return await siteServices!.SetHttpsRedirectAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Enabled, token) switch
+            {
+                AccountStateResult.Success => Results.Ok(new { enabled = request.Enabled }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/ssl-overview", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var rows = await tenantAdmin!.ListSslOverviewAsync(session.AccountId, session.SessionId, token);
+        if (rows is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var now = DateTime.UtcNow;
+        var items = rows.Select(r =>
+        {
+            var status = SslHealth.Classify(r.NotAfterUtc, r.RenewBeforeDays, r.LastState, r.LastError, now);
+            return new { r.SiteId, r.TenantId, r.CustomerName, r.Hostname, r.ServerId, autoRenew = r.Mode == "automatic", r.RenewBeforeDays, r.NotAfterUtc,
+                daysLeft = SslHealth.DaysLeft(r.NotAfterUtc, now), status, r.LastError, r.HttpsRedirect };
+        }).OrderBy(i => SslHealth.Severity(i.status)).ThenBy(i => i.daysLeft ?? int.MaxValue).ThenBy(i => i.Hostname).ToList();
+        return Results.Ok(new { generatedUtc = now, items,
+            counts = items.GroupBy(i => i.status).ToDictionary(g => g.Key, g => g.Count()) });
     });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/runtimes", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
@@ -1963,6 +2100,33 @@ if (accountAuthentication)
         return Results.Ok(new{controlEnabled=config["ESC_PANEL_SERVICE_CONTROL"]=="1",services=ServerServiceCatalog.All.Select(x=>new{name=x.Name,display=x.Display,start=x.AllowStart,stop=x.AllowStop,restart=x.AllowRestart})});
     });
     // Read-only view of how alert notifications are configured (environment settings). No secrets are returned.
+    app.MapGet("/api/v1/admin/ip-allowlist", async (HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token) is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        context.Response.Headers.CacheControl="no-store";
+        return Results.Ok(new{enabled=adminIpAllowlist is not null,entries=adminIpAllowlist?.Count??0,trustForwarded=adminIpTrustForwarded});
+    });
+    // Read-only DNS diagnostics: resolves A/AAAA of a hostname with a short timeout. Admin only, rate limited, never writes DNS.
+    app.MapGet("/api/v1/admin/dns-check", async (string? host, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token) is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        context.Response.Headers.CacheControl="no-store";
+        host=host?.Trim().ToLowerInvariant();
+        if(!DnsCheck.IsValidHostname(host))return Results.BadRequest();
+        var expected=DnsCheck.ParseExpected(config["ESC_PANEL_DNS_EXPECTED_IPS"]);
+        IPAddress[] found;
+        using(var timeout=CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(4));
+            try{found=await Dns.GetHostAddressesAsync(host!,timeout.Token);}
+            catch(System.Net.Sockets.SocketException){found=Array.Empty<IPAddress>();}
+            catch(OperationCanceledException) when(!token.IsCancellationRequested){found=Array.Empty<IPAddress>();}
+        }
+        var addresses=found.Select(x=>x.IsIPv4MappedToIPv6?x.MapToIPv4():x).Distinct().Take(16).ToList();
+        return Results.Ok(new{host,status=DnsCheck.Evaluate(addresses,expected),addresses=addresses.Select(x=>x.ToString()),expected=expected.Select(x=>x.ToString())});
+    }).RequireRateLimiting("dns-check");
     app.MapGet("/api/v1/admin/server-notifications", async (HttpContext context,CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
@@ -3105,7 +3269,8 @@ public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confir
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
 public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);
-public record BackupRestoreRequest(bool Confirm);
+public record BackupRestoreRequest(bool Confirm, bool SafetySnapshot = true);
+public record BackupDeleteRequest(bool Confirm);
 public record BackupCreateRequest(string? Scope, int RetentionDays);
 public record DatabaseCreateRequest(string? Engine, int QuotaMb);
 public record WebLogRequest(string? Name, string? Range);

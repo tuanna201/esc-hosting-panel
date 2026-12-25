@@ -244,6 +244,62 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         return (AccountStateResult.Success, id);
     }
 
+    // HTTPS redirect is one reserved rule row (kind httpsRedirect) in the existing rule pipeline: no new table.
+    public async Task<bool?> GetHttpsRedirectAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM website_http_rules WHERE site_id=@site AND rule_kind='httpsRedirect' AND enabled=1)";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        var on = Convert.ToInt64(await cmd.ExecuteScalarAsync(token)) == 1;
+        await tx.CommitAsync(token);
+        return on;
+    }
+
+    // Enabling needs a certificate that was really issued and is still valid; otherwise visitors would be sent to a broken HTTPS site.
+    public async Task<AccountStateResult> SetHttpsRedirectAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, bool enabled, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
+        if (auth.Result != AccountStateResult.Success) return auth.Result;
+        if (enabled)
+        {
+            await using var check = conn.CreateCommand();
+            check.Transaction = tx;
+            check.CommandText = "SELECT EXISTS (SELECT 1 FROM website_ssl_orders WHERE site_id=@site AND state='issued' AND not_after_utc>UTC_TIMESTAMP(6))";
+            check.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            if (Convert.ToInt64(await check.ExecuteScalarAsync(token)) != 1) return AccountStateResult.Conflict;
+        }
+        await using var update = conn.CreateCommand();
+        update.Transaction = tx;
+        update.CommandText = "UPDATE website_http_rules SET enabled=@enabled,updated_utc=UTC_TIMESTAMP(6) WHERE site_id=@site AND rule_kind='httpsRedirect'";
+        update.Parameters.AddWithValue("@enabled", enabled);
+        update.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        var changed = await update.ExecuteNonQueryAsync(token);
+        if (changed == 0 && enabled)
+        {
+            await using var insert = conn.CreateCommand();
+            insert.Transaction = tx;
+            insert.CommandText = "INSERT INTO website_http_rules (rule_id,site_id,rule_kind,source_path,target_value,status_code,enabled,created_utc,updated_utc) VALUES (@id,@site,'httpsRedirect','/','https',301,1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+            insert.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("D"));
+            insert.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await insert.ExecuteNonQueryAsync(token);
+        }
+        else if (changed == 0) { await tx.CommitAsync(token); return AccountStateResult.Success; }
+        if (!await QueueSiteSyncAsync(conn, tx, accountId, siteId, "applyWebRules", token)) return AccountStateResult.Conflict;
+        await AuditAsync(conn, tx, accountId, enabled ? "website.https-redirect.enable" : "website.https-redirect.disable", siteId.ToString("D"), siteId, token);
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
+    }
+
     public async Task<IReadOnlyList<HttpRuleSummary>?> ListHttpRulesAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
     {
         await using var conn = MariaDbConnections.Create(connectionString);
