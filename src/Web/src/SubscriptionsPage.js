@@ -44,7 +44,7 @@ export default {
   const sites = ref([]), sitesBusy = ref(false), sitesError = ref('');
   const planOpen = ref(false), planStep = ref('form'), planChoice = ref(''), planBusy = ref(false);
   const planError = ref(''), planResults = ref([]), planList = ref([]);
-  const ownerOpen = ref(false), ownerChoice = ref(''), ownerSearch = ref(''), ownerBusy = ref(false), ownerError = ref(''), ownerList = ref([]);
+  const ownerOpen = ref(false), ownerChoice = ref(''), ownerSearch = ref(''), ownerBusy = ref(false), ownerError = ref(''), ownerList = ref([]), ownerEnabled = ref(false), ownerResults = ref([]);
   const removeOpen = ref(false), removeConfirm = ref(false), removeBusy = ref(false), removeError = ref(''), removeSites = ref({});
   const removeResults = ref([]);
   const scope = new AbortController();
@@ -184,9 +184,22 @@ export default {
   async function openOwnerDialog() {
    if (!hasSelection.value||ownerBusy.value) return;
    ownerOpen.value=true; ownerChoice.value=''; ownerSearch.value=''; ownerError.value=''; ownerBusy.value=true;
-   try { ownerList.value=await request('/api/v1/admin/tenants'); }
+   ownerResults.value=[]; ownerEnabled.value=false;
+   try { ownerEnabled.value=(await request('/api/v1/admin/subscriptions/owner-change')).enabled===true; ownerList.value=await request('/api/v1/admin/tenants'); }
    catch(e) { if (!scope.signal.aborted) ownerError.value=explain(e,props.lang); }
    finally { ownerBusy.value=false; }
+  }
+  async function applyOwner() {
+   if (!ownerEnabled.value||!ownerChoice.value||ownerBusy.value||ownerResults.value.length) return;
+   ownerBusy.value=true; ownerError.value=''; ownerResults.value=[];
+   for (const row of selectedRows.value) {
+    try {
+     await request('/api/v1/admin/subscriptions/'+encodeURIComponent(row.subscriptionId)+'/change-owner',{method:'POST',body:{tenantId:ownerChoice.value,confirm:true}});
+     ownerResults.value.push({id:row.subscriptionId,name:row.displayName,ok:true});
+    } catch(e) { if (scope.signal.aborted) return; ownerResults.value.push({id:row.subscriptionId,name:row.displayName,ok:false,code:explain(e,props.lang)}); }
+   }
+   ownerBusy.value=false;
+   await load();
   }
   const ownerOptions = computed(() => {
    const q=ownerSearch.value.trim().toLocaleLowerCase();
@@ -339,7 +352,7 @@ export default {
    externalSource,externalId,method,customize,domainName,selected,detail,tab,sites,sitesBusy,sitesError,siteTools,pendingTabs,allSelected,selectedRows,toggleAll,openDetail,closeDetail,detailStatus,stateLabel,t,state,date,effectiveStatus,statuses,load,browse,move,openForm,create,chooseStatus,changeStatus,statusMenu,statusResults,closeStatusDialog,
    planOpen,planStep,planChoice,planBusy,planError,planResults,planList,newPlan,hasSelection,applicable,rowName,removalText,outcomeText,violationText,openPlanDialog,closePlanDialog,reviewPlan,applyPlan,
    removeOpen,removeConfirm,removeBusy,removeError,removeSites,removeResults,canRemove,removeSubscriptions,openRemoveDialog,closeRemoveDialog,
-   ownerOpen,ownerChoice,ownerSearch,ownerBusy,ownerError,ownerOptions,openOwnerDialog};
+   ownerOpen,ownerChoice,ownerSearch,ownerBusy,ownerError,ownerOptions,openOwnerDialog,ownerEnabled,ownerResults,applyOwner};
  },
 template:`<section class="customer-page subscriptions-page">
   <template v-if="!detail">
@@ -426,9 +439,10 @@ template:`<section class="customer-page subscriptions-page">
    <p>{{t('Tổng cộng','Total')}} {{selectedRows.length}} {{t('mục','items')}}</p>
    <div class="table-wrap"><table><thead><tr><th>{{t('Thuê bao','Subscription')}}</th><th>{{t('Chủ sở hữu hiện tại','Current owner')}}</th><th>{{t('Địa chỉ IP hiện tại','Current IP address')}}</th><th>{{t('Địa chỉ IP mới','New IP address')}}</th></tr></thead>
     <tbody><tr v-for="r in selectedRows" :key="r.subscriptionId"><td>{{r.displayName}}</td><td>{{r.customerName||r.tenantId}}</td><td>—</td><td>—</td></tr></tbody></table></div>
-   <p data-role="owner-note">{{t('Chưa thể chỉ định lại: website, tập tin, CSDL, FTP và bản sao lưu của thuê bao đang gắn với khách hàng hiện tại (thư mục và quyền NTFS theo khách hàng), nên việc chuyển chủ cần một quy trình di chuyển riêng. Chưa có API an toàn.','Reassignment is not available yet: the websites, files, databases, FTP and backups are bound to the current customer (per-customer folders and NTFS permissions), so moving owner needs a dedicated migration flow. There is no safe API yet.')}}</p>
+   <p data-role="owner-note">{{ownerEnabled?t('Chỉ đổi chủ sở hữu trong danh mục: tệp, IIS, FTP, CSDL và bản sao lưu gắn với mã thuê bao nên không bị di chuyển. Bị từ chối nếu thuê bao đang có tác vụ, đang gỡ bỏ, dùng bố cục lưu trữ cũ, trùng tên website hoặc khách hàng mới chưa được gán máy chủ.','Changes the owner in the catalog only: files, IIS, FTP, databases and backups are keyed by subscription id and are not moved. Refused while the subscription has active work, is being removed, uses the legacy storage layout, has a website name clash, or the new owner is not assigned to its server.'):t('Tính năng đổi chủ đang tắt (ESC_PANEL_SUBSCRIPTION_OWNER_CHANGE). Xem docs/subscription-owner-change.md.','Owner change is switched off (ESC_PANEL_SUBSCRIPTION_OWNER_CHANGE). See docs/subscription-owner-change.md.')}}</p>
+   <ul v-if="ownerResults.length" data-role="owner-results"><li v-for="r in ownerResults" :key="r.id">{{r.name}}: {{r.ok?t('Đã đổi chủ','Owner changed'):r.code}}</li></ul>
    <p v-if="ownerError" role="alert">{{ownerError}}</p>
-   <div class="actions"><button type="button" disabled :title="t('Chưa hỗ trợ','Not supported yet')">{{t('Chỉ định lại','Reassign')}}</button>
+   <div class="actions"><button type="button" data-action="confirm-owner" :disabled="!ownerEnabled||!ownerChoice||ownerBusy||ownerResults.length>0" @click="applyOwner">{{t('Chỉ định lại','Reassign')}}</button>
     <button type="button" class="language" @click="ownerOpen=false">{{t('Hủy','Cancel')}}</button></div>
   </form></div>
   <div v-if="formOpen" class="plesk-drawer-backdrop" @click.self="!saving&&(formOpen=false)">

@@ -87,6 +87,7 @@ MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
 MariaDbSubscriptionRemovalStore? subscriptionRemovals = null;
+MariaDbSubscriptionOwnerStore? subscriptionOwners = null;
 MariaDbSubscriptionPurgeStore? subscriptionPurge = null;
 MariaDbWebsiteUsageStore? websiteUsage = null;
 MariaDbMemberIntegrationStore? memberIntegration = null;
@@ -269,6 +270,8 @@ if (accountAuthentication)
     // Irreversible deletion of customer data stays OFF unless ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1 (see docs/subscription-removal.md).
     var subscriptionDataDeletion = config["ESC_PANEL_SUBSCRIPTION_DATA_DELETION"] == "1";
     subscriptionRemovals = new MariaDbSubscriptionRemovalStore(db, subscriptionDataDeletion);
+    // Catalog-only owner change; OFF unless ESC_PANEL_SUBSCRIPTION_OWNER_CHANGE=1 (see docs/subscription-owner-change.md).
+    subscriptionOwners = new MariaDbSubscriptionOwnerStore(db, config["ESC_PANEL_SUBSCRIPTION_OWNER_CHANGE"] == "1");
     subscriptionPurge = subscriptionDataDeletion ? new MariaDbSubscriptionPurgeStore(db) : null;
     if (config["ESC_PANEL_SUBSCRIPTION_REMOVAL"] != "0")
     {
@@ -1772,6 +1775,30 @@ if (accountAuthentication)
         }
         catch(ArgumentException){return Results.BadRequest();}
     });
+    app.MapGet("/api/v1/admin/subscriptions/owner-change", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        return Results.Ok(new{enabled=subscriptionOwners!.Enabled});
+    });
+    app.MapPost("/api/v1/admin/subscriptions/{subscriptionId:guid}/change-owner", async (Guid subscriptionId, SubscriptionOwnerRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(request.Confirm!=true)return Results.BadRequest();
+        try
+        {
+            context.Response.Headers.CacheControl="no-store";
+            var result=await subscriptionOwners!.ChangeOwnerAsync(session.AccountId,session.SessionId,subscriptionId,request.TenantId,token);
+            if(result is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return result.Outcome switch
+            {
+                "changed"=>Results.Ok(result),
+                "notFound" or "tenantNotFound"=>Results.NotFound(new{code=result.Outcome}),
+                _=>Results.Conflict(new{code="owner_change_"+result.Outcome})
+            };
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapPost("/api/v1/admin/subscriptions/change-plan", async (SubscriptionPlanChangeRequest request, HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
@@ -2854,6 +2881,7 @@ public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,boo
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
 public record ResellerPlanRequest(Guid? PlanId);
+public record SubscriptionOwnerRequest(string? TenantId, bool? Confirm);
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);

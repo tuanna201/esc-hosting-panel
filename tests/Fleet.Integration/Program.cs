@@ -187,6 +187,19 @@ VALUES(@p,@code,'Reseller cap',1,10,10,10,10,10,1000,1000,1000,7,0,0,UTC_TIMESTA
     Assert((await queue.EnqueueWebsiteAsync(secondCapped,admin,session)).JobId!=firstCapped.JobId,"Removed website still counted against the reseller plan.");
     Console.WriteLine("PASS reseller plan caps live websites across its customers, retries stay idempotent");
 }
+{
+    var ownerOn=new MariaDbSubscriptionOwnerStore(db,true);var ownerOff=new MariaDbSubscriptionOwnerStore(db,false);
+    var moving=cappedRequest.SubscriptionId!.Value;
+    Assert((await ownerOff.ChangeOwnerAsync(admin,session,moving,otherTenant))!.Outcome=="disabled","Owner change ran while switched off.");
+    Assert(await ownerOn.ChangeOwnerAsync(customer,customerSession,moving,otherTenant) is null,"Customer changed an owner.");
+    Assert((await ownerOn.ChangeOwnerAsync(admin,session,moving,resellerTenant))!.Outcome=="sameOwner","Same owner accepted.");
+    Assert((await ownerOn.ChangeOwnerAsync(admin,session,moving,"missing-"+Guid.NewGuid().ToString("N")))!.Outcome=="tenantNotFound","Unknown tenant accepted.");
+    Assert((await ownerOn.ChangeOwnerAsync(admin,session,moving,otherTenant))!.Outcome=="busy","Owner changed while the creation job was still queued.");
+    await Sql("UPDATE provisioning_jobs SET state='succeeded' WHERE job_id=@j",("@j",firstCapped.JobId.ToString("D")));
+    Assert((await ownerOn.ChangeOwnerAsync(admin,session,moving,otherTenant))!.Outcome=="changed","Owner change failed.");
+    Assert((await new MariaDbWebsiteStore(db).ListAsync(admin,session,otherTenant))!.Any(w=>w.SiteId==firstCapped.JobId),"Website and its job did not follow the new owner.");
+    Console.WriteLine("PASS subscription owner change: default-off, admin only, busy guard, website and job follow");
+}
 var automation=new MariaDbBackupAutomationStore(db);
 Assert((await automation.GetStorageAsync(admin,session,ids[1]))?.Provider=="local","Default storage read failed.");
 Assert(await automation.SetStorageAsync(admin,session,ids[1],"s3","https://s3.example.invalid","test-region","fleet-bucket","fleet",true)==AccountStateResult.Success,"Storage configuration failed.");
