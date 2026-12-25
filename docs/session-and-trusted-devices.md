@@ -11,6 +11,19 @@
   banner with **Stay signed in** two minutes before the end, and signs out with a visible "session expired" message
   at expiry or on any 401. Production returns 401 (not 403) for a dead session on admin/tenant routes.
 
+## Page reload (phones, pull-to-refresh)
+
+- The access token of a normal sign-in is kept in `sessionStorage` (this tab only, gone when the tab is closed; never
+  `localStorage`). On load the app asks the server (`session/extend`, then `auth/me`) and only then shows the user as
+  signed in, so idle timeout, hard maximum, revocation and disabled accounts still apply. A rejected token is deleted and
+  the sign-in form shows the "session expired" message; a network failure keeps it for the next reload.
+- Login-as (impersonation) tokens are never stored: a reload returns to the administrator session, and the impersonation
+  session ends by itself at its own limit.
+- Sign-out and any 401 delete the stored token. Closing the tab ends the browser-side session; a remembered device is
+  still what keeps users signed in across tabs and browser restarts.
+- No server or environment change is needed. Regression tests: `tests/session-store.test.js` and, in a browser (desktop,
+  Android and iPhone profiles), `node tests/session-reload.cjs` after `npm run build`.
+
 ## Remember this device
 
 - At sign-in (password + authenticator code, not a recovery code) the user can tick **Remember this device**.
