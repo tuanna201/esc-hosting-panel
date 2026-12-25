@@ -24,6 +24,7 @@ MariaDbPrincipalStore? principals = null;
 MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
+MariaDbCustomerStore? customerStore = null;
 SessionTokenService? tokens = null;
 if (experimentalAuth)
 {
@@ -39,6 +40,7 @@ if (experimentalAuth)
     audit = new MariaDbAuditStore(db);
     telemetry = new MariaDbTelemetryStore(db);
     jobs = new MariaDbJobQueue(db);
+    customerStore = new MariaDbCustomerStore(db);
 }
 var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
 MariaDbAgentStore? agents = null;
@@ -162,6 +164,46 @@ if (experimentalAuth)
             return result is null ? Results.NotFound() : Results.Ok(result);
         } catch (ArgumentException) { return Results.BadRequest(); }
     });
+    async Task<AccessPrincipal?> AdminOnly(HttpContext context, string action, CancellationToken token)
+    {
+        var authorization = context.Request.Headers.Authorization.ToString();
+        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        if (id is null) { await LogDecision("anonymous", action, "denied", token); context.Items["status"] = 401; return null; }
+        var principal = await principals!.LoadAsync(id.Value, token);
+        if (principal is null) { await LogDecision(id.Value.ToString("D"), action, "denied", token); context.Items["status"] = 401; return null; }
+        if (principal.Role != PanelRole.Admin) { await LogDecision(principal.SubjectId, action, "denied", token); context.Items["status"] = 403; return null; }
+        return principal;
+    }
+    IResult Denied(HttpContext context) => Results.StatusCode((int)(context.Items["status"] ?? 401));
+    app.MapGet("/api/v1/customers", async (HttpContext context, CancellationToken token) =>
+    {
+        var admin = await AdminOnly(context, "customers.read", token); if (admin is null) return Denied(context);
+        return Results.Ok((await customerStore!.ListAsync(token)).Select(c => new { tenantId = c.TenantId, contactName = c.ContactName, email = c.Email, username = c.Username, status = c.Status, createdUtc = c.CreatedUtc }));
+    });
+    app.MapPost("/api/v1/customers", async (CustomerCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var admin = await AdminOnly(context, "customer.create", token); if (admin is null) return Denied(context);
+        try { await customerStore!.CreateAsync(request.ContactName ?? "", request.Email ?? "", request.Username ?? "", request.Password ?? "", admin.SubjectId, token); return Results.Created("/api/v1/customers/" + request.Username, new { tenantId = request.Username }); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (MySqlException e) when (e.ErrorCode == MySqlErrorCode.DuplicateKeyEntry) { return Results.Conflict(); }
+    });
+    app.MapPut("/api/v1/customers/{tenantId}", async (string tenantId, CustomerContactRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var admin = await AdminOnly(context, "customer.update", token); if (admin is null) return Denied(context);
+        try { return await customerStore!.UpdateContactAsync(tenantId, request.ContactName ?? "", request.Email ?? "", admin.SubjectId, token) ? Results.NoContent() : Results.NotFound(); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/customers/{tenantId}/status", async (string tenantId, CustomerStatusRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var admin = await AdminOnly(context, "customer.status", token); if (admin is null) return Denied(context);
+        try { return await customerStore!.SetStatusAsync(tenantId, request.Status ?? "", admin.SubjectId, token) ? Results.NoContent() : Results.NotFound(); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/customers/{tenantId}", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var admin = await AdminOnly(context, "customer.remove", token); if (admin is null) return Denied(context);
+        return await customerStore!.RemoveAsync(tenantId, admin.SubjectId, token) ? Results.NoContent() : Results.NotFound();
+    });
     app.MapGet("/api/v1/auth/me", async (HttpContext context, CancellationToken token) =>
     {
         var authorization = context.Request.Headers.Authorization.ToString();
@@ -216,6 +258,9 @@ public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 serv
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
+public record CustomerCreateRequest(string? ContactName, string? Email, string? Username, string? Password);
+public record CustomerContactRequest(string? ContactName, string? Email);
+public record CustomerStatusRequest(string? Status);
 public record LoginRequest(string? Username, string? Password);
 public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port);
 public partial class Program;
