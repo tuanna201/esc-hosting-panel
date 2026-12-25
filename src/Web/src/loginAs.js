@@ -135,5 +135,5 @@ export const LoginAsBanner = {
     return { left, bannerText, emit };
   },
   template: `<div class="login-as-banner" role="status" data-role="login-as-banner"><span>{{bannerText(info,lang)}}<strong v-if="left"> {{lang==='vi'?'Còn':'Left'}} {{left}}</strong></span>
-  <button type="button" data-action="exit-login-as" @click="emit('exit')">{{lang==='vi'?'Thoát':'Exit'}}</button></div>`
+  <button type="button" data-action="exit-login-as" @click="emit('exit')">{{lang==='vi'?'Thoát':'Exit'}}<span class="login-as-back"> · {{lang==='vi'?'Trở lại quản trị viên':'Back to administrator'}}</span></button></div>`
 };

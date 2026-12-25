@@ -379,3 +379,5 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .plesk-conn { margin:0 16px; display:grid; grid-template-columns:120px 1fr; gap:4px; }
 .subscription-filters .advanced-filters { flex-basis:100%; }
 .subscription-filters .advanced-filters label { display:inline-block; margin:6px 12px 6px 0; }
+
+.web-log-text { max-height:480px; overflow:auto; white-space:pre; font-size:12px; line-height:1.45; padding:10px; background:#f6f8fa; border:1px solid #d0d7de; border-radius:3px; }

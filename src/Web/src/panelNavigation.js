@@ -64,7 +64,7 @@ export function helpText(page,lang) {
     recovery:['Kiểm tra tác vụ cần xử lý trước khi cách ly; không tự chạy lại.','Review affected jobs before quarantine; do not replay automatically.'],
     plans:['Đối chiếu quota và quyền gói trước khi lưu hoặc thay đổi giá.','Review quotas and plan permissions before saving.'],
     tools:['Chỉ tạo API key theo quyền tối thiểu; không dùng key quản trị trong AI chat.','Create least-privilege API keys; never paste administrative keys into AI chat.'],
-    stats:['Xem mức dùng đĩa, lưu lượng và số lượng tài nguyên của gói; nhật ký truy cập sẽ có khi Agent hỗ trợ.','Review disk, traffic and resource counts of the plan; access logs arrive once the Agent supports them.'],
+    stats:['Xem mức dùng đĩa, lưu lượng và số lượng tài nguyên của gói; tab Nhật ký cho đọc log truy cập IIS của từng website (chỉ đọc).','Review disk, traffic and resource counts of the plan; the Logs tab reads the IIS access logs of each website (read-only).'],
     account:['Quản lý phiên và bảo mật tài khoản; lưu mã khôi phục an toàn.','Manage sessions and account security; store recovery codes securely.']
   };
   return (tips[page]||tips.home)[lang==='vi'?0:1];
