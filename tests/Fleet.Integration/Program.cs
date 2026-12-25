@@ -349,4 +349,5 @@ var afterPolicy=(await alerts.ListAsync(admin,session))!.Single(a=>a.ServerId==i
 Assert(!afterPolicy.ReasonCodes.Contains("ssl-expiry-record")&&!afterPolicy.ReasonCodes.Contains("backup-overdue")&&afterPolicy.ReasonCodes.Contains("backup-failed"),"Recovered expiry or disabled schedule still alerted.");
 Console.WriteLine("PASS site alert inventory, policy windows and new-reason notification");
 await SessionDeviceSmoke.RunAsync(db,accounts,admin,session);
+await CustomerOwnershipSmoke.RunAsync(db,accounts,admin,session);
 return 0;

@@ -27,12 +27,26 @@ export async function applyCustomerStatus(plan,send) {
 // Removing a customer deletes IIS sites, databases, files and backups. There is no safe API for that
 // (it needs a backup first and an audit trail), so the confirmation dialog stays a preview.
 export const customerRemoveSupported=false;
-// Moving a customer to a reseller changes tenant membership, which revokes the affected accounts'
-// sessions and is not atomic across the old and new reseller. Converting a customer to a reseller
-// clears its tenant assignments. Neither is exposed from this list yet.
-export const customerMoveSupported=false;
-export const customerConvertSupported=false;
+// Move and convert are single admin-only transactions on the server (see MariaDbTenantAdminStore):
+// POST /api/v1/admin/customers/move and /api/v1/admin/customers/convert-to-reseller. Either every
+// selected customer changes or none do. Only the "custom" plan exists.
+export const customerMoveSupported=true;
+export const customerConvertSupported=true;
 // Impersonation needs a dedicated, audited, time-boxed design.
 export const customerImpersonateSupported=false;
 
 export function customerProvider(row,adminLabel) { return row&&row.resellerNames?row.resellerNames:adminLabel; }
+
+export function moveRequest(rows,owner) {
+  return {url:'/api/v1/admin/customers/move',body:{accountIds:rows.map(r=>r.accountId),ownerId:owner,plan:'custom'}};
+}
+export function convertRequest(rows) {
+  return {url:'/api/v1/admin/customers/convert-to-reseller',body:{accountIds:rows.map(r=>r.accountId),plan:'custom'}};
+}
+// Human message for a failed ownership change; 409 means the server refused to break tenant isolation.
+export function ownershipError(status,vi) {
+  if(status===409) return vi?'Không thể thực hiện: khách hàng không có tenant, dùng chung tenant với khách hàng khác chưa được chọn, hoặc chủ sở hữu không hợp lệ. Không có thay đổi nào được lưu.':'Cannot proceed: a customer has no tenant, shares a tenant with an unselected customer, or the owner is invalid. Nothing was changed.';
+  if(status===403) return vi?'Bạn không có quyền.':'Not allowed.';
+  if(status===404) return vi?'Không tìm thấy khách hàng hoặc chủ sở hữu.':'Customer or owner not found.';
+  return vi?'Không thực hiện được yêu cầu.':'The request failed.';
+}
