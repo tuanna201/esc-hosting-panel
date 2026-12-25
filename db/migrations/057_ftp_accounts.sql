@@ -14,3 +14,8 @@ ALTER TABLE website_transfer_access
 
 -- Accounts that were already enabled keep the password they were given.
 UPDATE website_transfer_access SET password_issued_utc=updated_utc WHERE protocol='ftp' AND enabled=1;
+
+-- Default logins reserved before this change were "esc"+24 hex (27 characters), longer than the 20 a Windows account
+-- may have. Those that were never activated have no Windows account yet, so they are shortened; activated ones stay.
+UPDATE website_transfer_access SET login_name=CONCAT('esc',SUBSTRING(login_name,4,17))
+WHERE protocol='ftp' AND enabled=0 AND password_issued_utc IS NULL AND CHAR_LENGTH(login_name)=27 AND login_name REGEXP '^esc[0-9a-f]{24}$';

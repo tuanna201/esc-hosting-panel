@@ -33,5 +33,5 @@ Mỗi lần đồng bộ, Agent áp dụng toàn bộ trạng thái mong muốn:
 ## Giới hạn đã biết
 - Người dùng FTPS vào thư mục gốc IIS của website (chế độ cách ly *None*) và chỉ có quyền NTFS trên thư mục riêng của họ; chưa "nhốt" (chroot) như Plesk. Cách ly bằng thư mục ảo `LocalUser` sẽ lộ thư mục qua HTTP nên chưa dùng.
 - Chưa có hạn mức dung lượng riêng cho từng tài khoản FTP (chưa có cơ chế thực thi; không hiển thị cột giả).
-- Tên đăng nhập tài khoản Windows tối đa 20 ký tự. Tài khoản FTPS mặc định cũ (`esc` + 24 ký tự hex) dài hơn mức này; nếu Windows từ chối khi kích hoạt, hãy tạo tài khoản mới bằng ngăn "Thêm tài khoản FTP".
+- Tên đăng nhập tài khoản Windows tối đa 20 ký tự: tài khoản FTPS mặc định của website mới nay là `esc` + 17 ký tự hex (20 ký tự). Migration 057 rút gọn các tên mặc định cũ (27 ký tự) chưa từng kích hoạt; tên đã kích hoạt giữ nguyên.
 - Không thử trên máy chủ thật trong phiên này; phần Agent chỉ biên dịch và chạy test logic, cần QA trên VM Windows dùng một lần.

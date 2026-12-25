@@ -27,6 +27,9 @@ public static class FtpAccountPolicy
         value is { Length: >= 3 and <= MaxLoginLength } && char.IsAsciiLetter(value[0]) &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') && !ReservedLogins.Contains(value);
 
+    /// <summary>Default login reserved with a new website: "esc" + 17 hex characters of its id = 20 characters, the Windows limit.</summary>
+    public static string DefaultLogin(Guid siteId) => "esc" + siteId.ToString("N")[..17];
+
     public static bool ValidPermission(string? value) => value is Read or ReadWrite;
 
     /// <summary>

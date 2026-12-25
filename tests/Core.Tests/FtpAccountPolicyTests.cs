@@ -24,6 +24,12 @@ internal static class FtpAccountPolicyTests
             var threw = false; try { FtpAccountPolicy.ResolveUnder(root, bad); } catch (ArgumentException) { threw = true; }
             Check(threw, "resolve refuses " + bad);
         }
+        var seen = new HashSet<string>();
+        for (var i = 0; i < 20000; i++)
+        {
+            var login = FtpAccountPolicy.DefaultLogin(Guid.NewGuid());
+            Check(login.Length == 20 && FtpAccountPolicy.ValidLogin(login) && seen.Add(login), "default login length, validity or uniqueness");
+        }
         Console.WriteLine("PASS FTP account names, permissions and home directory confinement");
     }
 }
