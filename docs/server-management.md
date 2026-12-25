@@ -17,6 +17,6 @@ They are visible and callable only for an active **Admin** session; customers an
 * Allow-list in code, no free-form names or commands: `W3SVC` (start, restart only — never stop, because the panel runs behind IIS) and `FTPSVC` (start, stop, restart). Everything else, including `WAS`, database services and the Agent, is read-only.
 * The administrator retypes the service name; the API checks it again. One open command per server. The Agent claims it under a 3-minute lease (queued commands expire after 10 minutes), calls the Windows service API for that exact name and reports the resulting state.
 * Audit rows: `server.service.<action>.<service>` (queued, by the administrator) and `server.service.complete` (by the server id).
-* Migration `060_server_service_commands.sql` creates `server_service_commands`. Rolling back the panel leaves the table unused.
+* Migration `055_server_service_commands.sql` (follows 054 of the Plesk import PR; the migration runner requires gapless numbers, so merge that PR first or renumber) creates `server_service_commands`. Rolling back the panel leaves the table unused.
 
 Firewall, Windows updates and reboot remain **Sắp có** (planned, not implemented).
