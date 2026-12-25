@@ -7,7 +7,7 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 ## Tóm tắt
 
 - Mười việc ưu tiên của báo cáo ban đầu: 1 (liên hệ), 2 (login-as), 3 (xóa thuê bao, cờ TẮT mặc định), 5 (gói đại lý), 6 (đổi chủ thuê bao, đã bật), 7 (bộ lọc thuê bao), 8 (tên miền hàng loạt) đã xong. Việc 4 (xóa đại lý) bỏ qua có chủ đích đến khi anh duyệt `docs/reseller-removal.md`. Việc 9 (DNS, thư) và 10 (add-on) còn lại.
-- Còn thiếu thật sự: thư mục bảo vệ bằng mật khẩu và chống hotlink (cần Agent ghi IIS), dịch vụ bổ sung (add-on), bộ lọc nâng cao ở danh sách khách, gỡ khách hàng, WordPress Toolkit. Đã có PR draft: người dùng phụ (72), nhắc hết hạn gói (71), gợi ý bản ghi DNS (73). Cập nhật 2026-12-25 sau PR 70.
+- Còn thiếu thật sự: thư mục bảo vệ bằng mật khẩu và chống hotlink (cần Agent ghi IIS), bộ lọc nâng cao ở danh sách khách, gỡ khách hàng, WordPress Toolkit. Đã có PR draft: người dùng phụ (72), nhắc hết hạn gói (71), gợi ý bản ghi DNS (73). Cập nhật 2026-12-25 sau PR 70.
 - DNS và thư đã được anh chọn là dịch vụ bên ngoài (panel chỉ hiển thị bản ghi cần tạo và kiểm tra chỉ đọc).
 - Phần làm trong đợt này: danh sách IP được phép cho admin (cờ TẮT mặc định) và kiểm tra DNS chỉ đọc cho tên miền (xem mục "Đã làm trong đợt này").
 
@@ -65,7 +65,7 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Gỡ bỏ gói | Một phần | Dùng "ngừng cấp gói"; không xóa cứng |
 | Ngày hết hạn gói và nhắc trước hạn | Có PR draft | PR 71: nhắc 30/14/7/1 ngày trong Alert Center và cảnh báo cho khách, chỉ trong panel (không email); `docs/plan-expiry.md` |
 | Chính sách vượt định mức cho gói hosting | Thiếu | Gói đại lý đã có; ưu tiên thấp |
-| Dịch vụ bổ sung (add-on) | Thiếu | Tab hiện khóa; ưu tiên thấp |
+| Dịch vụ bổ sung (add-on) | PR nháp 75 (cờ `ESC_PANEL_ADDONS`, TẮT) | Chỉ cơ sở dữ liệu: danh mục + gán cho thuê bao, cộng vào hạn mức gói; không đụng Agent/IIS. Xem `docs/addons.md` |
 | Phiên bản PHP/.NET ở mức gói | Một phần | Chọn theo từng website (runtime), chưa mặc định theo gói |
 | Thư, DNS, nhật ký xoay vòng theo gói | Bỏ qua có chủ đích | DNS và thư là ngoài; nhật ký xoay vòng vẫn thiếu, ưu tiên thấp |
 
@@ -82,7 +82,7 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Thống kê và Nhật ký truy cập IIS | Xong | PR 45/47 |
 | Redirect, trang lỗi, tường lửa website, GitHub deploy | Xong | Lợi thế so với Plesk |
 | Trang Tài khoản: đã dùng / hạn mức | Xong | Chỉ đọc |
-| Thư mục bảo vệ bằng mật khẩu, chống hotlink | Thiếu | Cần hành động Agent ghi cấu hình IIS và tạo người dùng Windows: rủi ro, phải cờ TẮT và thử trên máy lab. Chưa làm, chờ anh duyệt cách làm |
+| Thư mục bảo vệ bằng mật khẩu, chống hotlink | Thiếu | Cần hành động Agent ghi cấu hình IIS và tạo người dùng Windows: rủi ro, phải cờ TẮT và thử trên máy lab. Chưa làm mã. Đã viết thiết kế (PR nháp 76, `docs/password-protected-directories.md`), chờ anh duyệt phương án A/B và máy lab IIS. Chống hotlink chưa có thiết kế |
 | DNS của miền | Bỏ qua có chủ đích | DNS ngoài; xem hàng "Quản lý bản ghi DNS" |
 | Thư (hòm thư, chuyển tiếp, danh sách thư) | Bỏ qua có chủ đích | Thư ở nhà cung cấp ngoài; panel không gợi ý MX/SPF |
 | WordPress Toolkit, SEO, Node.js, Laravel | Thiếu | Ưu tiên thấp đến trung bình |
