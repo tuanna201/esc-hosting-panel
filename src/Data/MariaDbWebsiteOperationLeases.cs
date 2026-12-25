@@ -3,7 +3,8 @@ using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record WebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
-public sealed record WebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
+public sealed record WebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled,
+    string HomeDir = "", string Permission = "readwrite", bool IssuePassword = false, bool Remove = false);
 public sealed record WebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
 public sealed record WebsiteOperationLease(
     Guid OperationId,
@@ -101,14 +102,22 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         var transfer = new List<WebsiteTransferLease>();
         if (kind == "syncTransfer")
         {
+            // Stamp the removals this lease carries, so completion deletes exactly those and not a later request.
+            await using var stamp = conn.CreateCommand();
+            stamp.Transaction = tx;
+            stamp.CommandText = "UPDATE website_transfer_access SET removal_operation_id=@operation WHERE site_id=@site AND removal_requested_utc IS NOT NULL";
+            stamp.Parameters.AddWithValue("@operation", operationId.ToString("D"));
+            stamp.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await stamp.ExecuteNonQueryAsync(token);
             await using var transferCmd = conn.CreateCommand();
             transferCmd.Transaction = tx;
-            transferCmd.CommandText = "SELECT access_id,protocol,login_name,ssh_public_key,listen_port,enabled FROM website_transfer_access WHERE site_id=@site ORDER BY protocol";
+            transferCmd.CommandText = "SELECT access_id,protocol,login_name,ssh_public_key,listen_port,enabled,home_dir,permission,password_pending,removal_requested_utc IS NOT NULL FROM website_transfer_access WHERE site_id=@site ORDER BY protocol,created_utc,access_id";
             transferCmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
             await using var transferReader = await transferCmd.ExecuteReaderAsync(token);
             while (await transferReader.ReadAsync(token))
                 transfer.Add(new(Guid.Parse(transferReader.GetString(0)), transferReader.GetString(1), transferReader.GetString(2),
-                    transferReader.IsDBNull(3) ? null : transferReader.GetString(3), transferReader.IsDBNull(4) ? null : transferReader.GetInt32(4), transferReader.GetBoolean(5)));
+                    transferReader.IsDBNull(3) ? null : transferReader.GetString(3), transferReader.IsDBNull(4) ? null : transferReader.GetInt32(4), transferReader.GetBoolean(5),
+                    transferReader.GetString(6), transferReader.GetString(7), transferReader.GetBoolean(8) && transferReader.GetBoolean(5), transferReader.GetBoolean(9)));
         }
 
         var scheduledTasks = new List<WebsiteScheduledTaskLease>();
@@ -176,6 +185,16 @@ WHERE w.server_id=@server AND EXISTS (
             removal.Parameters.AddWithValue("@operation", operationId.ToString("D"));
             removal.Parameters.AddWithValue("@server", identity.ServerId);
             await removal.ExecuteNonQueryAsync(token);
+
+            // A finished FTP sync also finishes the removals it was asked to carry out: the Windows account, its
+            // authorization rule and its folder permissions are gone, so the panel row (and its login) can go too.
+            await using var ftpRemoval = conn.CreateCommand();
+            ftpRemoval.Transaction = tx;
+            ftpRemoval.CommandText = @"DELETE a FROM website_transfer_access a
+JOIN website_operations o ON o.site_id=a.site_id
+WHERE o.operation_id=@operation AND o.operation_kind='syncTransfer' AND a.removal_operation_id=o.operation_id AND a.removal_requested_utc IS NOT NULL";
+            ftpRemoval.Parameters.AddWithValue("@operation", operationId.ToString("D"));
+            await ftpRemoval.ExecuteNonQueryAsync(token);
 
             await using var retention = conn.CreateCommand();
             retention.Transaction = tx;

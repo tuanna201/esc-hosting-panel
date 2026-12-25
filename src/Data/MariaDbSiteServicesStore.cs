@@ -5,7 +5,8 @@ using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record FileOperationSummary(Guid OperationId, string Kind, string RelativePath, string? DestinationPath, string State, DateTime CreatedUtc, string? ErrorCode);
-public sealed record TransferAccessSummary(Guid AccessId, string Protocol, string LoginName, int? ListenPort, bool Enabled, bool HasSshKey, DateTime UpdatedUtc);
+public sealed record TransferAccessSummary(Guid AccessId, string Protocol, string LoginName, int? ListenPort, bool Enabled, bool HasSshKey, DateTime UpdatedUtc,
+    string HomeDir = "", string Permission = "readwrite", DateTime? CreatedUtc = null, bool PasswordPending = false, bool PasswordIssued = false, bool Removing = false);
 public sealed record HttpRuleSummary(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode, bool Enabled);
 public sealed record ScheduledTaskSummary(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
 
@@ -137,9 +138,12 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
         await using (var existing = conn.CreateCommand())
         {
             existing.Transaction = tx;
-            existing.CommandText = "SELECT access_id,login_name FROM website_transfer_access WHERE site_id=@site AND protocol=@protocol FOR UPDATE";
+            // A site may now hold several FTPS accounts: the legacy call addresses one of them by login and
+            // may only create the very first one (further accounts go through the FTP account API).
+            existing.CommandText = "SELECT access_id,login_name FROM website_transfer_access WHERE site_id=@site AND protocol=@protocol AND removal_requested_utc IS NULL" + (protocol == "ftp" ? " AND login_name=@login" : "") + " FOR UPDATE";
             existing.Parameters.AddWithValue("@site", siteId.ToString("D"));
             existing.Parameters.AddWithValue("@protocol", protocol);
+            existing.Parameters.AddWithValue("@login", loginName);
             await using var reader = await existing.ExecuteReaderAsync(token);
             if (await reader.ReadAsync(token))
             {
@@ -148,6 +152,14 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
                 id = Guid.Parse(reader.GetString(0));
             }
             else { id = Guid.NewGuid(); creatingTransfer = true; }
+        }
+        if (creatingTransfer && protocol == "ftp")
+        {
+            await using var any = conn.CreateCommand();
+            any.Transaction = tx;
+            any.CommandText = "SELECT COUNT(*) FROM website_transfer_access WHERE site_id=@site AND protocol='ftp'";
+            any.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            if (Convert.ToInt64(await any.ExecuteScalarAsync(token)) > 0) return (AccountStateResult.Conflict, Guid.Empty);
         }
         if (creatingTransfer && transferQuota is not null &&
             !await MariaDbHostingQuota.CanAddTransferAccountAsync(conn, tx, siteId, transferQuota, token))
@@ -171,9 +183,10 @@ LIMIT 1 FOR UPDATE";
         await using var upsert = conn.CreateCommand();
         upsert.Transaction = tx;
         upsert.CommandText = @"INSERT INTO website_transfer_access
-(access_id,site_id,protocol,login_name,ssh_public_key,listen_port,enabled,created_utc,updated_utc)
-VALUES (@id,@site,@protocol,@login,@key,@port,@enabled,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
-ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_public_key),listen_port=VALUES(listen_port),enabled=VALUES(enabled),updated_utc=UTC_TIMESTAMP(6)";
+(access_id,site_id,protocol,login_name,ssh_public_key,listen_port,enabled,password_pending,created_utc,updated_utc)
+VALUES (@id,@site,@protocol,@login,@key,@port,@enabled,@pending,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_public_key),listen_port=VALUES(listen_port),enabled=VALUES(enabled),password_pending=VALUES(password_pending),updated_utc=UTC_TIMESTAMP(6)";
+        upsert.Parameters.AddWithValue("@pending", protocol == "ftp" && enabled);
         upsert.Parameters.AddWithValue("@id", id.ToString("D"));
         upsert.Parameters.AddWithValue("@site", siteId.ToString("D"));
         upsert.Parameters.AddWithValue("@protocol", protocol);
@@ -199,12 +212,13 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT access_id,protocol,login_name,listen_port,enabled,ssh_public_key IS NOT NULL,updated_utc FROM website_transfer_access WHERE site_id=@site ORDER BY protocol";
+        cmd.CommandText = "SELECT access_id,protocol,login_name,listen_port,enabled,ssh_public_key IS NOT NULL,updated_utc,home_dir,permission,created_utc,password_pending,password_issued_utc IS NOT NULL,removal_requested_utc IS NOT NULL FROM website_transfer_access WHERE site_id=@site ORDER BY protocol,created_utc,login_name";
         cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
         var result = new List<TransferAccessSummary>();
         await using (var reader = await cmd.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
-                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetInt32(3), reader.GetBoolean(4), reader.GetBoolean(5), DateTime.SpecifyKind(reader.GetDateTime(6), DateTimeKind.Utc)));
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetInt32(3), reader.GetBoolean(4), reader.GetBoolean(5), DateTime.SpecifyKind(reader.GetDateTime(6), DateTimeKind.Utc),
+                    reader.GetString(7), reader.GetString(8), DateTime.SpecifyKind(reader.GetDateTime(9), DateTimeKind.Utc), reader.GetBoolean(10), reader.GetBoolean(11), reader.GetBoolean(12)));
         await tx.CommitAsync(token);
         return result;
     }

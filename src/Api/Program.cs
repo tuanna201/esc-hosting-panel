@@ -1239,6 +1239,59 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ftp-accounts", async (string tenantId, Guid siteId, FtpAccountRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            if (request.Enabled && transferSecrets is null) return Results.Conflict(new { code = "ftp_secret_key_missing" });
+            var result = await siteServices!.CreateFtpAccountAsync(session.AccountId, session.SessionId, tenantId, siteId, request.LoginName, request.HomeDir, request.Permission, request.Enabled, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { accessId = result.AccessId }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "ftp_account_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "ftp_account_invalid" }); }
+    });
+    app.MapPatch("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ftp-accounts/{accessId:guid}", async (string tenantId, Guid siteId, Guid accessId, FtpAccountUpdateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.UpdateFtpAccountAsync(session.AccountId, session.SessionId, tenantId, siteId, accessId, request.HomeDir, request.Permission, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "ftp_account_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "ftp_account_invalid" }); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ftp-accounts/bulk", async (string tenantId, Guid siteId, FtpBulkRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            if (request.Action is "enable" or "resetPassword" && transferSecrets is null) return Results.Conflict(new { code = "ftp_secret_key_missing" });
+            var result = await siteServices!.ApplyFtpBulkAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Action, request.AccessIds, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(result.Items),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "ftp_account_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "ftp_account_invalid" }); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/http-rules", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -3110,6 +3163,9 @@ public record BackupCreateRequest(string? Scope, int RetentionDays);
 public record DatabaseCreateRequest(string? Engine, int QuotaMb);
 public record WebLogRequest(string? Name, string? Range);
 public record FileOperationRequest(string? Kind, string? RelativePath, string? DestinationPath, string? ContentBase64);
+public record FtpAccountRequest(string? LoginName, string? HomeDir, string? Permission, bool Enabled);
+public record FtpAccountUpdateRequest(string? HomeDir, string? Permission);
+public record FtpBulkRequest(string? Action, List<Guid>? AccessIds);
 public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
 public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);
 public record ScheduledTaskRequest(string? Name, string? ActionKind, string? ActionValue, string? ScheduleKind, string? ScheduleValue, bool Enabled);
