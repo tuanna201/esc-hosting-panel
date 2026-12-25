@@ -47,6 +47,23 @@ public sealed class MariaDbAutomaticSslStore(string connectionString)
         return new(policy, orders);
     }
 
+    // Primary hostname of a website the caller may see (null = not authorized). Used by read-only DNS hints.
+    public async Task<string?> GetPrimaryHostnameAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"SELECT d.hostname FROM hosting_websites w JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary'
+WHERE w.site_id=@site AND w.tenant_id=@tenant AND w.deprovisioned_utc IS NULL";
+        cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        cmd.Parameters.AddWithValue("@tenant", tenantId);
+        return await cmd.ExecuteScalarAsync(token) as string ?? throw new KeyNotFoundException();
+    }
+
     public async Task<(AccountStateResult Result, Guid? OrderId)> SetAutomaticAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, bool enabled, CancellationToken token = default)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty) throw new ArgumentException("Invalid website.");

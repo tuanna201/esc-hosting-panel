@@ -30,3 +30,7 @@ The address checked is the socket peer. If the API sits behind a local reverse p
 ## DNS check (read-only)
 
 The Domains page has a "Check DNS" link per domain. The API resolves A/AAAA for the hostname (4 second limit, 30 requests per minute, admin only) and, if `ESC_PANEL_DNS_EXPECTED_IPS` lists the public addresses of the hosting servers (comma separated), says whether the domain points to them. It never writes DNS. DNS and mail remain with an external provider by decision; DNS records are not edited here.
+
+## DNS record hints (customer, read-only)
+
+`GET /api/v1/tenants/{t}/websites/{s}/dns-hints` returns the records a customer should create at their own DNS provider for a website's primary domain: A/AAAA to the server addresses in `ESC_PANEL_DNS_EXPECTED_IPS` (the same list the admin DNS check compares against), plus a `www` CNAME for a bare two-label domain. It is shown under the SSL tool of the website. DNS and mail stay external: the panel never writes DNS and suggests no MX/SPF/DKIM records. Without `ESC_PANEL_DNS_EXPECTED_IPS` the customer sees a note that the administrator has not set the server IPs.

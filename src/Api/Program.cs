@@ -1603,6 +1603,22 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    // Read-only DNS hints for a customer's website: which records to create at their DNS provider. Nothing is written anywhere.
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/dns-hints", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var host = await automaticSsl!.GetPrimaryHostnameAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            if (host is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            var hints = DnsHints.For(host, DnsCheck.ParseExpected(config["ESC_PANEL_DNS_EXPECTED_IPS"]));
+            return Results.Ok(new { hostname = host, records = hints, configured = hints.Any(h => h.Type is "A" or "AAAA") });
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
     // HTTPS redirect (one reserved rule in the web-rule pipeline). Enabling is OFF unless ESC_PANEL_HTTPS_REDIRECT=1 and the Agent has
     // ESC_AGENT_HTTPS_REDIRECT=1. Disabling is always allowed. Enabling also needs an issued, unexpired certificate for the site.
     var httpsRedirectEnabled = config["ESC_PANEL_HTTPS_REDIRECT"] == "1";

@@ -56,6 +56,13 @@ INSERT INTO website_ssl_policies(site_id,mode,provider,renew_before_days,updated
         var secretPfx = new byte[900]; Random.Shared.NextBytes(secretPfx);
         const string password = "random-fixture-password-123456";
 
+        // DNS hints host lookup: owner only, tenant-scoped.
+        var hintStore = new MariaDbAutomaticSslStore(connectionString);
+        Check(await hintStore.GetPrimaryHostnameAsync(own, ownSession, tenantA, plain.Site) == plain.Host, "dns hints: owner gets the primary hostname");
+        Check(await hintStore.GetPrimaryHostnameAsync(other, otherSession, tenantA, plain.Site) is null, "dns hints: other tenant refused");
+        var missing = false; try { await hintStore.GetPrimaryHostnameAsync(other, otherSession, tenantB, plain.Site); } catch (KeyNotFoundException) { missing = true; }
+        Check(missing, "dns hints: site of another tenant is not found");
+
         // Sealing: round-trip, order binding, tamper detection, and no plaintext in the database.
         var orderForSeal = Guid.NewGuid();
         var sealedBlob = protector.Seal(orderForSeal, secretPfx, password);
