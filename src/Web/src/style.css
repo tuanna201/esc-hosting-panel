@@ -319,3 +319,28 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .service-plans td small {display:block;color:#54697c}
 .service-plans .fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px}
 .service-plans [role=status] {color:#14714d}
+
+/* Plesk-style customer list */
+.crumb { margin:0 0 4px; color:#1565c0; font-size:14px; }
+.plesk-toolbar { display:flex; flex-wrap:wrap; gap:8px; margin:14px 0; }
+.plesk-toolbar button { min-height:38px; border-radius:2px; box-shadow:0 2px 0 #d3d9e0; }
+.plesk-listbar { display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px 24px; margin:8px 0; color:var(--muted); font-size:14px; }
+.linklike { min-height:0; padding:0 4px; border:0; background:transparent; color:#1565c0; font:inherit; cursor:pointer; }
+.linklike[aria-current] { color:inherit; font-weight:700; cursor:default; }
+.customer-table th.chk, .customer-table td.chk { width:34px; }
+.customer-table input[type=checkbox] { width:18px; min-height:0; margin:0; }
+.plesk-state { display:inline-grid; place-items:center; width:18px; height:18px; border-radius:50%; color:#fff; font-size:11px; }
+.plesk-state.on { background:#3cae4c; } .plesk-state.off { background:#d9822b; }
+.plesk-link { color:#1565c0; text-decoration:none; } .plesk-link:hover { text-decoration:underline; } .plesk-link.disabled { color:var(--muted); pointer-events:none; }
+
+/* Plesk-style slide-over drawer for the add-domain dialog */
+.domain-dialog { position:fixed; inset:0 auto 0 0; width:min(640px,100%); height:100dvh; max-height:none; margin:0; padding:0 16px 16px; overflow-y:auto; border:0; border-radius:0 6px 6px 0; box-shadow:0 0 24px #0005; }
+.domain-dialog[open] { animation:drawer-in .18s ease-out; }
+@keyframes drawer-in { from { transform:translateX(-24px); opacity:0; } to { transform:none; opacity:1; } }
+.domain-dialog>header { position:sticky; top:0; z-index:1; margin:0 -16px 12px; padding:14px 16px 10px; background:#fff; border-bottom:1px solid var(--border); }
+.domain-dialog>header h2 { font-weight:400; font-size:24px; }
+.domain-dialog .domain-options { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.domain-dialog .domain-option { align-items:flex-start; padding:14px; background:#fff; border-radius:2px; box-shadow:0 1px 4px #0003; cursor:pointer; }
+.domain-dialog .domain-option:has(input:checked) { background:#f1f3f5; box-shadow:inset 0 0 0 1px var(--border); }
+.domain-dialog details>summary { font-size:18px; cursor:pointer; margin:14px 0 6px; }
+@media (max-width:560px) { .domain-dialog .domain-options { grid-template-columns:1fr; } }
