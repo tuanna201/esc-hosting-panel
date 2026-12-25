@@ -38,6 +38,9 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
    else if(path.endsWith('/files'))data=[{operationId:'listing',kind:'list',state:pending-- > 0?'queued':'succeeded',relativePath:'.',createdUtc:now}];
    else if(path.endsWith('/listing/result'))data={contentBase64:Buffer.from(JSON.stringify(['assets','images','scripts'].map(name=>({name,type:'directory'})))).toString('base64')};
    else if(path.endsWith('/websites'))data=[{siteId:'site-1',siteName:'Demo site',hostname:'demo.invalid',state:'ready',jobState:'succeeded',serverId:'win2016-lab',port:80},{siteId:'site-2',siteName:'Second site',hostname:'second.invalid',state:'ready',jobState:'succeeded',serverId:'win2016-lab',port:80}];
+   else if(path==='/api/v1/backup/features')data={manage:true};
+   else if(path==='/api/v1/admin/backups/overview')data={websites:4,websitesWithRecentReady:3,websitesWithSchedule:2,failedLast24Hours:1,byState:[{state:'ready',count:5,sizeBytes:5242880}],byServer:[{serverId:'win2016-lab',count:5,sizeBytes:5242880}],recent:[{backupId:'b-admin-1',siteId:'site-1',tenantId:'demo',siteName:'Demo site',hostname:'demo.invalid',serverId:'win2016-lab',scope:'full',origin:'pre-restore',state:'ready',createdUtc:now,retentionUntilUtc:future,totalSizeBytes:1048576,storageProvider:'local'}]};
+   else if(path==='/api/v1/admin/backup-schedule')data={schedule:{scope:'full',cadence:'daily',dayOfWeek:null,timeUtc:'02:00',retentionDays:7,enabled:false,inheritedWebsites:0},manage:true};
    else if(path.endsWith('/backups'))data=path.includes('site-2')?[]:[{backupId:'backup-1',createdUtc:now,retentionUntilUtc:future,state:'ready',manifestSha256:'a'.repeat(64)}];
    else if(path.endsWith('/ssl'))data={policy:{mode:'automatic'},orders:[{hostname:'demo.invalid',state:'issued',notAfterUtc:future}]};
    else if(path.endsWith('/alerts'))data=[{alertId:'one',serverId:'win2016-lab',reasonCodes:'cpu',emailState:'pending'},{alertId:'two',serverId:'other',acknowledgedUtc:now,reasonCodes:'disk',emailState:'sent'}];
@@ -70,6 +73,25 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   await p.locator('.nav-label').first().click();
   await p.locator('.site-shortcuts').nth(1).getByText('Backup',{exact:true}).click();
   await p.waitForFunction(()=>Array.from(document.querySelectorAll('select')).some(x=>x.value==='site-2'));
+  // Backup Manager: admin overview, default schedule, origin column, delete gated behind its own confirmation.
+  await p.locator('[data-role=backup-admin]').waitFor();
+  await p.getByText('Backup lỗi 24 giờ qua',{exact:true}).waitFor();
+  await p.locator('[data-role=backup-admin]').getByText('Bản an toàn trước khôi phục',{exact:true}).waitFor();
+  assert.equal(await p.locator('[data-role=manage-off]').count(),0);
+  await p.locator('[data-role=subscription-backup]').waitFor();
+  const backupSection=p.locator('[data-role=backup-admin]').locator('xpath=ancestor::section[1]');
+  await backupSection.locator('label',{hasText:/^Website/}).locator('select').selectOption('site-1');
+  await backupSection.locator('td',{hasText:'Thủ công'}).first().waitFor();
+  const deleteButtons=backupSection.locator('[data-action=delete-backup]');
+  assert.equal(await deleteButtons.count(),1);
+  assert.equal(await deleteButtons.first().isDisabled(),true);
+  await backupSection.getByRole('button',{name:'Chi tiết'}).first().click();
+  await p.locator('[data-role=safety-note]').waitFor();
+  assert.equal(await deleteButtons.first().isDisabled(),true);
+  await backupSection.locator('label',{hasText:'xác nhận xóa bản sao lưu'}).locator('input').check();
+  assert.equal(await deleteButtons.first().isDisabled(),false);
+  await deleteButtons.first().click();
+  assert.ok(requests.some(([m,u])=>m==='POST'&&u.endsWith('/backups/backup-1/delete')),'delete request was not sent');
   await p.getByRole('button',{name:'Mở cảnh báo'}).click();
   await p.locator('tr').filter({hasText:'other'}).waitFor();
   await p.locator('select').last().selectOption('unread');
@@ -151,7 +173,7 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   await p.setViewportSize({width:1440,height:900});
   await p.getByRole('button',{name:'Đăng xuất',exact:true}).first().click();
   await p.locator('input[autocomplete=username]').waitFor();
-  assert.deepEqual(requests.filter(([m])=>m!=='GET').map(x=>x[1]),['/api/v1/auth/login','/api/v1/tenants/demo/websites/site-1/logs','/api/v1/tenants/demo/websites/site-1/logs','/api/v1/tenants/demo/websites/site-1/files','/api/v1/auth/logout']);
+  assert.deepEqual(requests.filter(([m])=>m!=='GET').map(x=>x[1]),['/api/v1/auth/login','/api/v1/tenants/demo/websites/site-1/backups/backup-1/delete','/api/v1/tenants/demo/websites/site-1/logs','/api/v1/tenants/demo/websites/site-1/logs','/api/v1/tenants/demo/websites/site-1/files','/api/v1/auth/logout']);
   required=true;await p.reload();await p.getByText('API ok',{exact:false}).waitFor();
   assert.equal(await p.locator('input[autocomplete="one-time-code"][required]').count(),1);
   assert.deepEqual(errors,[]);

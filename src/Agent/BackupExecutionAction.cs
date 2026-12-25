@@ -22,6 +22,8 @@ internal static class BackupExecutionAction
         AgentExecutionPolicy.Require("ESC_AGENT_LAB_BACKUP", "Backup execution");
         if(backupId==Guid.Empty||siteId==Guid.Empty||items is null||items.Count>101)throw new ArgumentException("Invalid backup plan.");
         var backupRoot=RequiredSafeDirectory(AgentExecutionPolicy.Variable("ESC_AGENT_PRODUCTION_BACKUP_ROOT","ESC_AGENT_LAB_BACKUP_ROOT"));
+        if(!HasBackupSpace(backupRoot))
+            return new(false,0,new string('0',64),"backup-low-disk",items.OrderBy(x=>x.ItemId).Select(x=>FailedArtifact(x,"backup-low-disk")).ToArray());
         var siteStorage=Path.Combine(backupRoot,siteId.ToString("N"));
         var setStorage=Path.Combine(siteStorage,backupId.ToString("N"));
         Directory.CreateDirectory(siteStorage);EnsureNoReparse(new DirectoryInfo(siteStorage));
@@ -99,6 +101,19 @@ internal static class BackupExecutionAction
                 results.Add(FailedArtifact(missing,"backup-skipped"));
             return new(false,0,new string('0',64),"backup-execution-failed",results);
         }
+    }
+
+    // Refuses to start when the backup volume would drop below the reserve (ESC_AGENT_BACKUP_MIN_FREE_MB, default 5 GiB).
+    // UNC roots cannot be measured by DriveInfo; they are left to the share's own quota.
+    private static bool HasBackupSpace(string backupRoot)
+    {
+        try
+        {
+            var volume=Path.GetPathRoot(Path.GetFullPath(backupRoot));
+            if(string.IsNullOrEmpty(volume)||volume.StartsWith(@"\\",StringComparison.Ordinal))return true;
+            return Esc.Panel.Core.BackupDiskPolicy.HasEnough((ulong)new DriveInfo(volume).AvailableFreeSpace,Esc.Panel.Core.BackupDiskPolicy.ReserveBytes(Environment.GetEnvironmentVariable("ESC_AGENT_BACKUP_MIN_FREE_MB")));
+        }
+        catch{return false;}
     }
 
     private static Artifact FailedArtifact(BackupLeaseItem item,string errorCode) =>

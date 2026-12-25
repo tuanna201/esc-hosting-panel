@@ -2,7 +2,7 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
-public sealed record BackupSummary(Guid BackupId,string Scope,string State,DateTime CreatedUtc,DateTime RetentionUntilUtc,ulong? TotalSizeBytes,string? ManifestSha256,string? LastOperationKind,string? LastOperationState,string? LastErrorCode,string StorageProvider);
+public sealed record BackupSummary(Guid BackupId,string Scope,string State,DateTime CreatedUtc,DateTime RetentionUntilUtc,ulong? TotalSizeBytes,string? ManifestSha256,string? LastOperationKind,string? LastOperationState,string? LastErrorCode,string StorageProvider,string Origin="manual");
 public sealed record BackupItemSummary(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string State,ulong? SizeBytes,string? Sha256,string? ErrorCode);
 public sealed record BackupArtifactLease(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string? DatabaseName);
 public sealed record BackupOperationLease(Guid OperationId,Guid LeaseToken,Guid BackupId,Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string Scope,string DocumentRoot,string StorageProvider,string? StorageEndpoint,string? StorageRegion,string? StorageBucket,string StoragePrefix,IReadOnlyList<BackupArtifactLease> Items,DateTime ExpiresUtc);
@@ -10,20 +10,20 @@ public sealed record BackupItemResult(Guid ItemId,string Kind,Guid? DatabaseId,s
 public sealed record RestoreArtifactLease(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,string? DatabaseName,string? LoginName,ulong SizeBytes,string Sha256,string StorageKey);
 public sealed record RestoreOperationLease(Guid OperationId,Guid LeaseToken,Guid BackupId,Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string DocumentRoot,string ManifestSha256,string StorageProvider,string? StorageEndpoint,string? StorageRegion,string? StorageBucket,string StoragePrefix,IReadOnlyList<RestoreArtifactLease> Items,DateTime ExpiresUtc,Guid? ArtifactSiteId=null,Guid? ArtifactBackupId=null);
 
-public sealed class MariaDbBackupStore(string connectionString)
+public sealed partial class MariaDbBackupStore(string connectionString)
 {
     public async Task<IReadOnlyList<BackupSummary>?> ListAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,CancellationToken token=default)
     {
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth.Result!=AccountStateResult.Success)return auth.Result==AccountStateResult.Forbidden?null:throw new KeyNotFoundException();
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT b.backup_id,b.scope_kind,b.state,b.created_utc,b.retention_until_utc,b.total_size_bytes,b.manifest_sha256,
- o.operation_kind,o.state,o.error_code,b.storage_provider
+ o.operation_kind,o.state,o.error_code,b.storage_provider,b.origin
 FROM hosting_backup_sets b
 LEFT JOIN hosting_backup_operations o ON o.operation_id=(
  SELECT x.operation_id FROM hosting_backup_operations x WHERE x.backup_id=b.backup_id ORDER BY x.created_utc DESC,x.operation_id DESC LIMIT 1
 )
 WHERE b.site_id=@site AND b.state<>'deleted' ORDER BY b.created_utc DESC,b.backup_id DESC LIMIT 100";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
-        var result=new List<BackupSummary>();await using(var r=await cmd.ExecuteReaderAsync(token))while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),DateTime.SpecifyKind(r.GetDateTime(3),DateTimeKind.Utc),DateTime.SpecifyKind(r.GetDateTime(4),DateTimeKind.Utc),r.IsDBNull(5)?null:r.GetUInt64(5),r.IsDBNull(6)?null:r.GetString(6),r.IsDBNull(7)?null:r.GetString(7),r.IsDBNull(8)?null:r.GetString(8),r.IsDBNull(9)?null:r.GetString(9),r.GetString(10)));
+        var result=new List<BackupSummary>();await using(var r=await cmd.ExecuteReaderAsync(token))while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),DateTime.SpecifyKind(r.GetDateTime(3),DateTimeKind.Utc),DateTime.SpecifyKind(r.GetDateTime(4),DateTimeKind.Utc),r.IsDBNull(5)?null:r.GetUInt64(5),r.IsDBNull(6)?null:r.GetString(6),r.IsDBNull(7)?null:r.GetString(7),r.IsDBNull(8)?null:r.GetString(8),r.IsDBNull(9)?null:r.GetString(9),r.GetString(10),r.GetString(11)));
         await tx.CommitAsync(token);return result;
     }
 
@@ -114,7 +114,7 @@ WHERE operation_id=@op AND state='queued'";
         await using var complete=conn.CreateCommand();complete.Transaction=tx;complete.CommandText=@"UPDATE hosting_backup_operations o JOIN hosting_backup_sets b ON b.backup_id=o.backup_id
 SET o.state=@opState,o.lease_token=NULL,o.lease_until_utc=NULL,o.finished_utc=UTC_TIMESTAMP(6),o.error_code=@error,
 b.state=@backupState,b.completed_utc=CASE WHEN @ok=1 THEN UTC_TIMESTAMP(6) ELSE NULL END,b.total_size_bytes=@size,b.manifest_sha256=@manifest
-WHERE o.operation_id=@op";complete.Parameters.AddWithValue("@opState",success?"succeeded":"needsAttention");complete.Parameters.AddWithValue("@backupState",success?"ready":"needsAttention");complete.Parameters.AddWithValue("@ok",success?1:0);complete.Parameters.AddWithValue("@error",(object?)errorCode??DBNull.Value);complete.Parameters.AddWithValue("@size",totalSize);complete.Parameters.AddWithValue("@manifest",manifestSha256);complete.Parameters.AddWithValue("@op",operationId.ToString("D"));await complete.ExecuteNonQueryAsync(token);await tx.CommitAsync(token);return true;
+WHERE o.operation_id=@op";complete.Parameters.AddWithValue("@opState",success?"succeeded":"needsAttention");complete.Parameters.AddWithValue("@backupState",success?"ready":"needsAttention");complete.Parameters.AddWithValue("@ok",success?1:0);complete.Parameters.AddWithValue("@error",(object?)errorCode??DBNull.Value);complete.Parameters.AddWithValue("@size",totalSize);complete.Parameters.AddWithValue("@manifest",manifestSha256);complete.Parameters.AddWithValue("@op",operationId.ToString("D"));await complete.ExecuteNonQueryAsync(token);if(!success)await CancelRestoresWaitingForAsync(conn,tx,backupId,token);await tx.CommitAsync(token);return true;
     }
 
     public async Task<(AccountStateResult Result,Guid OperationId)> RequestRestoreAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,Guid backupId,CancellationToken token=default)
@@ -133,6 +133,7 @@ WHERE backup_id=@backup AND site_id=@site AND state='ready' AND retention_until_
     public async Task<RestoreOperationLease?> TryClaimRestoreAuthenticatedAsync(AgentIdentity identity,CancellationToken token=default)
     {
         if(identity.Platform!="windows"||string.IsNullOrEmpty(identity.CertificateSha256))return null;
+        await using(var stale=MariaDbConnections.Create(connectionString)){await stale.OpenAsync(token);await using var staleTx=await stale.BeginTransactionAsync(token);await CancelStalledRestoresAsync(stale,staleTx,token);await staleTx.CommitAsync(token);}
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return null;
         Guid opId,backupId,siteId;Guid? artifactSiteId,artifactBackupId;Guid? subscriptionId;int storageLayoutVersion;string documentRoot,manifest,storageProvider,storagePrefix;string? storageEndpoint,storageRegion,storageBucket;
@@ -144,6 +145,7 @@ JOIN website_hosting_settings s ON s.site_id=w.site_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
 WHERE o.operation_kind='restore' AND o.state='queued'
+AND (o.requires_backup_id IS NULL OR EXISTS(SELECT 1 FROM hosting_backup_sets snap WHERE snap.backup_id=o.requires_backup_id AND snap.state='ready'))
 AND (w.subscription_id IS NULL OR (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=w.server_id))
 ORDER BY o.created_utc,o.operation_id LIMIT 1 FOR UPDATE SKIP LOCKED";select.Parameters.AddWithValue("@server",identity.ServerId);await using var r=await select.ExecuteReaderAsync(token);if(!await r.ReadAsync(token))return null;opId=Guid.Parse(r.GetString(0));backupId=Guid.Parse(r.GetString(1));siteId=Guid.Parse(r.GetString(2));subscriptionId=r.IsDBNull(3)?null:Guid.Parse(r.GetString(3));storageLayoutVersion=r.GetByte(4);documentRoot=r.GetString(5);manifest=r.GetString(6);storageProvider=r.GetString(7);storageEndpoint=r.IsDBNull(8)?null:r.GetString(8);storageRegion=r.IsDBNull(9)?null:r.GetString(9);storageBucket=r.IsDBNull(10)?null:r.GetString(10);storagePrefix=r.GetString(11);artifactSiteId=r.IsDBNull(12)?null:Guid.Parse(r.GetString(12));artifactBackupId=r.IsDBNull(13)?null:Guid.Parse(r.GetString(13));}
         var items=new List<RestoreArtifactLease>();await using(var item=conn.CreateCommand()){item.Transaction=tx;item.CommandText=@"SELECT i.item_id,i.item_kind,i.database_id,i.engine,d.database_name,d.login_name,i.size_bytes,i.sha256,i.storage_key
