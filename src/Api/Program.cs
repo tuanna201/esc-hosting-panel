@@ -32,6 +32,8 @@ var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
 var productionAgentMtls = config["ESC_PANEL_PRODUCTION_AGENT_MTLS"] == "1";
 var productionAgentExecution = config["ESC_PANEL_PRODUCTION_AGENT_EXECUTION"] == "1";
+// Backup management slice (delete, pre-restore safety snapshot, subscription backup, admin overview, global schedule). OFF unless =1; see docs/backup-management.md.
+var backupManage = config["ESC_PANEL_BACKUP_MANAGE"] == "1";
 var signInHost = config["ESC_PANEL_SIGNIN_HTTPS_HOST"];
 var productionSignIn = !string.IsNullOrEmpty(signInHost);
 var productionAdmin = config["ESC_PANEL_PRODUCTION_ADMIN"] == "1";
@@ -945,6 +947,17 @@ if (accountAuthentication)
         if (!request.Confirm) return Results.BadRequest(new { code = "restore_confirmation_required" });
         try
         {
+            if (backupManage && request.SafetySnapshot)
+            {
+                var safe = await backups!.RequestRestoreWithSafetyAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+                return safe.Result switch
+                {
+                    AccountStateResult.Success => (IResult)Results.Json(new { operationId = safe.OperationId, safetyBackupId = safe.SafetyBackupId }, statusCode: StatusCodes.Status202Accepted),
+                    AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                    AccountStateResult.NotFound => Results.NotFound(),
+                    _ => Results.Conflict()
+                };
+            }
             var result = await backups!.RequestRestoreAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
             return result.Result switch
             {
@@ -954,6 +967,58 @@ if (accountAuthentication)
                 _ => Results.Conflict()
             };
         }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/backup/features", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        return session is null ? Results.Unauthorized() : Results.Ok(new { manage = backupManage });
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/delete", async (string tenantId, Guid siteId, Guid backupId, BackupDeleteRequest request, HttpContext context, CancellationToken token) =>
+    {
+        if (!backupManage) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!request.Confirm) return Results.BadRequest(new { code = "delete_confirmation_required" });
+        try { return ServerStateResponse(await backups!.RequestDeleteAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token)); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/subscriptions/{subscriptionId:guid}/backups", async (string tenantId, Guid subscriptionId, BackupCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        if (!backupManage) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backups!.RequestSubscriptionBackupAsync(session.AccountId, session.SessionId, tenantId, subscriptionId, request.Scope, request.RetentionDays, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Json(result, statusCode: StatusCodes.Status202Accepted);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/backups/overview", async (string? tenantId, string? state, int? limit, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backupAutomation!.GetOverviewAsync(session.AccountId, session.SessionId, string.IsNullOrWhiteSpace(tenantId) ? null : tenantId, string.IsNullOrWhiteSpace(state) ? null : state, limit ?? 50, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/backup-schedule", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await backupAutomation!.GetGlobalScheduleAsync(session.AccountId, session.SessionId, token);
+        return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(new { schedule = result, manage = backupManage });
+    });
+    app.MapPut("/api/v1/admin/backup-schedule", async (BackupScheduleRequest request, HttpContext context, CancellationToken token) =>
+    {
+        if (!backupManage) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try { return ServerStateResponse(await backupAutomation!.SetGlobalScheduleAsync(session.AccountId, session.SessionId, request.Scope, request.Cadence, request.DayOfWeek, request.TimeUtc, request.RetentionDays, request.Enabled, token)); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-engines", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
@@ -3153,7 +3218,8 @@ public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confir
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
 public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);
-public record BackupRestoreRequest(bool Confirm);
+public record BackupRestoreRequest(bool Confirm, bool SafetySnapshot = true);
+public record BackupDeleteRequest(bool Confirm);
 public record BackupCreateRequest(string? Scope, int RetentionDays);
 public record DatabaseCreateRequest(string? Engine, int QuotaMb);
 public record WebLogRequest(string? Name, string? Range);

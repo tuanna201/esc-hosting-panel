@@ -1,5 +1,7 @@
 # Backup & Restore — disposable Windows QA
 
+See also `backup-management.md` (delete, pre-restore safety snapshot, subscription backup, admin overview, default schedule).
+
 Status: lab candidate only. Backup and restore use separate gates so that
 enabling backup never implicitly enables destructive restore.
 
