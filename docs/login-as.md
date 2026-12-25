@@ -36,7 +36,7 @@ nhưng có rào chắn an toàn. Tính năng bật mặc định; `ESC_PANEL_LOG
 
 ## Nâng cấp
 
-Áp dụng migration `050_login_as.sql` (thêm 2 cột nullable vào `panel_sessions`) **trước** khi triển khai API mới. Phiên hiện có không đổi.
+Áp dụng migration `051_login_as.sql` (thêm 2 cột nullable vào `panel_sessions`) **trước** khi triển khai API mới. Phiên hiện có không đổi.
 
 ## Cố ý chưa làm
 
