@@ -1,4 +1,5 @@
 import {computed,ref,watch} from 'vue';
+import ResellerPlans from './ResellerPlans.js';
 
 const fields=[
  ['maxWebsites','Website','Websites',1,1000,1],
@@ -21,7 +22,8 @@ export function draftOf(source={},copy=false){
  return draft;
 }
 export default {
- props:['lang','plans','busy','error','request'],emits:['clear','subscriptions'],
+ components:{ResellerPlans},
+ props:['lang','plans','busy','error','request','token'],emits:['clear','subscriptions'],
  setup(props,{emit}){
   const t=(vi,en)=>props.lang==='vi'?vi:en;
   const search=ref(''),status=ref('all'),size=ref(10),page=ref(1),asc=ref(true);
@@ -99,13 +101,7 @@ export default {
     <td>{{p.enabled?t('Đang cấp','Enabled'):t('Ngừng cấp','Disabled')}}</td>
    </tr><tr v-if="!rows.length"><td colspan="7">{{busy?t('Đang tải…','Loading…'):t('Không tìm thấy gói','No plans found')}}</td></tr></tbody></table></div>
   </template>
-  <template v-else-if="mainTab==='reseller'">
-   <p>{{t('Gói dịch vụ đại lý xác định tài nguyên và quyền hạn của tài khoản đại lý.','Reseller plans define the resources and permissions of reseller accounts.')}}</p>
-   <p class="notice" role="note">{{t('Máy chủ chưa hỗ trợ gói dịch vụ đại lý nên các thao tác bên dưới tạm khóa. Tài khoản đại lý hiện được quản lý ở trang Đại lý.','The server does not support reseller plans yet, so the actions below are disabled. Reseller accounts are managed on the Resellers page.')}}</p>
-   <div class="plesk-toolbar"><button type="button" disabled>＋ {{t('Thêm gói dịch vụ','Add plan')}}</button><button type="button" disabled>{{t('Các gói bản sao','Copy plans')}}</button><button type="button" disabled>{{t('Gỡ bỏ','Remove')}}</button></div>
-   <div class="table-wrap"><table><thead><tr><th><input type="checkbox" disabled :aria-label="t('Chọn tất cả','Select all')"></th><th>{{t('Tên gói dịch vụ','Plan name')}}</th><th>{{t('Lưu lượng','Traffic')}}</th><th>{{t('Dung lượng đĩa','Disk space')}}</th><th>{{t('Số lượng đại lý','Resellers')}}</th></tr></thead>
-    <tbody><tr><td colspan="5">{{t('Chưa có dữ liệu gói đại lý.','No reseller plan data available.')}}</td></tr></tbody></table></div>
-  </template>
+  <template v-else-if="mainTab==='reseller'"><ResellerPlans :token="token" :lang="lang"/></template>
   <template v-else>
    <p>{{t('Dịch vụ bổ sung mở rộng gói dịch vụ lưu trữ bằng tài nguyên hoặc tính năng phụ.','Additional services extend hosting plans with extra resources or features.')}}</p>
    <p class="notice" role="note">{{t('Máy chủ chưa hỗ trợ dịch vụ bổ sung nên các thao tác bên dưới tạm khóa.','The server does not support additional services yet, so the actions below are disabled.')}}</p>

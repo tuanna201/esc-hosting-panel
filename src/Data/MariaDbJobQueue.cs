@@ -91,7 +91,7 @@ WHERE j.tenant_id=@tenant AND j.idempotency_key=@key FOR UPDATE";
                 quota = await MariaDbHostingQuota.LockSubscriptionAsync(connection, transaction, request.TenantId, request.SubscriptionId.Value, cancellationToken);
                 if (quota is null) throw new SubscriptionUnavailableException();
                 if (!await MariaDbHostingQuota.CanAddWebsiteAsync(connection, transaction, quota, cancellationToken)) throw new SubscriptionQuotaExceededException();
-                if (!await MariaDbHostingQuota.ResellerPlansAllowWebsiteAsync(connection, transaction, request.TenantId, cancellationToken)) throw new ResellerPlanQuotaExceededException();
+                if (!await MariaDbResellerLimits.AllowsAsync(connection, transaction, request.TenantId, ResellerResource.Websites, authenticatedAccountId, cancellationToken)) throw new ResellerPlanQuotaExceededException();
                 if(autoSelect)
                 {
                     var selected=await MariaDbServerPlacement.SelectAsync(connection,transaction,request.TenantId,quota.SubscriptionId,cancellationToken);

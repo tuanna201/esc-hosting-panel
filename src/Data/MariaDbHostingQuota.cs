@@ -97,42 +97,6 @@ WHERE w.subscription_id=@subscription";
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(token))<quota.MaxWebsites;
     }
 
-    /// <summary>
-    /// A reseller's assigned service plan caps the number of live (not deprovisioned) websites across every tenant the
-    /// reseller manages. Only max_websites is aggregated; per-website limits still come from each subscription's own
-    /// plan. Resellers without an assigned plan are unlimited, as before. The assignment row is locked so concurrent
-    /// creations for one reseller are serialized, and the count is a current read.
-    /// </summary>
-    internal static async Task<bool> ResellerPlansAllowWebsiteAsync(MySqlConnection conn,MySqlTransaction tx,string tenantId,CancellationToken token)
-    {
-        var limits=new List<(string Account,long Max)>();
-        await using(var find=conn.CreateCommand())
-        {
-            find.Transaction=tx;
-            find.CommandText=@"SELECT rp.account_id,p.max_websites FROM account_tenants m
-JOIN panel_accounts a ON a.account_id=m.account_id AND a.role_name='Reseller' AND a.enabled=1
-JOIN reseller_plan_assignments rp ON rp.account_id=m.account_id
-JOIN hosting_service_plans p ON p.plan_id=rp.plan_id
-WHERE m.tenant_id=@tenant ORDER BY rp.account_id";
-            find.Parameters.AddWithValue("@tenant",tenantId);
-            await using var r=await find.ExecuteReaderAsync(token);
-            while(await r.ReadAsync(token))limits.Add((r.GetString(0),r.GetInt64(1)));
-        }
-        foreach(var (account,max) in limits)
-        {
-            await using var gate=conn.CreateCommand();gate.Transaction=tx;
-            gate.CommandText="SELECT plan_id FROM reseller_plan_assignments WHERE account_id=@account FOR UPDATE";
-            gate.Parameters.AddWithValue("@account",account);
-            if(await gate.ExecuteScalarAsync(token) is null)continue;
-            await using var count=conn.CreateCommand();count.Transaction=tx;
-            count.CommandText=@"SELECT COUNT(*) FROM account_tenants m JOIN hosting_websites w ON w.tenant_id=m.tenant_id
-WHERE m.account_id=@account AND w.deprovisioned_utc IS NULL FOR UPDATE";
-            count.Parameters.AddWithValue("@account",account);
-            if(Convert.ToInt64(await count.ExecuteScalarAsync(token))>=max)return false;
-        }
-        return true;
-    }
-
     internal static async Task<bool> CanAddDomainAsync(MySqlConnection conn,MySqlTransaction tx,Guid siteId,HostingQuota quota,CancellationToken token)
     {
         if(!await WithinMeasuredResourceLimitsAsync(conn,tx,quota,token))return false;

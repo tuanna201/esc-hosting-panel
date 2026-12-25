@@ -125,9 +125,11 @@ Console.WriteLine("PASS placement assignment, maintenance, fallback, concurrent 
     await servers.SetPlacementPolicyAsync(admin,session,ids[1],"fleet",false,50,500,80,80);
     var reseller=await accounts.CreateAsync("fleet-reseller-"+Guid.NewGuid().ToString("N"),"disposable-fleet-password-12345",PanelRole.Reseller,"fleet-tests");
     await Sql("INSERT INTO account_tenants(account_id,tenant_id) VALUES(@a,@t)",("@a",reseller.ToString("D")),("@t",resellerTenant));
-    var capPlan=Guid.NewGuid();
-    await Sql(@"INSERT INTO hosting_service_plans(plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,created_utc,updated_utc)
-VALUES(@p,@code,'Reseller cap',1,10,10,10,10,10,1000,1000,1000,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@p",capPlan.ToString("D")),("@code","cap-"+Guid.NewGuid().ToString("N")[..12]));
+    var resellerPlans=new MariaDbResellerPlanStore(db);
+    var unlimitedLimits=new ResellerPlanLimits(null,null,null,null,null,null,null,null);
+    var allowAll=new ResellerPlanPermissions(true,true,true,true);
+    var (planResult,capPlan)=await resellerPlans.CreateAsync(admin,session,"cap-"+Guid.NewGuid().ToString("N")[..12],"Reseller cap",unlimitedLimits with{MaxWebsites=1},"block",allowAll);
+    Assert(planResult==AccountStateResult.Success,"Reseller plan creation failed.");
     // Without an assigned plan the reseller is unlimited, as before.
     var cappedRequest=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant};
     var firstCapped=await queue.EnqueueWebsiteAsync(cappedRequest,admin,session);
@@ -138,6 +140,28 @@ VALUES(@p,@code,'Reseller cap',1,10,10,10,10,10,1000,1000,1000,7,0,0,UTC_TIMESTA
     await Sql("UPDATE hosting_websites SET deprovisioned_utc=UTC_TIMESTAMP(6) WHERE site_id=@s",("@s",firstCapped.JobId.ToString("D")));
     Assert((await queue.EnqueueWebsiteAsync(secondCapped,admin,session)).JobId!=firstCapped.JobId,"Removed website still counted against the reseller plan.");
     Console.WriteLine("PASS reseller plan caps live websites across its customers, retries stay idempotent");
+    // The other reseller plan limits, the dry run, the overuse confirmation, the policy and the permissions.
+    var resellerSession=Guid.NewGuid();await new MariaDbSessionStore(db).CreateAsync(reseller,resellerSession,DateTime.UtcNow.AddMinutes(10));
+    var (_,planB)=await resellerPlans.CreateAsync(admin,session,"b-"+Guid.NewGuid().ToString("N")[..12],"Plan B",unlimitedLimits with{MaxCustomers=1,MaxSubscriptions=1,MaxDomains=2},"block",allowAll with{ManageDomains=false});
+    var dryRun=await resellerPlans.AssignAsync(admin,session,reseller,planB,true,false);
+    Assert(dryRun!.Outcome=="wouldChange"&&dryRun.Overuse.Any(x=>x.Resource=="subscriptions"&&x.Limit==1),"Dry run did not report the subscription overuse.");
+    Assert((await resellerPlans.AssignAsync(admin,session,reseller,planB,false,false))!.Outcome=="overuse","Overuse changed the plan without confirmation.");
+    Assert(await resellerPlans.AssignAsync(customer,customerSession,reseller,planB,false,true)is null,"Customer assigned a reseller plan.");
+    Assert((await resellerPlans.AssignAsync(admin,session,reseller,planB,false,true))!.Outcome=="changed","Confirmed overuse was refused.");
+    var hostingSubscriptions=new MariaDbServicePlanStore(db);
+    Assert((await hostingSubscriptions.CreateSubscriptionAsync(admin,session,resellerTenant,plan,"over limit",null,null,null)).Result==AccountStateResult.Conflict,"Subscription limit not enforced.");
+    Assert(await new MariaDbTenantAdminStore(db).SetMembershipAsync(admin,session,otherTenant,reseller,true)==AccountStateResult.Conflict,"Customer limit not enforced.");
+    Assert(await resellerPlans.DeleteAsync(admin,session,planB)==AccountStateResult.Conflict,"Deleted a plan that a reseller uses.");
+    Assert(await resellerPlans.UpdateAsync(admin,session,planB,"b-off","Plan B",false,unlimitedLimits,"block",allowAll)==AccountStateResult.Conflict,"Disabled a plan that a reseller uses.");
+    var siteOfReseller=(await new MariaDbWebsiteStore(db).ListAsync(admin,session,resellerTenant))!.First().SiteId;
+    Assert((await new MariaDbWebsiteStore(db).ReserveDomainAsync(reseller,resellerSession,resellerTenant,siteOfReseller,"p-"+Guid.NewGuid().ToString("N")[..8]+".example.test","alias")).Result==AccountStateResult.Conflict,"Reseller permission to manage domains not enforced.");
+    Assert((await new MariaDbWebsiteStore(db).ReserveDomainAsync(admin,session,resellerTenant,siteOfReseller,"a-"+Guid.NewGuid().ToString("N")[..8]+".example.test","alias")).Result==AccountStateResult.Success,"A reseller permission blocked the administrator.");
+    Assert(await resellerPlans.UpdateAsync(admin,session,planB,"b-notify","Plan B",true,unlimitedLimits with{MaxCustomers=1,MaxSubscriptions=1},"notify",allowAll)==AccountStateResult.Success,"Plan update failed.");
+    Assert((await hostingSubscriptions.CreateSubscriptionAsync(admin,session,resellerTenant,plan,"notify only",null,null,null)).Result==AccountStateResult.Success,"Notify policy still blocked.");
+    Assert((await resellerPlans.AssignAsync(admin,session,reseller,null,false,false))!.Outcome=="cleared","Plan was not cleared.");
+    Assert(await resellerPlans.DeleteAsync(admin,session,planB)==AccountStateResult.Success,"Unused plan was not deleted.");
+    Assert((await resellerPlans.ListAsync(admin,session))!.Any(p=>p.PlanId==capPlan),"Plan list lost a plan.");
+    Console.WriteLine("PASS reseller plans: limits, dry run, overuse confirmation, policy, permissions, delete guard");
     var ownerOn=new MariaDbSubscriptionOwnerStore(db,true);var ownerOff=new MariaDbSubscriptionOwnerStore(db,false);
     var moving=cappedRequest.SubscriptionId!.Value;
     Assert((await ownerOff.ChangeOwnerAsync(admin,session,moving,otherTenant))!.Outcome=="disabled","Owner change ran while switched off.");

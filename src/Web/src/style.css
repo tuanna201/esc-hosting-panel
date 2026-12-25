@@ -381,3 +381,104 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .subscription-filters .advanced-filters label { display:inline-block; margin:6px 12px 6px 0; }
 
 .web-log-text { max-height:480px; overflow:auto; white-space:pre; font-size:12px; line-height:1.45; padding:10px; background:#f6f8fa; border:1px solid #d0d7de; border-radius:3px; }
+/* ---- Contrast pass (WCAG AA) -------------------------------------------------
+   Root cause of unreadable dark-theme text: the generic dark rule
+   `button:not(.language):not(.menu-toggle){color:#10243a}` assumes a light-blue button
+   background, but menu items, link-style buttons, tabs and table links are transparent.
+   Tokens below are checked by tests/contrast-tokens.test.js; computed styles by
+   tests/contrast-audit.cjs. */
+:root { --text:#1f3347; --muted:#4f6377; --link:#0f5fa6; --sidebar-text:#f1f6fb; --sidebar-muted:#cdd9e5; --disabled-bg:#e3e9f0; --disabled-text:#4d6073; }
+.panel-shell :is(.crumb,.plesk-crumbs,.plesk-crumbs a,.plesk-crumb,.linklike,.plesk-link) { color:var(--link); }
+.panel-shell .linklike[aria-current] { color:inherit; }
+.panel-shell :is(.plesk-link.disabled,.linklike:disabled) { color:var(--muted); }
+.plesk-total,.plesk-side dt { color:var(--muted); }
+.subscription-quota { color:#6a5013; }
+.menu-toggle:hover:not(:disabled) { background:#dbe8f5; color:var(--esc-blue); }
+.brand small,.sidebar-foot,.nav-label { color:var(--sidebar-muted); }
+.panel-sidebar nav button { color:var(--sidebar-text); }
+.nav-icon { color:var(--sidebar-muted); }
+.planned-tag { color:var(--muted); font-size:11px; }
+.panel-sidebar .planned-tag { color:var(--sidebar-muted); }
+.panel-sidebar nav button:hover:not(:disabled) { background:#2a3b4a; }
+.panel-sidebar nav button.active { color:#fff; }
+.panel-sidebar nav button:disabled { opacity:1; color:var(--sidebar-muted); font-style:italic; cursor:not-allowed; }
+.panel-sidebar nav button:disabled .nav-icon { opacity:.75; }
+/* Disabled controls stay legible: no opacity fade, a flat muted surface instead. */
+button:disabled { opacity:1; color:var(--disabled-text); background:var(--disabled-bg); border-color:#c3ceda; cursor:not-allowed; }
+.plesk-tool-page .linklike:disabled,.linklike:disabled { color:var(--muted); background:transparent; border-color:transparent; text-decoration:line-through; }
+.plesk-tiles .tile:disabled { opacity:1; color:var(--muted); background:transparent; border:0; }
+.service-plans .plan-light,.service-plans td small,.customer-table td:first-child small { color:#3f566b; }
+.service-plans [role=status] { color:#0f6342; }
+.domain-tools+.actions button:nth-child(4) { color:#a82d2d; }
+.panel-shell .plesk-state.on,.panel-shell .resellers-page .plesk-state.on { background:#27733a; } .panel-shell .plesk-state.off,.panel-shell .resellers-page .plesk-state.off { background:#a85a10; }
+
+@media (prefers-color-scheme: dark) {
+ :root { --text:#e6eef7; --muted:#b9c8d9; --link:#8dccff; --surface:#192b3e; --disabled-bg:#2b3f54; --disabled-text:#b4c4d6; }
+ /* Transparent/link-style buttons must not inherit the dark "filled button" text colour. */
+ .panel-shell button:not(.language):not(.menu-toggle):is(.linklike,.text-button,.plan-link,.forgot-link,.tile,.secondary-button),
+ .panel-shell .plesk-tabs [role=tab],.panel-shell .plan-tabs button,.panel-shell .nav-results button,
+ .panel-shell .domain-tools button,.panel-shell .file-grid button,.panel-shell .home-columns .summary-tile>button,
+ .panel-shell .domain-tools+.actions button { color:var(--link); }
+ .panel-shell .plesk-tabs [role=tab].active,.panel-shell .plan-tabs [aria-pressed=true] { color:var(--text); }
+ .panel-shell .domain-tools+.actions button:nth-child(4) { color:#ffb2bc; }
+ .panel-shell .panel-sidebar nav button,.panel-shell .panel-sidebar nav button:hover { color:var(--sidebar-text); }
+ .panel-shell .panel-sidebar nav button:hover:not(:disabled) { background:#2a3b4a; }
+ .panel-shell .panel-sidebar nav button.active,.panel-shell .panel-sidebar nav button.active:hover:not(:disabled) { background:#526b7d; }
+ .panel-shell .menu-toggle:hover:not(:disabled) { background:#31516e; color:var(--text); }
+ .subscription-quota { color:#f1d48a; }
+ /* Surfaces that are hard-coded white elsewhere need dark surfaces + light text. */
+ .panel-shell :is(.plesk-drawer,.method-card,.plesk-panel,.plesk-menu,.domain-dialog,.domain-dialog>header,.domain-dialog .domain-option,.onboarding-step,.onboarding-simple .domain-option,.toggle-row,.domain-picker,.customer-profile-card,.plesk-add,.domain-tools button,.file-grid button,.plesk-tiles .tile) { background:var(--surface); color:var(--text); }
+ .panel-shell :is(.plesk-panel h3,.plesk-menu button:hover:not(:disabled),.plesk-db.open .plesk-db-row,.domain-dialog .domain-option:has(input:checked),.domain-preview,.onboarding label:has(input[type=radio]:checked),.onboarding-simple .domain-option:has(input:checked)) { background:#263b50; color:var(--text); }
+ .panel-shell :is(.plesk-menu button,.plesk-tabs button,.plesk-tabs [role=tab]) { color:var(--text); }
+ .panel-shell .plesk-panel dt,.panel-shell .plesk-db-head,.panel-shell .plesk-db-foot,.panel-shell .plesk-total { color:var(--muted); }
+ .panel-shell .plesk-toolbar button { box-shadow:0 2px 0 #0006; }
+ .panel-shell .service-plans .plan-light { background:#263b50; color:var(--text); border-color:#4a6075; }
+ .panel-shell .panel-sidebar nav button.active { color:#fff; }
+ .panel-shell .panel-sidebar nav button:disabled { color:var(--sidebar-muted); }
+ .language,.language:hover:not(:disabled) { color:var(--text); }
+ .menu-toggle { color:var(--link); }
+ .planned-tag { color:var(--muted); }
+ .panel-sidebar .planned-tag { color:var(--sidebar-muted); }
+ button:disabled,.panel-shell button:not(.language):not(.menu-toggle):disabled { color:var(--disabled-text); background:var(--disabled-bg); border-color:#4a6075; }
+ .panel-shell .linklike:disabled { color:var(--muted); background:transparent; border-color:transparent; }
+ .service-plans td small,.customer-table td:first-child small,.service-plans .plan-tabs button { color:var(--muted); }
+ .service-plans [role=status] { color:#7fdcb0; }
+ .home-columns .summary-tile>button:hover,.service-plans .plan-link { color:var(--link); background:none; }
+ .panel-content [role="alert"]:not(:empty) { background:#3d2227; color:#ffc4cb; }
+ .receipt { background:#173a2a; color:#b9f0d3; }
+ .domain-heading .done { color:#a6ecc7; background:#173a2a; }
+ .status-ok { color:#a6ecc7; background:#173a2a; } .status-offline { color:#ffc4cb; background:#3d2227; }
+ .status { color:#d3e0ee; background:#263b50; }
+}
+
+/* ---- Responsive pass: phones and tablets (touch targets, wrapping, drawers) ---- */
+@media (max-width:1024px) {
+ .panel-shell :is(button,select,input:not([type=checkbox]):not([type=radio]),summary,.linklike,.plesk-link),.panel-shell .panel-content :is(button,select,input:not([type=checkbox]):not([type=radio]),summary,.linklike,.plesk-link),.panel-sidebar nav button,.nav-label { min-height:44px; }
+ .panel-shell .panel-content :is(.linklike,.plesk-link) { display:inline-flex; align-items:center; padding-inline:6px; }
+ input[type=checkbox],input[type=radio] { width:22px; height:22px; }
+ .customer-table th.chk,.customer-table td.chk { width:44px; }
+ .customer-table input[type=checkbox] { width:22px; height:22px; }
+ .panel-topbar { gap:8px; }
+ .top-right { min-width:0; }
+}
+@media (max-width:700px) {
+ .panel-sidebar { overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding-bottom:env(safe-area-inset-bottom); }
+ .panel-content { padding-inline:max(13px,env(safe-area-inset-left)); }
+ .plesk-toolbar,.actions { gap:8px; }
+ .plesk-toolbar button,.actions button { flex:1 1 auto; }
+ .plesk-listbar,.domain-pagination,.site-filter,.plan-bar,.subscription-filters { align-items:stretch; }
+ .plesk-tool-page .plesk-search,.resellers-page .plesk-search,.service-plans input[type=search] { margin-left:0; width:100%; }
+ .plesk-tool-page .plesk-search input { min-width:0; width:100%; }
+ .plesk-tabs,.plan-tabs { overflow-x:auto; flex-wrap:nowrap; scrollbar-width:thin; }
+ .plesk-tabs [role=tab],.plesk-tabs button,.plan-tabs button { white-space:nowrap; flex:none; }
+ .domain-dialog,.plesk-drawer { width:100%; max-width:100%; border-radius:0; }
+ .plesk-drawer { padding:16px; }
+ .plesk-conn { grid-template-columns:1fr; }
+ .plesk-db-head,.plesk-db-row { grid-template-columns:32px 1fr; }
+ .plesk-db-head { display:none; }
+ .resellers-page .plesk-menu { max-width:calc(100vw - 32px); }
+ .receipt { flex-wrap:wrap; gap:8px; }
+}
+
+input::placeholder,textarea::placeholder { color:var(--muted); opacity:1; }
+@media (prefers-color-scheme: dark) { .panel-shell .web-log-text { background:#14243a; color:var(--text); border-color:#4a6075; } }

@@ -122,6 +122,24 @@ try
         Assert(records?.Single().AppliedAction=="enable","Firewall API did not show acknowledged rule.");
     }
     Console.WriteLine("PASS website firewall API permissions, mTLS ownership and result");
+    {
+        var body=new {planCode="http-rp-"+nonce,displayName="HTTP reseller plan",enabled=true,limits=new {maxCustomers=3,maxWebsites=(int?)null},overusePolicy="block",permissions=new {createWebsites=true,manageDomains=true,manageDatabases=true,manageFtp=false}};
+        api.DefaultRequestHeaders.Authorization=new("Bearer",customerToken);
+        Assert((await api.GetAsync("/api/v1/admin/reseller-plans")).StatusCode==HttpStatusCode.Forbidden,"Customer listed reseller plans.");
+        Assert((await api.PostAsJsonAsync("/api/v1/admin/reseller-plans",body)).StatusCode==HttpStatusCode.Forbidden,"Customer created a reseller plan.");
+        api.DefaultRequestHeaders.Authorization=new("Bearer",adminToken);
+        using var created=await api.PostAsJsonAsync("/api/v1/admin/reseller-plans",body);
+        Assert(created.StatusCode==HttpStatusCode.Created,"Admin could not create a reseller plan.");
+        var planId=(await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("planId").GetGuid();
+        Assert((await api.PostAsJsonAsync("/api/v1/admin/reseller-plans",body)).StatusCode==HttpStatusCode.Conflict,"Duplicate reseller plan code accepted.");
+        Assert((await api.PostAsJsonAsync("/api/v1/admin/reseller-plans",new {planCode="bad code",displayName="x"})).StatusCode==HttpStatusCode.BadRequest,"Invalid plan code accepted.");
+        var listed=JsonDocument.Parse(await api.GetStringAsync("/api/v1/admin/reseller-plans")).RootElement.EnumerateArray().Single(p=>p.GetProperty("planId").GetGuid()==planId);
+        Assert(listed.GetProperty("limits").GetProperty("maxCustomers").GetInt32()==3&&listed.GetProperty("limits").GetProperty("maxWebsites").ValueKind==JsonValueKind.Null,"Reseller plan limits did not round-trip (null = unlimited).");
+        Assert((await api.PutAsJsonAsync($"/api/v1/admin/resellers/{Guid.NewGuid():D}/plan",new {planId,dryRun=true})).StatusCode==HttpStatusCode.NotFound,"Unknown reseller accepted.");
+        Assert((await api.DeleteAsync($"/api/v1/admin/reseller-plans/{planId:D}")).StatusCode==HttpStatusCode.NoContent,"Unused reseller plan was not deleted.");
+        Assert((await api.DeleteAsync($"/api/v1/admin/reseller-plans/{planId:D}")).StatusCode==HttpStatusCode.NotFound,"Second delete was not NotFound.");
+        Console.WriteLine("PASS reseller plan API: admin-only, validation, null limits and delete");
+    }
     Assert((await agentOne.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"First agent telemetry rejected.");
     Assert((await agentTwo.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"Second agent telemetry rejected.");
     Assert((await rogue.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Unregistered certificate accepted.");

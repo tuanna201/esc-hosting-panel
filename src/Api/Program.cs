@@ -86,6 +86,8 @@ MariaDbWebsiteDatabaseStore? websiteDatabases = null;
 MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
+MariaDbResellerPlanStore? resellerPlans = null;
+MariaDbPleskImportStore? pleskImport = null; // OFF unless ESC_PANEL_PLESK_IMPORT=1 (docs/plesk-migration.md)
 MariaDbSubscriptionRemovalStore? subscriptionRemovals = null;
 MariaDbSubscriptionOwnerStore? subscriptionOwners = null;
 MariaDbSubscriptionPurgeStore? subscriptionPurge = null;
@@ -97,6 +99,7 @@ MariaDbHostingMigrationStore? hostingMigrations = null;
 MariaDbWebsiteRetentionStore? websiteRetention = null;
 MariaDbRetentionVerificationLeases? retentionVerificationLeases = null;
 MariaDbGithubDeploymentStore? githubDeployments = null;
+MariaDbServerServiceStore? serviceCommands = null;
 byte[]? memberWebhookKey = null;
 if (accountAuthentication)
 {
@@ -267,6 +270,8 @@ if (accountAuthentication)
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
     servicePlans = new MariaDbServicePlanStore(db);
+    resellerPlans = new MariaDbResellerPlanStore(db);
+    if (config["ESC_PANEL_PLESK_IMPORT"] == "1") pleskImport = new MariaDbPleskImportStore(db);
     // Irreversible deletion of customer data stays OFF unless ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1 (see docs/subscription-removal.md).
     var subscriptionDataDeletion = config["ESC_PANEL_SUBSCRIPTION_DATA_DELETION"] == "1";
     subscriptionRemovals = new MariaDbSubscriptionRemovalStore(db, subscriptionDataDeletion);
@@ -286,6 +291,7 @@ if (accountAuthentication)
     websiteRetention = new MariaDbWebsiteRetentionStore(db);
     retentionVerificationLeases = new MariaDbRetentionVerificationLeases(db);
     githubDeployments = new MariaDbGithubDeploymentStore(db);
+    serviceCommands = new MariaDbServerServiceStore(db);
     if (config["ESC_PANEL_MIGRATION_COORDINATOR"] == "1")
     {
         builder.Services.AddSingleton(hostingMigrations!);
@@ -1935,6 +1941,45 @@ if (accountAuthentication)
         try{return ServerStateResponse(await alerts!.AcknowledgeAsync(session.AccountId,session.SessionId,alertId,token));}
         catch(ArgumentException){return Results.BadRequest();}
     });
+    // Server management: the fixed service allow-list and, only when ESC_PANEL_SERVICE_CONTROL=1, queued start/stop/restart.
+    app.MapGet("/api/v1/admin/server-services", async (HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token) is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        context.Response.Headers.CacheControl="no-store";
+        return Results.Ok(new{controlEnabled=config["ESC_PANEL_SERVICE_CONTROL"]=="1",services=ServerServiceCatalog.All.Select(x=>new{name=x.Name,display=x.Display,start=x.AllowStart,stop=x.AllowStop,restart=x.AllowRestart})});
+    });
+    // Read-only view of how alert notifications are configured (environment settings). No secrets are returned.
+    app.MapGet("/api/v1/admin/server-notifications", async (HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token) is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        context.Response.Headers.CacheControl="no-store";
+        var to=config["ESC_PANEL_ALERT_TO"];string? masked=null;
+        if(config["ESC_PANEL_ALERT_EMAIL"]=="1"&&!string.IsNullOrWhiteSpace(to)&&to.Contains('@'))
+        {var at=to.IndexOf('@');masked=(at>0?to[0].ToString():"")+"***"+to[at..];}
+        return Results.Ok(new{alertCenter=config["ESC_PANEL_ALERT_CENTER"]=="1",email=config["ESC_PANEL_ALERT_EMAIL"]=="1",recipient=masked});
+    });
+    app.MapGet("/api/v1/admin/servers/{serverId}/service-commands", async (string serverId,HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        try{var result=await serviceCommands!.ListAsync(session.AccountId,session.SessionId,serverId,token);return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPost("/api/v1/admin/servers/{serverId}/service-commands", async (string serverId,ServiceCommandRequest request,HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(config["ESC_PANEL_SERVICE_CONTROL"]!="1")return Results.StatusCode(StatusCodes.Status403Forbidden);
+        // The administrator must type the service name again; this is checked on the server, not only in the page.
+        if(request is null||!string.Equals(request.Confirm,request.Service,StringComparison.Ordinal))return Results.BadRequest();
+        try
+        {
+            var queued=await serviceCommands!.QueueAsync(session.AccountId,session.SessionId,serverId,request.Service??"",request.Action??"",request.Reason,token);
+            return queued.Result==AccountStateResult.Success?Results.Accepted(null,new{commandId=queued.CommandId}):ServerStateResponse(queued.Result);
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/admin/servers/fleet", async (HttpContext context,CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);
@@ -2156,6 +2201,72 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    // Plesk import (admin only, OFF unless ESC_PANEL_PLESK_IMPORT=1). The Plesk API key is read from the request body, used once and dropped.
+    async Task<IResult> PleskImportCall(HttpContext context, PleskImportRequest request, string action, bool apply, CancellationToken token)
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (pleskImport is null) return Results.NotFound(new { code = "plesk_import_disabled" });
+        context.Response.Headers.CacheControl = "no-store";
+        var actor = session.AccountId.ToString("D");
+        try
+        {
+            if (apply && request.Confirm != true) return Results.BadRequest(new { code = "confirm_required" });
+            var target = PleskTarget.Parse(request.Host, request.Port, request.Https, app.Configuration);
+            using var client = new PleskReadClient(target, request.ApiKey ?? "", app.Configuration["ESC_PANEL_PLESK_TLS_SHA256"]);
+            if (action == "plesk.import.test")
+            {
+                var platform = await client.TestAsync(token);
+                await LogDecision(actor, action, "success", token);
+                return Results.Ok(new { ok = true, platform });
+            }
+            var existing = await pleskImport.LoadExistingAsync(session.AccountId, session.SessionId, token);
+            if (existing is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            var snapshot = await client.ReadSnapshotAsync(token);
+            var plan = PleskImportPlanner.Plan(snapshot, existing, PleskImportPlanner.HostKey(target.Host));
+            if (!apply)
+            {
+                await LogDecision(actor, action, "success", token);
+                return Results.Ok(new { dryRun = true, summary = plan.Summary, items = plan.Items.Select(PleskItemView).ToList() });
+            }
+            var result = await pleskImport.ApplyAsync(session.AccountId, session.SessionId, PleskImportPlanner.HostKey(target.Host), plan, token);
+            if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Ok(new { dryRun = false, runId = result.Value.RunId, created = result.Value.Created, failed = result.Value.Failed, summary = plan.Summary, items = plan.Items.Select(PleskItemView).ToList() });
+        }
+        catch (PleskImportException ex)
+        {
+            await LogDecision(actor, action, "failure", token);
+            return Results.Json(new { code = ex.Code }, statusCode: StatusCodes.Status422UnprocessableEntity);
+        }
+    }
+    static object PleskItemView(PleskImportItem i) => new { kind = i.Kind, pleskRef = i.PleskRef, name = i.Name, action = i.Action, reason = i.Reason, warning = i.Warning, username = i.Username };
+    app.MapPost("/api/v1/admin/plesk-import/test", (PleskImportRequest request, HttpContext context, CancellationToken token) => PleskImportCall(context, request, "plesk.import.test", false, token));
+    app.MapPost("/api/v1/admin/plesk-import/preview", (PleskImportRequest request, HttpContext context, CancellationToken token) => PleskImportCall(context, request, "plesk.import.preview", false, token));
+    app.MapPost("/api/v1/admin/plesk-import/run", (PleskImportRequest request, HttpContext context, CancellationToken token) => PleskImportCall(context, request, "plesk.import.run", true, token));
+    app.MapGet("/api/v1/admin/plesk-import/runs", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (pleskImport is null) return Results.NotFound(new { code = "plesk_import_disabled" });
+        context.Response.Headers.CacheControl = "no-store";
+        var runs = await pleskImport.ListRunsAsync(session.AccountId, session.SessionId, token);
+        return runs is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(runs);
+    });
+    app.MapPost("/api/v1/admin/plesk-import/runs/{runId:guid}/rollback", async (Guid runId, PleskRollbackRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (pleskImport is null) return Results.NotFound(new { code = "plesk_import_disabled" });
+        if (request.Confirm != true) return Results.BadRequest(new { code = "confirm_required" });
+        context.Response.Headers.CacheControl = "no-store";
+        var (result, items) = await pleskImport.RollbackAsync(session.AccountId, session.SessionId, runId, token);
+        return result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Ok(new { items }),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            _ => Results.NotFound()
+        };
+    });
     app.MapGet("/api/v1/admin/resellers", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2165,6 +2276,7 @@ if (accountAuthentication)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    // Assigns or clears the reseller plan. dryRun previews the overuse; a plan below current usage needs confirmOveruse.
     app.MapPut("/api/v1/admin/resellers/{accountId:guid}/plan", async (Guid accountId, ResellerPlanRequest request, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2172,14 +2284,56 @@ if (accountAuthentication)
         context.Response.Headers.CacheControl = "no-store";
         try
         {
-            return await tenantAdmin!.SetResellerPlanAsync(session.AccountId, session.SessionId, accountId, request.PlanId, token) switch
+            var result = await resellerPlans!.AssignAsync(session.AccountId, session.SessionId, accountId, request.PlanId, request.DryRun, request.ConfirmOveruse, token);
+            return result?.Outcome switch
             {
-                AccountStateResult.Success => (IResult)Results.NoContent(),
-                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
-                AccountStateResult.NotFound => Results.NotFound(),
-                _ => Results.Conflict()
+                null => Results.StatusCode(StatusCodes.Status403Forbidden),
+                "notFound" => Results.NotFound(),
+                "notReseller" or "planUnavailable" => Results.Conflict(new { code = result.Outcome }),
+                _ => Results.Ok(result)
             };
         }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/reseller-plans", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await resellerPlans!.ListAsync(session.AccountId, session.SessionId, token);
+        return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/reseller-plans", async (ResellerPlanBody request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var (result, id) = await resellerPlans!.CreateAsync(session.AccountId, session.SessionId, request.PlanCode, request.DisplayName, request.Limits ?? new(null, null, null, null, null, null, null, null), request.OverusePolicy ?? "block", request.Permissions ?? new(true, true, true, true), token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { planId = id }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.Conflict(new { code = "plan_code_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/reseller-plans/{planId:guid}", async (Guid planId, ResellerPlanBody request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return ServerStateResponse(await resellerPlans!.UpdateAsync(session.AccountId, session.SessionId, planId, request.PlanCode, request.DisplayName, request.Enabled ?? true, request.Limits ?? new(null, null, null, null, null, null, null, null), request.OverusePolicy ?? "block", request.Permissions ?? new(true, true, true, true), token));
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/admin/reseller-plans/{planId:guid}", async (Guid planId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try { return ServerStateResponse(await resellerPlans!.DeleteAsync(session.AccountId, session.SessionId, planId, token)); }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
     app.MapGet("/api/v1/admin/resellers/{accountId:guid}", async (Guid accountId, HttpContext context, CancellationToken token) =>
@@ -2293,6 +2447,19 @@ if (agentMtls)
         if (identity is null) return Results.Unauthorized();
         try { return await telemetry!.PutAuthenticatedAsync(identity, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/agent/v1/service-commands/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if(config["ESC_PANEL_SERVICE_CONTROL"]!="1")return Results.NotFound();
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        var lease=await serviceCommands!.TryClaimAuthenticatedAsync(identity,token);
+        return lease is null?Results.NoContent():Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/service-commands/{commandId:guid}/complete", async (Guid commandId, AgentServiceCommandCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if(config["ESC_PANEL_SERVICE_CONTROL"]!="1")return Results.NotFound();
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        return await serviceCommands!.CompleteAuthenticatedAsync(identity,commandId,request.LeaseToken,request.Success,request.ResultState,request.ErrorCode,token)?Results.NoContent():Results.Conflict();
     });
     app.MapPost("/agent/v1/github-deployments/claim", async (HttpContext context, CancellationToken token) =>
     {
@@ -2878,6 +3045,8 @@ public record TenantMembershipRequest(bool? Assigned);
 public record CustomerMoveRequest(List<Guid>? AccountIds, string? OwnerId, string? Plan);
 public record CustomerConvertRequest(List<Guid>? AccountIds, string? Plan);
 public record AccountStateRequest(bool? Enabled);
+public sealed record ServiceCommandRequest(string? Service,string? Action,string? Confirm,string? Reason);
+public sealed record AgentServiceCommandCompletion(Guid LeaseToken,bool Success,string? ResultState,string? ErrorCode);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
 public record AgentExportFailure(Guid OperationId, Guid LeaseToken, string? ErrorCode);
@@ -2914,8 +3083,11 @@ public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,boo
 }
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
-public record ResellerPlanRequest(Guid? PlanId);
+public record ResellerPlanRequest(Guid? PlanId, bool DryRun = false, bool ConfirmOveruse = false);
+public sealed record ResellerPlanBody(string? PlanCode, string? DisplayName, bool? Enabled, ResellerPlanLimits? Limits, string? OverusePolicy, ResellerPlanPermissions? Permissions);
 public record SubscriptionOwnerRequest(string? TenantId, bool? Confirm);
+public record PleskImportRequest(string? Host,int? Port,bool? Https,string? ApiKey,bool? Confirm);
+public record PleskRollbackRequest(bool? Confirm);
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
