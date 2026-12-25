@@ -1,7 +1,7 @@
 import { ref, computed, watch, onUnmounted } from 'vue';
 import { isFresh, bytesLabel, alertReasonLabel } from './monitoring.js';
 import { explain } from './feedback.js';
-import { uptimeLabel, serviceStateLabel, gibLabel, diskRows, memoryPercent, serviceRows, availableActions, confirmationValid, commandStateLabel, auditPrefixes, filterAudit } from './serverManagement.js';
+import { uptimeLabel, serviceStateLabel, gibLabel, diskRows, memoryPercent, serviceRows, availableActions, confirmationValid, commandStateLabel, auditPrefixes, filterAudit } from './serverManagementHelpers.js';
 
 // Admin-only server management (Plesk "Tools & Settings" > server management). Reads fleet telemetry; the only write is a
 // queued start/stop/restart of an allow-listed service, which the server refuses unless service control is enabled.

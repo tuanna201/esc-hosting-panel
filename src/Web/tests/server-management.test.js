@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {uptimeLabel,serviceRows,availableActions,confirmationValid,diskRows,memoryPercent,filterAudit,SERVER_VIEWS,serviceStateLabel} from '../src/serverManagement.js';
+import {uptimeLabel,serviceRows,availableActions,confirmationValid,diskRows,memoryPercent,filterAudit,SERVER_VIEWS,serviceStateLabel} from '../src/serverManagementHelpers.js';
 import {visiblePages} from '../src/panelNavigation.js';
 const catalog=[{name:'W3SVC',display:'IIS',start:true,stop:false,restart:true},{name:'FTPSVC',display:'FTP',start:true,stop:true,restart:true},{name:'WAS',display:'WAS',start:false,stop:false,restart:false}];
 test('uptime label handles days, hours and invalid values',()=>{

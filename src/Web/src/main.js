@@ -33,7 +33,7 @@ import StatsLogsPage from './StatsLogsPage.js';
 import AccountUsage from './AccountUsage.js';
 import ToolsHub from './ToolsHub.js';
 import ServerManagement from './ServerManagement.js';
-import { SERVER_VIEWS } from './serverManagement.js';
+import { SERVER_VIEWS } from './serverManagementHelpers.js';
 
 const messages = {
   vi: { subtitle:'Bản thử nghiệm · Chỉ chạy cục bộ', health:'Trạng thái API', key:'Khóa thử nghiệm', metrics:'Tài nguyên máy API', load:'Đọc CPU, RAM, ổ đĩa và dịch vụ', memory:'RAM khả dụng / tổng', disk:'Ổ đĩa khả dụng / tổng', login:'Đăng nhập thử nghiệm', username:'Tên đăng nhập', password:'Mật khẩu', signin:'Đăng nhập', signout:'Đăng xuất', session:'Phiên hiện tại', jobs:'Công việc website', tenant:'Khách hàng', server:'Máy chủ', platform:'Nền tảng', name:'Tên website', host:'Tên miền', port:'Cổng', check:'Kiểm tra dữ liệu', enqueue:'Đưa vào hàng đợi', refresh:'Đọc danh sách', warning:'Công việc đang chờ không có nghĩa website đã được tạo. Agent chưa thực thi IIS.', failure:'Không thực hiện được yêu cầu', noJobs:'Chưa có công việc.',agentMetrics:'Tài nguyên agent',loadAgent:'Đọc tài nguyên agent',received:'Nhận lúc',expired:'Lease hết hạn — cần kiểm tra' },
