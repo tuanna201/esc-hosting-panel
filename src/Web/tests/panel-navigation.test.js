@@ -66,3 +66,11 @@ test('count badges read cheap list endpoints',()=>{
  assert.ok(Number.isNaN(reqs.plans.count({error:1})));
  assert.match(reqs.domainList.url,/size=1/);
 });
+test('Tenant menu entry is gone from the sidebar but the page stays routable for admins',()=>{
+ const all=mainGroups();
+ const shown=sidebarGroups(all).flatMap(g=>g.items);
+ assert.ok(!shown.some(i=>i.id==='tenants'),'tenants hidden from sidebar');
+ assert.ok(!shown.some(i=>/tenant/i.test(i.vi)||/tenant/i.test(i.en)),'no sidebar label says Tenant');
+ assert.ok(visiblePages(all,{role:'Admin'},false).some(i=>i.id==='tenants'));
+ assert.ok(!visiblePages(all,{role:'Customer'},false).some(i=>i.id==='tenants'));
+});
