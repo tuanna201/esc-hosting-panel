@@ -4,7 +4,7 @@ export const ACTIVITY_THROTTLE_MS = 5000;
 const EXTEND_MIN_GAP_MS = 20000;
 
 // Requests whose 401 means "wrong credentials", not "the session ended".
-const CREDENTIAL_ENDPOINTS = ['/api/v1/auth/login', '/api/v1/auth/reset-password', '/api/v1/auth/mfa/', '/api/v1/auth/device/resume', '/api/v1/auth/logout'];
+const CREDENTIAL_ENDPOINTS = ['/api/v1/auth/login', '/api/v1/auth/reset-password', '/api/v1/auth/forgot-password', '/api/v1/auth/change-password', '/api/v1/auth/mfa/', '/api/v1/auth/device/resume', '/api/v1/auth/logout'];
 
 // The server sends durations relative to its own clock; converting with the local clock avoids skew problems.
 export function parseSession(body, nowMs) {

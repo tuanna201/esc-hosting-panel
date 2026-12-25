@@ -66,6 +66,142 @@ Console.WriteLine("PASS public sign-in denies unenrolled MFA and preserves priva
     Assert(await resets.CreateLoginSessionAsync(id,freshSession,next,requireMfa:true,login:await accounts.VerifyAsync(name,after)), "Fresh MFA rejected");
     Console.WriteLine("PASS password reset, concurrency, revocation and replay checks");
 }
+{
+    // Administrator-issued temporary password: forced change, revocation, step-up independent store checks.
+    var adminStore=new MariaDbAccountAdminStore(db);var sessionStore=new MariaDbSessionStore(db);
+    var tname="temp-"+Guid.NewGuid().ToString("N");
+    var tid=await accounts.CreateAsync(tname,"original-password-12345",PanelRole.Customer,"fleet-tests");
+    var tsession=Guid.NewGuid();var tsession2=Guid.NewGuid();
+    Assert(await sessionStore.CreateAsync(tid,tsession,DateTime.UtcNow.AddMinutes(10)),"Temp fixture session");
+    Assert(await sessionStore.CreateAsync(tid,tsession2,DateTime.UtcNow.AddMinutes(10)),"Temp fixture session 2");
+    Assert((await adminStore.IssueTemporaryPasswordAsync(customer,customerSession,tid,false)).Result==AccountStateResult.Forbidden,"Non-admin issued a temporary password");
+    Assert((await adminStore.IssueTemporaryPasswordAsync(admin,session,admin,false)).Result==AccountStateResult.Conflict,"Admin issued a temporary password for self");
+    Assert((await adminStore.IssueTemporaryPasswordAsync(admin,session,Guid.NewGuid(),false)).Result==AccountStateResult.NotFound,"Unknown target accepted");
+    var (issuedResult,issued)=await adminStore.IssueTemporaryPasswordAsync(admin,session,tid,false);
+    Assert(issuedResult==AccountStateResult.Success&&issued is not null&&issued.Password.Length>=20&&issued.Username==tname,"Temporary password not issued");
+    Assert(await accounts.VerifyAsync(tname,"original-password-12345") is null,"Old password still works");
+    var verified=await accounts.VerifyAsync(tname,issued!.Password);
+    Assert(verified is { MustChangePassword: true },"Temporary password did not set the forced-change flag");
+    Assert(!await sessionStore.IsActiveAsync(tid,tsession),"Old session survived a temporary password");
+    var pending=Guid.NewGuid();await sessionStore.CreateAsync(tid,pending,DateTime.UtcNow.AddMinutes(10));
+    Assert(!await sessionStore.IsActiveAsync(tid,pending,false,false),"Pending-change session reached normal routes");
+    Assert(await sessionStore.IsActiveAsync(tid,pending,false,true),"Pending-change session cannot reach change-password");
+    Assert(await accounts.MustChangePasswordAsync(tid),"Flag not readable");
+    Assert(!await accounts.ChangePasswordAsync(tid,pending,"wrong-password-123456","brand-new-password-1"),"Wrong current password accepted");
+    Assert(!await accounts.ChangePasswordAsync(tid,pending,issued.Password,"short"),"Weak new password accepted");
+    Assert(!await accounts.ChangePasswordAsync(tid,pending,issued.Password,issued.Password),"Reusing the temporary password accepted");
+    Assert(await accounts.ChangePasswordAsync(tid,pending,issued.Password,"brand-new-password-1"),"Change of temporary password failed");
+    Assert(!await accounts.MustChangePasswordAsync(tid),"Flag not cleared");
+    Assert(await sessionStore.IsActiveAsync(tid,pending,false,false),"Current session lost after change");
+    Assert(await accounts.VerifyAsync(tname,issued.Password) is null&&await accounts.VerifyAsync(tname,"brand-new-password-1") is { MustChangePassword: false },"Passwords after change wrong");
+    Assert(await accounts.VerifyPasswordAsync(admin,"disposable-fleet-password-12345")&&!await accounts.VerifyPasswordAsync(admin,"nope-nope-nope-nope"),"Admin password re-check wrong");
+    // A disabled (e.g. Plesk-imported) account can be enabled in the same step.
+    await adminStore.SetEnabledAsync(admin,session,tid,false);
+    Assert(await accounts.VerifyAsync(tname,"brand-new-password-1") is null,"Disabled account signed in");
+    Assert((await adminStore.IssueTemporaryPasswordAsync(admin,session,tid,true)).Result==AccountStateResult.Success&&await accounts.VerifyAsync(tname,"brand-new-password-1") is null,"Enable+temporary failed");
+    await using(var audit=conn.CreateCommand()){audit.CommandText="SELECT COUNT(*) FROM audit_events WHERE target_id=@t AND action_name='account.password.temporary'";audit.Parameters.AddWithValue("@t",tid.ToString("D"));
+        Assert(Convert.ToInt32(await audit.ExecuteScalarAsync())==2,"Temporary password not audited");}
+    Assert(MariaDbAccountAdminStore.NewTemporaryPassword()!=MariaDbAccountAdminStore.NewTemporaryPassword(),"Temporary password not random");
+    Console.WriteLine("PASS administrator temporary password, forced change, revocation and audit");
+}
+{
+    // SMTP settings (encrypted password), e-mail reset tokens and a fake SMTP server. No real mail is ever sent.
+    var box=SecretBox.FromMasterKey(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+    var mailStore=new MariaDbMailSettingsStore(db,box);
+    var actor=admin;
+    var good=new MailSettings("smtp.example.invalid",587,"starttls","mailer",null,"noreply@example.invalid","ESC Panel");
+    Assert(!await mailStore.SaveAsync(actor,good with{Host="bad host"},"pw"),"Invalid host saved");
+    Assert(!await mailStore.SaveAsync(actor,good with{TlsMode="none"},"pw"),"Password over plain connection saved");
+    Assert(!await mailStore.SaveAsync(actor,good with{FromAddress="not-an-address"},null),"Invalid sender saved");
+    Assert(!await new MariaDbMailSettingsStore(db,null).SaveAsync(actor,good,"pw"),"Password saved without a settings key");
+    Assert(await mailStore.SaveAsync(actor,good,"S3cret-smtp-password"),"Settings not saved");
+    var view=await mailStore.GetAsync();
+    Assert(view is{PasswordSet:true,Host:"smtp.example.invalid",Port:587},"Settings view wrong");
+    Assert(!System.Text.Json.JsonSerializer.Serialize(view).Contains("S3cret"),"Password leaked through the view");
+    await using(var raw=conn.CreateCommand()){raw.CommandText="SELECT smtp_password_enc FROM mail_settings WHERE settings_id=1";var enc=(byte[])(await raw.ExecuteScalarAsync())!;
+        Assert(!System.Text.Encoding.UTF8.GetString(enc).Contains("S3cret")&&enc.Length>28,"SMTP password stored in clear");}
+    Assert((await mailStore.LoadForSendAsync())?.Password=="S3cret-smtp-password","Password did not round-trip");
+    Assert(await mailStore.SaveAsync(actor,good with{Port=2525},null)&&(await mailStore.LoadForSendAsync())?.Password=="S3cret-smtp-password","Null password did not keep the stored one");
+    Assert(await new MariaDbMailSettingsStore(db,SecretBox.FromMasterKey(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32))).LoadForSendAsync() is null,"Wrong key decrypted the password");
+    Assert(await mailStore.SaveAsync(actor,good,"")&&(await mailStore.GetAsync())!.PasswordSet==false,"Password not cleared");
+
+    // Fake SMTP server on a random loopback port.
+    var listener=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,0);listener.Start();
+    var received=new System.Collections.Concurrent.ConcurrentQueue<(string To,string Data)>();
+    _=Task.Run(async()=>{while(true){System.Net.Sockets.TcpClient c;try{c=await listener.AcceptTcpClientAsync();}catch{return;}
+        _=Task.Run(async()=>{using(c){using var st=c.GetStream();using var rd=new StreamReader(st,System.Text.Encoding.ASCII);using var wr=new StreamWriter(st,System.Text.Encoding.ASCII){NewLine="\r\n",AutoFlush=true};
+            await wr.WriteLineAsync("220 fake");string to="";string? line;
+            while((line=await rd.ReadLineAsync())!=null){
+                if(line.StartsWith("EHLO")||line.StartsWith("HELO"))await wr.WriteLineAsync("250 fake");
+                else if(line.StartsWith("MAIL"))await wr.WriteLineAsync("250 ok");
+                else if(line.StartsWith("RCPT")){to=line[(line.IndexOf('<')+1)..line.IndexOf('>')];await wr.WriteLineAsync("250 ok");}
+                else if(line=="DATA"){await wr.WriteLineAsync("354 go");var sb=new System.Text.StringBuilder();while((line=await rd.ReadLineAsync())!=null&&line!=".")sb.AppendLine(line);received.Enqueue((to,sb.ToString()));await wr.WriteLineAsync("250 queued");}
+                else if(line=="QUIT"){await wr.WriteLineAsync("221 bye");break;}
+                else await wr.WriteLineAsync("250 ok");}}});}});
+    var fakePort=((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    var fake=new MailSettings("127.0.0.1",fakePort,"none",null,null,"noreply@example.invalid","ESC Panel");
+    string BodyOf(string mime){var all=new System.Text.StringBuilder();var lines=mime.Replace("\r","").Split('\n');for(var i=0;i<lines.Length;i++){if(!lines[i].StartsWith("Content-Transfer-Encoding: base64"))continue;i+=2;var b64=new System.Text.StringBuilder();while(i<lines.Length&&!lines[i].StartsWith("--")){b64.Append(lines[i]);i++;}all.Append(System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64.ToString())));}return all.ToString();}
+
+    var resetStore=new MariaDbPasswordResetStore(db);
+    var rname="mail-"+Guid.NewGuid().ToString("N")[..12];var email=rname+"@example.test";
+    var rid=await accounts.CreateAsync(rname,"original-password-12345",PanelRole.Customer,"fleet-tests");
+    await Sql("INSERT INTO account_contact_profiles(account_id,contact_name,email,updated_utc) VALUES(@a,'Test',@e,UTC_TIMESTAMP(6))",("@a",rid.ToString("D")),("@e",email));
+    Assert((await resetStore.IssueAsync("nobody-"+rname)).Count==0&&(await resetStore.IssueAsync("")).Count==0&&(await resetStore.IssueAsync(null)).Count==0,"Unknown identifier produced a link");
+    var firstCount=(await resetStore.IssueAsync(rname.ToUpperInvariant())).Count;
+    var byEmail=await resetStore.IssueAsync(email.ToUpperInvariant());
+    Assert(firstCount==0&&byEmail.Count==1,"Lookup rules wrong (username is case-sensitive, e-mail is not)");
+    var link1=byEmail[0];
+    Assert(link1.Token.Length==43&&link1.Email==email,"Token or recipient wrong");
+    await using(var raw=conn.CreateCommand()){raw.CommandText="SELECT COUNT(*) FROM password_reset_tokens WHERE account_id=@a AND token_digest=@d";raw.Parameters.AddWithValue("@a",rid.ToString("D"));raw.Parameters.AddWithValue("@d",System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(link1.Token)));
+        Assert(Convert.ToInt32(await raw.ExecuteScalarAsync())==1,"Token not stored as SHA-256 digest");raw.CommandText="SELECT COUNT(*) FROM password_reset_tokens WHERE account_id=@a AND HEX(token_digest)=@t";raw.Parameters.AddWithValue("@t",link1.Token);Assert(Convert.ToInt32(await raw.ExecuteScalarAsync())==0,"Raw token stored");}
+    Assert((link1.ExpiresUtc-DateTime.UtcNow)<=TimeSpan.FromMinutes(60)&&(link1.ExpiresUtc-DateTime.UtcNow)>TimeSpan.FromMinutes(30),"Expiry not 30-60 minutes");
+    Assert((await resetStore.InspectAsync(link1.Token))is{Valid:true,NeedsMfa:false},"Fresh token invalid");
+    var link2=(await resetStore.IssueAsync(rname))[0];
+    Assert(!(await resetStore.InspectAsync(link1.Token)).Valid&&(await resetStore.InspectAsync(link2.Token)).Valid,"New link did not invalidate the old one");
+    var link3=(await resetStore.IssueAsync(rname))[0];
+    Assert((await resetStore.IssueAsync(rname)).Count==0,"Per-account hourly cap not applied");
+    Assert((await resetStore.IssueAsync(rname,ignoreHourlyCap:true)).Count==1,"Admin invite blocked by hourly cap");
+    var live=(await resetStore.IssueAsync(rname,ignoreHourlyCap:true))[0];
+    var tot=new MariaDbTotpStore(db,null);
+    var rsess=Guid.NewGuid();await new MariaDbSessionStore(db).CreateAsync(rid,rsess,DateTime.UtcNow.AddMinutes(10));
+    Assert(await tot.ResetPasswordWithTokenAsync("short","",  "new-password-123456",false) is null&&await tot.ResetPasswordWithTokenAsync(link1.Token,null,"new-password-123456",false) is null,"Used or malformed token accepted");
+    Assert(await tot.ResetPasswordWithTokenAsync(live.Token,null,"short",false) is null,"Weak password accepted by e-mail reset");
+    await Sql("UPDATE password_reset_tokens SET expires_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 MINUTE) WHERE token_digest=@d",("@d",System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(live.Token))));
+    Assert(await tot.ResetPasswordWithTokenAsync(live.Token,null,"new-password-123456",false) is null,"Expired token accepted");
+    var fresh=(await resetStore.IssueAsync(rname,ignoreHourlyCap:true))[0];
+    Assert(await tot.ResetPasswordWithTokenAsync(fresh.Token,null,"new-password-123456",false)==rid,"E-mail reset failed");
+    Assert(await tot.ResetPasswordWithTokenAsync(fresh.Token,null,"another-password-123",false) is null,"Token reused");
+    Assert(!await new MariaDbSessionStore(db).IsActiveAsync(rid,rsess),"Session survived the reset");
+    Assert(await accounts.VerifyAsync(rname,"original-password-12345") is null&&await accounts.VerifyAsync(rname,"new-password-123456") is not null,"Password not replaced");
+
+    // Accounts with MFA still need their code unless the MFA switch is on; disabled accounts get nothing.
+    using var prot=new TotpSecretProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32),1);
+    var totp2=new MariaDbTotpStore(db,prot);var sec=TotpAuthenticator.CreateSecret();
+    await Sql("INSERT INTO account_totp(account_id,encrypted_secret,key_version,enabled,last_counter,created_utc) VALUES(@id,@s,1,1,-1,UTC_TIMESTAMP(6))",("@id",rid.ToString("D")),("@s",prot.Protect(rid,sec)));
+    var mfaLink=(await resetStore.IssueAsync(rname,ignoreHourlyCap:true))[0];
+    Assert((await resetStore.InspectAsync(mfaLink.Token))is{Valid:true,NeedsMfa:true},"MFA requirement not reported");
+    Assert(await totp2.ResetPasswordWithTokenAsync(mfaLink.Token,null,"mfa-password-123456",false) is null&&await totp2.ResetPasswordWithTokenAsync(mfaLink.Token,"000000","mfa-password-123456",false) is null,"MFA account reset without a valid code");
+    var goodCode=TotpAuthenticator.GenerateCode(sec,DateTimeOffset.UtcNow.ToUnixTimeSeconds()/30);
+    Assert(await totp2.ResetPasswordWithTokenAsync(mfaLink.Token,goodCode,"mfa-password-123456",false)==rid,"MFA account reset with a valid code failed");
+    var switchLink=(await resetStore.IssueAsync(rname,ignoreHourlyCap:true))[0];
+    Assert(await totp2.ResetPasswordWithTokenAsync(switchLink.Token,null,"switch-password-12345",true)==rid,"Reset with MFA switched off failed");
+    await Sql("UPDATE panel_accounts SET enabled=0 WHERE account_id=@a",("@a",rid.ToString("D")));
+    Assert((await resetStore.IssueAsync(rname,ignoreHourlyCap:true)).Count==0,"Disabled account got a link");
+
+    // Real SMTP client against the fake server: recipient, Vietnamese subject/body and the configured link host.
+    var sender=new SmtpMailSender();
+    var url=PasswordResetEmail.Link("panel.example.invalid","A".PadRight(43,'b'));
+    Assert(url=="https://panel.example.invalid/#reset="+"A".PadRight(43,'b'),"Reset link format changed");
+    var msg=PasswordResetEmail.Build(url!,"khach.hang",45);
+    await sender.SendAsync(fake,"khach@example.test",msg.Subject,msg.Text,msg.Html,CancellationToken.None);
+    Assert(received.TryDequeue(out var mail)&&mail.To=="khach@example.test","Fake SMTP did not receive the message");
+    var decoded=BodyOf(mail.Data);
+    Assert(decoded.Contains("https://panel.example.invalid/#reset=")&&decoded.Contains("45 phút")&&decoded.Contains("<a href="),"Mail lacks link, expiry or HTML part");
+    var failed=false;try{await sender.SendAsync(good with{Host="127.0.0.1",Port=1,TlsMode="none",Username=null},"x@example.test","s","t","h",CancellationToken.None);}catch(Exception){failed=true;}
+    Assert(failed,"SMTP failure not reported");
+    listener.Stop();
+    Console.WriteLine("PASS SMTP settings encryption, e-mail reset tokens (hashed, single-use, expiring, MFA, caps) and fake SMTP delivery");
+}
 var servers=new MariaDbWindowsServerStore(db);var telemetry=new MariaDbTelemetryStore(db);var agentStore=new MariaDbAgentStore(db);
 var tenant="fleet-"+Guid.NewGuid().ToString("N");
 await Sql("INSERT INTO panel_tenants(tenant_id,display_name,created_utc) VALUES(@t,'Fleet test',UTC_TIMESTAMP(6))",("@t",tenant));
