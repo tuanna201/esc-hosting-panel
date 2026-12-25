@@ -129,10 +129,11 @@ async function run() {
     const newRow = subscriptions.getByRole('row').filter({ hasText: subscriptionName });
     await newRow.locator('[title="Hoạt động"]').waitFor();
     for (const [action, desired, visibleStatus] of [
-      ['Tạm ngưng', 'suspended', 'Tạm ngưng'], ['Kích hoạt', 'active', 'Hoạt động']
+      ['Đình chỉ', 'suspended', 'Tạm ngưng'], ['Kích hoạt', 'active', 'Hoạt động']
     ]) {
       await newRow.getByRole('checkbox').check();
       await subscriptions.getByRole('button', { name: 'Đặt trạng thái', exact: true }).click();
+      await subscriptions.locator('[data-status="' + desired + '"]').click();
       await subscriptions.getByRole('heading', { name: new RegExp(action) }).waitFor();
       const [saved] = await Promise.all([
         page.waitForResponse(r => r.request().method() === 'PUT' &&
