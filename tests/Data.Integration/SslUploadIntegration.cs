@@ -116,6 +116,8 @@ INSERT INTO website_ssl_policies(site_id,mode,provider,renew_before_days,updated
         Check(await store.TryClaimAuthenticatedAsync(agent) is null, "expired upload is not handed out");
         Check(await Scalar(conn, "SELECT CONCAT(state,'/',last_error_code) FROM website_ssl_orders WHERE order_id=@o", ("@o", D(third.OrderId.Value))) == "failed/upload-expired", "expired upload fails with a clear code");
         Check(await Scalar(conn, "SELECT COUNT(*) FROM ssl_upload_secrets WHERE order_id=@o", ("@o", D(third.OrderId.Value))) == "0", "expired secret purged");
+        // Leave no automatic-mode site without an order behind: other suites share this database and count renewal candidates.
+        await Exec(conn, "UPDATE website_ssl_policies SET mode='off' WHERE site_id IN (@a,@b)", ("@a", D(auto.Site)), ("@b", D(plain.Site)));
         Check(foreign.Site != Guid.Empty, "fixture");
         Console.WriteLine("PASS customer certificate upload store: sealing, isolation, claim-once, expiry, ACME separation");
     }
