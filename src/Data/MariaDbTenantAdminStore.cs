@@ -142,6 +142,50 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         return rows;
     }
 
+    public async Task<IReadOnlyList<PlanNoticeRow>?> ListPlanNoticesAsync(Guid actorId, Guid sessionId, bool includeAcknowledged, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        // Only the notice for the subscription's current end date, and only while it is still active: renewing (new end date) retires old notices.
+        cmd.CommandText = """
+            SELECT n.notice_id,n.subscription_id,s.tenant_id,t.display_name,s.display_name,n.ends_utc,n.threshold_days,n.created_utc,n.acknowledged_utc
+            FROM plan_expiry_notices n
+            JOIN hosting_subscriptions s ON s.subscription_id=n.subscription_id AND s.status='active' AND s.ends_utc=n.ends_utc
+            JOIN panel_tenants t ON t.tenant_id=s.tenant_id
+            WHERE (@all=1 OR n.acknowledged_utc IS NULL)
+            ORDER BY n.threshold_days,s.display_name LIMIT 500
+            """;
+        cmd.Parameters.AddWithValue("@all", includeAcknowledged ? 1 : 0);
+        var rows = new List<PlanNoticeRow>();
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                rows.Add(new(Guid.Parse(reader.GetString(0)), Guid.Parse(reader.GetString(1)), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                    DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc), reader.GetInt32(6), DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
+                    reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc)));
+        await tx.CommitAsync(token);
+        return rows;
+    }
+
+    public async Task<AccountStateResult> AcknowledgePlanNoticeAsync(Guid actorId, Guid sessionId, Guid noticeId, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return AccountStateResult.Forbidden;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "UPDATE plan_expiry_notices SET acknowledged_utc=UTC_TIMESTAMP(6),acknowledged_by=@actor WHERE notice_id=@id AND acknowledged_utc IS NULL";
+        cmd.Parameters.AddWithValue("@actor", actorId.ToString("D"));
+        cmd.Parameters.AddWithValue("@id", noticeId.ToString("D"));
+        var changed = await cmd.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return changed == 1 ? AccountStateResult.Success : AccountStateResult.NotFound;
+    }
+
     public async Task<AccountStateResult> AcknowledgeSslNoticeAsync(Guid actorId, Guid sessionId, Guid noticeId, CancellationToken token = default)
     {
         await using var conn = MariaDbConnections.Create(connectionString);

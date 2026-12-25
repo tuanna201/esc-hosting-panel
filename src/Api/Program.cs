@@ -358,6 +358,12 @@ if (accountAuthentication)
         builder.Services.AddSingleton(new MariaDbSslNotices(db));
         builder.Services.AddHostedService<SslExpiryNoticeService>();
     }
+    // Plan end-date reminders: same shape, database-only, in-panel only. ESC_PANEL_PLAN_EXPIRY_NOTICES=0 turns the worker off.
+    if (config["ESC_PANEL_PLAN_EXPIRY_NOTICES"] != "0")
+    {
+        builder.Services.AddSingleton(new MariaDbPlanExpiryNotices(db));
+        builder.Services.AddHostedService<PlanExpiryNoticeService>();
+    }
     recovery = new MariaDbJobRecoveryStore(db);
 }
 var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" || productionAgentMtls;
@@ -1651,6 +1657,22 @@ if (accountAuthentication)
         if (session is null) return Results.Unauthorized();
         var result = await tenantAdmin!.AcknowledgeSslNoticeAsync(session.AccountId, session.SessionId, noticeId, token);
         if (result == AccountStateResult.Success) await LogDecision(session.AccountId.ToString("D"), "ssl.notice.acknowledge", "success", token, noticeId.ToString("D"));
+        return result switch { AccountStateResult.Success => Results.NoContent(), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), _ => Results.NotFound() };
+    });
+    app.MapGet("/api/v1/admin/plan-expiry-notices", async (bool? all, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var rows = await tenantAdmin!.ListPlanNoticesAsync(session.AccountId, session.SessionId, all == true, token);
+        return rows is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(rows);
+    });
+    app.MapPost("/api/v1/admin/plan-expiry-notices/{noticeId:guid}/acknowledge", async (Guid noticeId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await tenantAdmin!.AcknowledgePlanNoticeAsync(session.AccountId, session.SessionId, noticeId, token);
+        if (result == AccountStateResult.Success) await LogDecision(session.AccountId.ToString("D"), "plan.notice.acknowledge", "success", token, noticeId.ToString("D"));
         return result switch { AccountStateResult.Success => Results.NoContent(), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), _ => Results.NotFound() };
     });
     app.MapGet("/api/v1/admin/ssl-overview", async (HttpContext context, CancellationToken token) =>
