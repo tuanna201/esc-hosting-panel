@@ -23,6 +23,7 @@ builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddFixedWindowLimiter("password-reset", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("local-login", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
+    options.AddFixedWindowLimiter("dns-check", limiter => { limiter.PermitLimit = 30; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("login-as", limiter => { limiter.PermitLimit = 20; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("device-resume", limiter => { limiter.PermitLimit = 30; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("partner-api", limiter => { limiter.PermitLimit = 120; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
@@ -1950,6 +1951,26 @@ if (accountAuthentication)
         return Results.Ok(new{controlEnabled=config["ESC_PANEL_SERVICE_CONTROL"]=="1",services=ServerServiceCatalog.All.Select(x=>new{name=x.Name,display=x.Display,start=x.AllowStart,stop=x.AllowStop,restart=x.AllowRestart})});
     });
     // Read-only view of how alert notifications are configured (environment settings). No secrets are returned.
+    // Read-only DNS diagnostics: resolves A/AAAA of a hostname with a short timeout. Admin only, rate limited, never writes DNS.
+    app.MapGet("/api/v1/admin/dns-check", async (string? host, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token) is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        context.Response.Headers.CacheControl="no-store";
+        host=host?.Trim().ToLowerInvariant();
+        if(!DnsCheck.IsValidHostname(host))return Results.BadRequest();
+        var expected=DnsCheck.ParseExpected(config["ESC_PANEL_DNS_EXPECTED_IPS"]);
+        IPAddress[] found;
+        using(var timeout=CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(4));
+            try{found=await Dns.GetHostAddressesAsync(host!,timeout.Token);}
+            catch(System.Net.Sockets.SocketException){found=Array.Empty<IPAddress>();}
+            catch(OperationCanceledException) when(!token.IsCancellationRequested){found=Array.Empty<IPAddress>();}
+        }
+        var addresses=found.Select(x=>x.IsIPv4MappedToIPv6?x.MapToIPv4():x).Distinct().Take(16).ToList();
+        return Results.Ok(new{host,status=DnsCheck.Evaluate(addresses,expected),addresses=addresses.Select(x=>x.ToString()),expected=expected.Select(x=>x.ToString())});
+    }).RequireRateLimiting("dns-check");
     app.MapGet("/api/v1/admin/server-notifications", async (HttpContext context,CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();

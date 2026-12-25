@@ -20,3 +20,7 @@ They are visible and callable only for an active **Admin** session; customers an
 * Migration `056_server_service_commands.sql` (the runner requires gapless numbers; it follows 054 reseller plans and 055 Plesk import) creates `server_service_commands`. Rolling back the panel leaves the table unused.
 
 Firewall, Windows updates and reboot remain **Sắp có** (planned, not implemented).
+
+## DNS check (read-only)
+
+The Domains page has a "Check DNS" link per domain. The API resolves A/AAAA for the hostname (4 second limit, 30 requests per minute, admin only) and, if `ESC_PANEL_DNS_EXPECTED_IPS` lists the public addresses of the hosting servers (comma separated), says whether the domain points to them. It never writes DNS. DNS and mail remain with an external provider by decision; DNS records are not edited here.

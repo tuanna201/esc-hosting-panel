@@ -10,7 +10,7 @@ export default {
   const rows=ref([]), total=ref(0), page=ref(0), size=ref(25), search=ref(''), appliedSearch=ref('');
   const loading=ref(false), saving=ref(false), error=ref(''), message=ref('');
   const checked=ref([]), statusMenu=ref(false), statusPlan=ref(null), statusBusy=ref(false), statusResults=ref([]), dnsDismissed=ref(false);
-  const removeBusy=ref(false), removeResults=ref([]);
+  const removeBusy=ref(false), removeResults=ref([]), dnsChecks=ref({});
   const dialog=ref(null), mode=ref(''), tenantId=ref(''), assigned=ref(true);
   const customers=ref([]), tenants=ref([]), hostname=ref('');
   const primaryDomain=ref(''), primaryTemp=ref(false), primarySetup=ref(false), childSaving=ref(false);
@@ -29,6 +29,29 @@ export default {
   const removeHint=computed(()=>!hasSelection.value?t('Chọn ít nhất một tên miền phụ hoặc bí danh','Select at least one subdomain or alias'):
    removeBlocked.value?t('Tên miền chính chỉ gỡ cùng website: dùng Gỡ bỏ ở trang Thuê bao','A primary domain goes away with its website: use Remove on the Subscriptions page'):
    t('Gỡ các tên miền phụ/bí danh đã chọn','Remove the selected subdomains/aliases'));
+  // Read-only: resolves the hostname from the panel server and compares with the configured hosting addresses.
+  async function checkDns(row){
+   const key=row.hostname;
+   if(dnsChecks.value[key]?.busy)return;
+   dnsChecks.value={...dnsChecks.value,[key]:{busy:true}};
+   try{
+    const response=await fetch('/api/v1/admin/dns-check?host='+encodeURIComponent(key),{headers:{Authorization:'Bearer '+props.token},cache:'no-store',signal:controller.signal});
+    if(!response.ok)throw new Error('HTTP '+response.status);
+    const body=await response.json();
+    dnsChecks.value={...dnsChecks.value,[key]:{busy:false,status:body.status,addresses:body.addresses||[],expected:body.expected||[]}};
+   }catch(e){
+    if(e?.name!=='AbortError')dnsChecks.value={...dnsChecks.value,[key]:{busy:false,status:'error'}};
+   }
+  }
+  const dnsText=row=>{
+   const c=dnsChecks.value[row.hostname];
+   if(!c||c.busy)return '';
+   const ips=(c.addresses||[]).join(', ');
+   return c.status==='match'?t('DNS đúng: ','DNS OK: ')+ips:
+    c.status==='mismatch'?t('DNS trỏ sai: ','DNS points elsewhere: ')+ips+' ('+t('cần ','expected ')+(c.expected||[]).join(', ')+')':
+    c.status==='resolved-unchecked'?t('Phân giải được: ','Resolves to: ')+ips+t(' (chưa cấu hình IP máy chủ để so sánh)',' (no server IPs configured to compare)'):
+    c.status==='unresolved'?t('Chưa phân giải được tên miền','Hostname does not resolve'):t('Không kiểm tra được DNS','DNS check failed');
+  };
   function openRemove(){
    if(!canRemove.value)return;
    removeResults.value=[];error.value='';message.value='';
@@ -168,7 +191,7 @@ export default {
    load(true);
   }
   return {rows,total,page,size,search,loading,saving,error,message,dialog,mode,tenantId,assigned,
-   owners,owner,selected,selectedRows,allChecked,dnsRows,hasSelection,checked,statusMenu,statusPlan,statusBusy,statusResults,dnsDismissed,removeBusy,removeResults,removable,canRemove,removeHint,openRemove,applyRemove,toggleAll,openStatus,applyStatus,hostname,primaryDomain,primaryTemp,primarySetup,childSaving,t,pageCount,bytes,domainStatus,load,move,addPrimary,reserve,close,save,onCreated};
+   dnsChecks,checkDns,dnsText,owners,owner,selected,selectedRows,allChecked,dnsRows,hasSelection,checked,statusMenu,statusPlan,statusBusy,statusResults,dnsDismissed,removeBusy,removeResults,removable,canRemove,removeHint,openRemove,applyRemove,toggleAll,openStatus,applyStatus,hostname,primaryDomain,primaryTemp,primarySetup,childSaving,t,pageCount,bytes,domainStatus,load,move,addPrimary,reserve,close,save,onCreated};
  },
  template:`<section class="customer-page admin-domain-page">
  <div class="customer-heading"><div><h2>{{t('Tên miền','Domains')}}</h2><p>{{t('Quản lý tên miền theo website và khách hàng.','Manage domains by website and customer.')}}</p></div></div>
@@ -201,7 +224,7 @@ export default {
    <td><input type="checkbox" v-model="checked" :value="row.domainId" :disabled="row.removed" :aria-label="row.hostname"></td>
    <td><strong>{{row.hostname}}</strong><br><small>{{row.kind==='primary'?t('Tên miền chính','Primary'):row.kind==='alias'?t('Bí danh','Alias'):t('Tên miền phụ','Subdomain')}}</small></td>
    <td>{{row.customerName}}<br><small>{{row.tenantId}}</small></td><td>{{bytes(row.diskBytes)}}</td><td>{{bytes(row.bandwidthBytes)}}</td>
-   <td>{{domainStatus(row)}}<br v-if="!row.removed&&row.kind!=='primary'"><small v-if="!row.removed&&row.kind!=='primary'" data-role="dns-row" :title="t('Cần cấu hình DNS và binding IIS','DNS and IIS binding need configuration')">⚠ {{t('DNS cần chú ý','DNS needs attention')}}</small></td>
+   <td>{{domainStatus(row)}}<br v-if="!row.removed&&row.kind!=='primary'"><small v-if="!row.removed&&row.kind!=='primary'" data-role="dns-row" :title="t('Cần cấu hình DNS và binding IIS','DNS and IIS binding need configuration')">⚠ {{t('DNS cần chú ý','DNS needs attention')}}</small><template v-if="!row.removed"><br><button type="button" class="linklike" data-action="dns-check" :disabled="dnsChecks[row.hostname]?.busy" @click="checkDns(row)">{{t('Kiểm tra DNS','Check DNS')}}</button> <small v-if="dnsText(row)" data-role="dns-result" :data-status="dnsChecks[row.hostname]?.status">{{dnsText(row)}}</small></template></td>
    <td><div class="actions"><button type="button" class="language" @click="$emit('manage',row,'websites')">{{t('Website','Website')}}</button>
    <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'files')">{{t('Tệp','Files')}}</button>
    <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'transfer')">FTP</button>
