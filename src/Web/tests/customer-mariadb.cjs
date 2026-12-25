@@ -102,12 +102,13 @@ async function run() {
     await domains.getByText(domain, { exact: true }).waitFor();
     await domains.getByText(additionalDomain, { exact: true }).waitFor();
     await page.locator('nav').getByRole('button', { name: 'Đại lý', exact: true }).click();
-    await page.getByRole('button', { name: '+ Thêm đại lý' }).click();
-    const resellerForm = page.locator('.customer-page form');
-    await resellerForm.getByLabel('Tên đăng nhập').fill(reseller);
-    await resellerForm.getByLabel('Mật khẩu').fill(password);
-    await resellerForm.getByRole('button', { name: 'Tạo đại lý', exact: true }).click();
-    await page.getByRole('cell', { name: reseller, exact: true }).waitFor();
+    await page.getByRole('button', { name: /Thêm đại lý/ }).click();
+    const resellerForm = page.locator('.resellers-page form');
+    await resellerForm.getByLabel('Tên người dùng *', { exact: true }).fill(reseller);
+    await resellerForm.getByLabel('Mật khẩu *', { exact: true }).fill(password);
+    await resellerForm.getByLabel('Nhập lại mật khẩu *', { exact: true }).fill(password);
+    await resellerForm.getByRole('button', { name: 'Đồng ý', exact: true }).click();
+    await page.locator('.resellers-page').getByRole('button', { name: reseller, exact: true }).waitFor();
 
     await page.locator('nav').getByRole('button', { name: 'Thuê bao', exact: true }).click();
     const subscriptions = page.locator('.subscriptions-page');
