@@ -10,8 +10,11 @@ public sealed record AgentTelemetry(HostSnapshot Host, IReadOnlyList<ServiceSnap
     public IReadOnlyList<ProcessSummary>? Processes { get; init; }
     public NetworkSummary? Network { get; init; }
     public IReadOnlyList<DatabaseEngineSnapshot>? DatabaseEngines { get; init; }
-    public AgentTelemetry ForTenant() => this with { Processes = null, Network = null };
-    public AgentTelemetry ForHistory() => this with { Processes = null };
+    // Optional, admin-only: allow-listed service states and machine uptime for the server management pages.
+    public IReadOnlyList<ServiceSnapshot>? ServiceCatalog { get; init; }
+    public long? UptimeSeconds { get; init; }
+    public AgentTelemetry ForTenant() => this with { Processes = null, Network = null, ServiceCatalog = null, UptimeSeconds = null };
+    public AgentTelemetry ForHistory() => this with { Processes = null, ServiceCatalog = null };
 }
 public static class HostMetrics
 {

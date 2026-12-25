@@ -60,7 +60,7 @@ Thuê bao thuộc đại lý hoặc thuộc chủ không nhập được sẽ b�
 
 ## 6. Bảng/migration
 
-`054_plesk_import.sql`: `plesk_import_runs`, `plesk_import_items` (thêm mới, không sửa bảng cũ).
+`055_plesk_import.sql`: `plesk_import_runs`, `plesk_import_items` (thêm mới, không sửa bảng cũ).
 
 ## 7. Cấu hình
 

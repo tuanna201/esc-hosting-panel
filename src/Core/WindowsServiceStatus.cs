@@ -21,7 +21,10 @@ public static class WindowsServiceStatus
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseServiceHandle(IntPtr handle);
-    public static IReadOnlyList<ServiceSnapshot> Collect()
+    public static IReadOnlyList<ServiceSnapshot> Collect() => Query(ServiceNames);
+    // Read-only state of every service in the fixed allow-list (see ServerServiceCatalog).
+    public static IReadOnlyList<ServiceSnapshot> CollectCatalog() => Query(ServerServiceCatalog.All.Select(service => service.Name).ToArray());
+    private static IReadOnlyList<ServiceSnapshot> Query(IReadOnlyList<string> ServiceNames)
     {
         if (!OperatingSystem.IsWindows()) return ServiceNames.Select(name => new ServiceSnapshot(name, "unsupported")).ToArray();
         var manager = OpenSCManager(null, null, ScManagerConnect);

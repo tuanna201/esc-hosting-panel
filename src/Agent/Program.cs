@@ -171,6 +171,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
             var collectUsage = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_USAGE") == "DISPOSABLE_VM_ONLY";
             var executeFsrm = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM") == "DISPOSABLE_VM_ONLY";
+            var executeServiceControl = WindowsServiceControl.Enabled && remoteUri is null;
             var executeGithubDeploy = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_GITHUB_DEPLOY") == "DISPOSABLE_VM_ONLY";
             var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
@@ -191,7 +192,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             {
                 try
                 {
-                    await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()) { Processes = AdvancedHostMetrics.CollectProcesses(), Network = await AdvancedHostMetrics.CollectNetworkAsync(token), DatabaseEngines = await DatabaseCapabilityProbe.CollectAsync(token) }, token);
+                    await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()) { Processes = AdvancedHostMetrics.CollectProcesses(), Network = await AdvancedHostMetrics.CollectNetworkAsync(token), DatabaseEngines = await DatabaseCapabilityProbe.CollectAsync(token), ServiceCatalog = WindowsServiceStatus.CollectCatalog(), UptimeSeconds = Environment.TickCount64 / 1000 }, token);
                     if(executeFsrm && DateTime.UtcNow>=nextFsrmUtc)
                     {
                         var fsrm=await client.ReconcileFsrmAsync(privateRoot!,token);
@@ -207,6 +208,11 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var operation = await client.RunWebsiteOperationOnceAsync(privateRoot!, token);
                         logger.LogInformation("Lab website operation result: {Result}", operation);
+                    }
+                    if (executeServiceControl)
+                    {
+                        var serviceCommand = await client.RunServiceCommandOnceAsync(token);
+                        logger.LogInformation("Service command result: {Result}", serviceCommand);
                     }
                     if (executeGithubDeploy)
                     {

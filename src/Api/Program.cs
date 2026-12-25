@@ -99,6 +99,7 @@ MariaDbHostingMigrationStore? hostingMigrations = null;
 MariaDbWebsiteRetentionStore? websiteRetention = null;
 MariaDbRetentionVerificationLeases? retentionVerificationLeases = null;
 MariaDbGithubDeploymentStore? githubDeployments = null;
+MariaDbServerServiceStore? serviceCommands = null;
 byte[]? memberWebhookKey = null;
 if (accountAuthentication)
 {
@@ -290,6 +291,7 @@ if (accountAuthentication)
     websiteRetention = new MariaDbWebsiteRetentionStore(db);
     retentionVerificationLeases = new MariaDbRetentionVerificationLeases(db);
     githubDeployments = new MariaDbGithubDeploymentStore(db);
+    serviceCommands = new MariaDbServerServiceStore(db);
     if (config["ESC_PANEL_MIGRATION_COORDINATOR"] == "1")
     {
         builder.Services.AddSingleton(hostingMigrations!);
@@ -1939,6 +1941,45 @@ if (accountAuthentication)
         try{return ServerStateResponse(await alerts!.AcknowledgeAsync(session.AccountId,session.SessionId,alertId,token));}
         catch(ArgumentException){return Results.BadRequest();}
     });
+    // Server management: the fixed service allow-list and, only when ESC_PANEL_SERVICE_CONTROL=1, queued start/stop/restart.
+    app.MapGet("/api/v1/admin/server-services", async (HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token) is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        context.Response.Headers.CacheControl="no-store";
+        return Results.Ok(new{controlEnabled=config["ESC_PANEL_SERVICE_CONTROL"]=="1",services=ServerServiceCatalog.All.Select(x=>new{name=x.Name,display=x.Display,start=x.AllowStart,stop=x.AllowStop,restart=x.AllowRestart})});
+    });
+    // Read-only view of how alert notifications are configured (environment settings). No secrets are returned.
+    app.MapGet("/api/v1/admin/server-notifications", async (HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token) is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        context.Response.Headers.CacheControl="no-store";
+        var to=config["ESC_PANEL_ALERT_TO"];string? masked=null;
+        if(config["ESC_PANEL_ALERT_EMAIL"]=="1"&&!string.IsNullOrWhiteSpace(to)&&to.Contains('@'))
+        {var at=to.IndexOf('@');masked=(at>0?to[0].ToString():"")+"***"+to[at..];}
+        return Results.Ok(new{alertCenter=config["ESC_PANEL_ALERT_CENTER"]=="1",email=config["ESC_PANEL_ALERT_EMAIL"]=="1",recipient=masked});
+    });
+    app.MapGet("/api/v1/admin/servers/{serverId}/service-commands", async (string serverId,HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        try{var result=await serviceCommands!.ListAsync(session.AccountId,session.SessionId,serverId,token);return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPost("/api/v1/admin/servers/{serverId}/service-commands", async (string serverId,ServiceCommandRequest request,HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(config["ESC_PANEL_SERVICE_CONTROL"]!="1")return Results.StatusCode(StatusCodes.Status403Forbidden);
+        // The administrator must type the service name again; this is checked on the server, not only in the page.
+        if(request is null||!string.Equals(request.Confirm,request.Service,StringComparison.Ordinal))return Results.BadRequest();
+        try
+        {
+            var queued=await serviceCommands!.QueueAsync(session.AccountId,session.SessionId,serverId,request.Service??"",request.Action??"",request.Reason,token);
+            return queued.Result==AccountStateResult.Success?Results.Accepted(null,new{commandId=queued.CommandId}):ServerStateResponse(queued.Result);
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/admin/servers/fleet", async (HttpContext context,CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);
@@ -2406,6 +2447,19 @@ if (agentMtls)
         if (identity is null) return Results.Unauthorized();
         try { return await telemetry!.PutAuthenticatedAsync(identity, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/agent/v1/service-commands/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if(config["ESC_PANEL_SERVICE_CONTROL"]!="1")return Results.NotFound();
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        var lease=await serviceCommands!.TryClaimAuthenticatedAsync(identity,token);
+        return lease is null?Results.NoContent():Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/service-commands/{commandId:guid}/complete", async (Guid commandId, AgentServiceCommandCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if(config["ESC_PANEL_SERVICE_CONTROL"]!="1")return Results.NotFound();
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        return await serviceCommands!.CompleteAuthenticatedAsync(identity,commandId,request.LeaseToken,request.Success,request.ResultState,request.ErrorCode,token)?Results.NoContent():Results.Conflict();
     });
     app.MapPost("/agent/v1/github-deployments/claim", async (HttpContext context, CancellationToken token) =>
     {
@@ -2991,6 +3045,8 @@ public record TenantMembershipRequest(bool? Assigned);
 public record CustomerMoveRequest(List<Guid>? AccountIds, string? OwnerId, string? Plan);
 public record CustomerConvertRequest(List<Guid>? AccountIds, string? Plan);
 public record AccountStateRequest(bool? Enabled);
+public sealed record ServiceCommandRequest(string? Service,string? Action,string? Confirm,string? Reason);
+public sealed record AgentServiceCommandCompletion(Guid LeaseToken,bool Success,string? ResultState,string? ErrorCode);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);
 public record AgentExportFailure(Guid OperationId, Guid LeaseToken, string? ErrorCode);
