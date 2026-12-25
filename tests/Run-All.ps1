@@ -28,5 +28,7 @@ try {
         if ([string]::IsNullOrWhiteSpace($env:ESC_PANEL_TEST_DATABASE)) { throw 'ESC_PANEL_TEST_DATABASE is required for MariaDB integration tests.' }
         & dotnet run --project tests\Data.Integration
         if ($LASTEXITCODE -ne 0) { throw 'MariaDB integration tests failed.' }
+        & dotnet run --project tests\Fleet.Integration
+        if ($LASTEXITCODE -ne 0) { throw 'Fleet database integration tests failed.' }
     } else { Write-Host 'SKIP MariaDB integration (use -WithMariaDb with a dedicated prepared database).' }
 } finally { Pop-Location; $env:DOTNET_GENERATE_ASPNET_CERTIFICATE=$oldDevCert }

@@ -1,0 +1,93 @@
+name: Windows IIS customer acceptance
+on:
+  push:
+    branches: ['development/esc-hosting-panel-3646e95']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-iis:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      ESC_PANEL_TEST_CUSTOMER_BROWSER: '1'
+      ESC_PANEL_TEST_WINDOWS_IIS: DISPOSABLE_VM_ONLY
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: src/Web/package-lock.json
+      - name: Enable IIS and FSRM on the disposable runner
+        shell: powershell
+        run: |
+          $roles = Install-WindowsFeature Web-Server,Web-Static-Content,Web-Mgmt-Tools,FS-Resource-Manager -IncludeManagementTools
+          if (!$roles.Success -or $roles.RestartNeeded -eq 'Yes') { throw 'IIS/FSRM features are unavailable without reboot' }
+          Start-Service W3SVC,SrmSvc
+          Get-Service W3SVC,SrmSvc
+          Import-Module FileServerResourceManager -ErrorAction Stop
+          $probe = Join-Path "${env:SystemDrive}\" ('esc-fsrm-ci-probe-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          try {
+            $ready = $false
+            for ($attempt = 1; $attempt -le 6; $attempt++) {
+              try {
+                $quota = Get-FsrmQuota -Path $probe -ErrorAction SilentlyContinue
+                if (!$quota) { New-FsrmQuota -Path $probe -Size 128MB -ErrorAction Stop | Out-Null }
+                $quota = Get-FsrmQuota -Path $probe -ErrorAction Stop
+                if ($quota.SoftLimit -or $quota.Disabled -or $quota.Size -ne 128MB) { throw 'Unexpected probe quota configuration' }
+                $ready = $true
+                break
+              } catch {
+                $errorId = $_.FullyQualifiedErrorId
+                if ($attempt -eq 6) {
+                  fltmc.exe instances -v $env:SystemDrive
+                  Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='SRMSVC';StartTime=(Get-Date).AddMinutes(-15)} -MaxEvents 8 -ErrorAction SilentlyContinue | Format-List Id,Message
+                  throw
+                }
+                Write-Warning ("Waiting for FSRM to accept a hard quota: " + $errorId)
+                if ($attempt -eq 1 -and $errorId -match '0x800410(?:02|24)') {
+                  $instances = fltmc.exe instances -v $env:SystemDrive | Out-String
+                  if ($instances -notmatch '(?im)^\s*quota\s') {
+                    fltmc.exe load quota
+                    fltmc.exe attach quota $env:SystemDrive
+                  }
+                  Restart-Service SrmSvc
+                  (Get-Service SrmSvc).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+                }
+                Start-Sleep -Seconds 5
+              }
+            }
+            if (!$ready) { throw 'FSRM hard quota probe did not pass' }
+          } finally {
+            if (Get-FsrmQuota -Path $probe -ErrorAction SilentlyContinue) { Remove-FsrmQuota -Path $probe -Confirm:$false -ErrorAction Stop }
+            Remove-Item -LiteralPath $probe
+          }
+      - name: Build UI and install Chromium
+        shell: pwsh
+        run: |
+          npm.cmd ci --prefix src/Web --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd run build --prefix src/Web
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $browser = Join-Path $env:RUNNER_TEMP customer-browser
+          npm.cmd install --prefix $browser --no-save playwright@1.58.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $browser 'node_modules\.bin\playwright.cmd') install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "NODE_PATH=$browser\node_modules" | Add-Content $env:GITHUB_ENV
+      - name: Test reseller, create host and domain, wait for Agent and verify HTTP
+        shell: powershell
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP mariadb.zip
+          $dest = Join-Path $env:RUNNER_TEMP mariadb
+          curl.exe --fail --location --retry 2 --output $zip https://archive.mariadb.org/mariadb-11.8.10/winx64-packages/mariadb-11.8.10-winx64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest
+          ./tests/Run-DisposableMariaDb.ps1 -MariaDbBin (Join-Path $dest 'mariadb-11.8.10-winx64\bin') -WindowsCustomerIis

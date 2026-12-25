@@ -1,0 +1,49 @@
+// Pure navigation and metrics rules. No network or write actions.
+export function visiblePages(groups, principal, signInOnly) {
+  return groups.flatMap(g=>g.items).filter(p=>p.id==='account'||(principal&&!signInOnly&&(!p.admin||principal.role==='Admin')));
+}
+export function chooseServer(servers, selected) {
+  const enabled=servers.filter(s=>s.enabled===true);
+  if(selected==='auto') return selected;
+  if(enabled.some(s=>s.serverId===selected)) return selected;
+  return enabled.length===1?enabled[0].serverId:'';
+}
+const tenantPages=new Set(['websites','subscriptions','files','transfer','redirects','scheduled','databases','backup','github']);
+export function pageReads(page, role, hasTenant, signInOnly) {
+  if(!role)return [];
+  if(page==='account')return ['sessions'];
+  if(signInOnly)return [];
+  if(tenantPages.has(page)&&hasTenant)return page==='websites'?['catalog','jobs']:['catalog'];
+  if(role==='Admin'&&['accounts','tenants','servers','audit'].includes(page))return [page];
+  return [];
+}
+export function percentUsed(available,total) {
+  return Number.isFinite(available)&&Number.isFinite(total)&&total>0&&available>=0&&available<=total?Math.round(100*(1-available/total)):null;
+}
+export function helpText(page,lang) {
+  const tips={
+    home:['Xem tình trạng API, máy chủ và gói của tenant được chọn. Mở chức năng chi tiết để thao tác.','Review API, server and selected-tenant status; open a module to act.'],
+    websites:['Chọn tenant và gói còn hoạt động; kiểm tra máy chủ, tên miền trước khi xếp hàng. Trạng thái tác vụ không chứng minh website đang chạy.','Select tenant and active subscription; verify server and domain before enqueueing. A job state does not prove the site is online.'],
+    subscriptions:['Tìm thuê bao và mở Mức sử dụng để xem dung lượng, lưu lượng và hạn mức.','Find a subscription and open Usage to review storage, traffic and limits.'],
+    backup:['Chọn website; tải danh sách backup và kiểm tra checksum, thời hạn trước khi phục hồi.','Select a website; review backups, checksums and retention before restoring.'],
+    databases:['Chọn website; xem engine được bật trên máy chủ và danh sách database.','Choose a website; inspect enabled engines and databases.'],
+    files:['Chọn website; chỉ sử dụng đường dẫn tương đối trong Document Root.','Choose a website; use relative paths inside Document Root only.'],
+    transfer:['Chọn website và xem FTPS/SFTP; không chia sẻ mật khẩu hoặc khóa riêng.','Choose a website and review FTPS/SFTP; never share passwords or private keys.'],
+    redirects:['Chọn website; kiểm tra chuyển hướng trước khi lưu.','Choose a site; verify redirects before saving.'],
+    scheduled:['Chọn website; kiểm tra lịch UTC và hành động được hỗ trợ.','Choose a site; check UTC schedule and supported actions.'],
+    github:['Chọn website; kiểm tra kho và nhánh trước khi triển khai.','Choose a site; check repository and branch before deployment.'],
+    processes:['Chọn máy chủ rồi tìm theo tên hoặc PID. CPU là tổng số giây đã dùng.','Select a server and search by name or PID. CPU is cumulative seconds.'],
+    alerts:['Lọc theo máy chủ và trạng thái. Đánh dấu đã xem không đóng sự cố.','Filter by server and state. Acknowledging an alert does not resolve it.'],
+    monitoring:['Xem telemetry có thời điểm nhận; dữ liệu cũ không chứng minh máy chủ khỏe.','Review telemetry timestamps; stale data does not establish server health.'],
+    servers:['Kiểm tra đăng ký, kết nối Agent và quyền gán tenant trước thay đổi.','Check enrollment, Agent connection and tenant assignments before changes.'],
+    accounts:['Xem danh sách tài khoản và vai trò; thay đổi quyền có thể thu hồi phiên.','Review accounts and roles; permission changes may revoke sessions.'],
+    tenants:['Chọn tenant để xem và quản lý thành viên.','Select a tenant to inspect and manage membership.'],
+    audit:['Dùng lọc hành động/kết quả để kiểm tra nhật ký, sau đó làm mới.','Filter action/outcome to inspect audit records; refresh after changes.'],
+    migrations:['Kiểm tra backup nguồn, tài nguyên đích và staging; không chuyển DNS trước kiểm chứng.','Verify source backup, destination capacity and staging before DNS cutover.'],
+    recovery:['Kiểm tra tác vụ cần xử lý trước khi cách ly; không tự chạy lại.','Review affected jobs before quarantine; do not replay automatically.'],
+    plans:['Đối chiếu quota và quyền gói trước khi lưu hoặc thay đổi giá.','Review quotas and plan permissions before saving.'],
+    tools:['Chỉ tạo API key theo quyền tối thiểu; không dùng key quản trị trong AI chat.','Create least-privilege API keys; never paste administrative keys into AI chat.'],
+    account:['Quản lý phiên và bảo mật tài khoản; lưu mã khôi phục an toàn.','Manage sessions and account security; store recovery codes securely.']
+  };
+  return (tips[page]||tips.home)[lang==='vi'?0:1];
+}

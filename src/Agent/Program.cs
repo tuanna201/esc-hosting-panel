@@ -40,12 +40,10 @@ if (args.Length == 1 && args[0] == "--iis-vm-smoke")
 if (args.Length == 1 && args[0] == "--lab-check")
 {
     if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ENABLE") != "1") { Console.Error.WriteLine("Local lab mode is disabled."); return 64; }
-    var certPath = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX");
-    var certPassword = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX_PASSWORD");
     var caPath = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
-    if (string.IsNullOrEmpty(certPath) || string.IsNullOrEmpty(certPassword) || string.IsNullOrEmpty(caPath)) { Console.Error.WriteLine("Laboratory certificates are not configured."); return 64; }
+    if (string.IsNullOrWhiteSpace(caPath)) { Console.Error.WriteLine("Laboratory certificates are not configured."); return 64; }
     try {
-        using var cert = X509CertificateLoader.LoadPkcs12FromFile(certPath, certPassword, X509KeyStorageFlags.UserKeySet);
+        using var cert = AgentCertificateSource.LoadClient();
         using var root = X509CertificateLoader.LoadCertificateFromFile(caPath);
         using var client = new LocalLabAgentClient(cert, root);
         Console.WriteLine(await client.CheckOnceAsync());
@@ -53,6 +51,13 @@ if (args.Length == 1 && args[0] == "--lab-check")
     }
     catch (Exception) { Console.Error.WriteLine("Local agent test failed; inspect the test environment."); return 1; }
 }
+if (args.Length == 1 && args[0] == "--firewall-vm-service")
+    return await WebsiteFirewallService.RunAsync();
+
+// Manual, elevated console on the isolated IIS VM.
+if (args.Length == 1 && args[0] == "--firewall-vm-once")
+    return await WebsiteFirewallLab.RunOnceAsync();
+
 // A local, read-only diagnostic command. It is not exposed over the network.
 if (args.Length == 1 && args[0] == "--inventory")
 {
@@ -61,12 +66,34 @@ if (args.Length == 1 && args[0] == "--inventory")
     try
     {
         using var manager = new ServerManager();
-        var sites = manager.Sites.Select(site => new {
-            site.Name, site.Id, State = site.State.ToString(),
-            ApplicationPool = site.Applications["/"]?.ApplicationPoolName,
-            Bindings = site.Bindings.Select(binding => new { binding.Protocol, binding.BindingInformation }).ToArray()
+        // A configured site may have no runtime object (e.g. IIS 0x800710D8).
+        // Keep configuration and runtime reads independent for diagnostics only.
+        var sites = manager.Sites.Select(site =>
+        {
+            var errors = new List<string>();
+            T ReadField<T>(string field, Func<T> read, T fallback)
+            {
+                try { return read(); }
+                catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+                {
+                    errors.Add(field);
+                    return fallback;
+                }
+            }
+
+            return new
+            {
+                Name = ReadField<string?>("Name", () => site.Name, null),
+                Id = ReadField<long?>("Id", () => site.Id, null),
+                State = ReadField("State", () => site.State.ToString(), "Unknown"),
+                ApplicationPool = ReadField<string?>("ApplicationPool", () => site.Applications["/"]?.ApplicationPoolName, null),
+                Bindings = ReadField("Bindings", () => site.Bindings.Select(binding =>
+                    new { binding.Protocol, binding.BindingInformation }).ToArray(), []),
+                Errors = errors.ToArray()
+            };
         }).ToArray();
-        Console.WriteLine(JsonSerializer.Serialize(new { host, services, iis = new { status = "ok", sites } }));
+        var affectedSites = sites.Count(site => site.Errors.Length != 0);
+        Console.WriteLine(JsonSerializer.Serialize(new { host, services, iis = new { status = "ok", sites, affectedSites } }));
         return 0;
     }
     catch (Exception)
@@ -78,13 +105,15 @@ if (args.Length == 1 && args[0] == "--inventory")
 }
 if (args.Length != 0)
 {
-    Console.Error.WriteLine("Usage: Agent [--inventory | --lab-check | --iis-vm-smoke | --sql-vm-smoke]");
+    Console.Error.WriteLine("Usage: Agent [--inventory | --lab-check | --iis-vm-smoke | --sql-vm-smoke | --firewall-vm-once]");
     return 64;
 }
 var builder = Host.CreateApplicationBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
-builder.Services.AddWindowsService(options => options.ServiceName = "ESCPanelAgentLab");
+builder.Services.AddWindowsService(options => options.ServiceName =
+    Environment.GetEnvironmentVariable("ESC_AGENT_PRODUCTION_SERVICE") == "1" ? "ESCPanelAgentProduction" : "ESCPanelAgentLab");
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHostedService<Worker>();
 var serviceHost = builder.Build();
 if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") == "1" && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_STDIN_SHUTDOWN") == "1")
@@ -95,28 +124,141 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken token)
     {
-        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") != "1")
+        var production = Environment.GetEnvironmentVariable("ESC_AGENT_PRODUCTION_SERVICE") == "1";
+        var productionExecution = AgentExecutionPolicy.ProductionEnabled;
+        var laboratory = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_SERVICE") == "1";
+        if (production && laboratory) throw new InvalidOperationException("Choose one Agent service mode.");
+        if (!production && !laboratory)
         {
             logger.LogWarning("Agent polling is disabled; no IIS operations are enabled.");
             try { await Task.Delay(Timeout.InfiniteTimeSpan, token); } catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             return;
         }
-        var path = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX");
-        var password = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLIENT_PFX_PASSWORD");
-        var ca = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CA");
-        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrEmpty(password) || string.IsNullOrWhiteSpace(ca)) { logger.LogError("Lab certificates are missing. Polling is disabled."); return; }
+        if (production && Environment.GetEnvironmentVariables().Keys.Cast<string>().Any(key =>
+            key.StartsWith("ESC_AGENT_LAB_", StringComparison.OrdinalIgnoreCase) ||
+            key.StartsWith("ESC_AGENT_REMOTE_QA", StringComparison.OrdinalIgnoreCase) ||
+            key == "ESC_AGENT_REMOTE_EXECUTION"))
+            throw new InvalidOperationException("Production Agent cannot use QA configuration.");
+        if (production && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ESC_AGENT_CLIENT_CERT_SHA256")))
+            throw new InvalidOperationException("Production Agent requires a machine-store client certificate pin.");
+        var ca = Environment.GetEnvironmentVariable(production ? "ESC_AGENT_PRODUCTION_CA" : "ESC_AGENT_LAB_CA");
+        if (string.IsNullOrWhiteSpace(ca)) { logger.LogError("Lab certificates are missing. Polling is disabled."); return; }
         try
         {
-            using var cert = X509CertificateLoader.LoadPkcs12FromFile(path, password, X509KeyStorageFlags.UserKeySet);
+            using var cert = AgentCertificateSource.LoadClient();
             using var root = X509CertificateLoader.LoadCertificateFromFile(ca);
-            using var client = new LocalLabAgentClient(cert, root);
-            var executeIis = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY";
-            var privateRoot = Environment.GetEnvironmentVariable("ESC_IIS_LAB_PRIVATE_ROOT");
-            if (executeIis && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
+            var remoteEndpoint = Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_QA_ENDPOINT");
+            Uri? remoteUri = null;
+            if (!string.IsNullOrWhiteSpace(remoteEndpoint))
+            {
+                if (Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_QA") != "ISOLATED_QA_ONLY" ||
+                    !Uri.TryCreate(remoteEndpoint, UriKind.Absolute, out remoteUri))
+                    throw new InvalidOperationException("Remote QA endpoint requires explicit isolated QA acknowledgement.");
+            }
+            var remoteExecution=Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_EXECUTION")=="DISPOSABLE_VM_ONLY";
+            using var client = new LocalLabAgentClient(cert, root, remoteUri, remoteExecution, requireOnlineRevocation: production);
+            if (production && !productionExecution) logger.LogWarning("Production Agent is telemetry-only; execution is disabled by configuration.");
+            var executeIis = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY");
+            var executeWebsiteOps = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY");
+            var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
+            var executeFileManager = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY");
+            var executeDatabases = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY");
+            var executeBackup = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY");
+            var executeRestore = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RESTORE") == "DISPOSABLE_VM_ONLY");
+            var executeRetentionProof = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION_VERIFY") == "DISPOSABLE_VM_ONLY";
+            var executeRetention = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_RETENTION") == "DISPOSABLE_VM_ONLY";
+            var executeExport = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXPORT") == "DISPOSABLE_VM_ONLY";
+            var collectUsage = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_USAGE") == "DISPOSABLE_VM_ONLY";
+            var executeFsrm = productionExecution || Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FSRM") == "DISPOSABLE_VM_ONLY";
+            var executeGithubDeploy = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_GITHUB_DEPLOY") == "DISPOSABLE_VM_ONLY";
+            var acmeEmail = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_EMAIL");
+            var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
+            var privateRoot = Environment.GetEnvironmentVariable(production ? "ESC_AGENT_PRODUCTION_PRIVATE_ROOT" : "ESC_IIS_LAB_PRIVATE_ROOT");
+            var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
+            if (remoteUri is not null && !remoteExecution && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
+                throw new InvalidOperationException("Remote QA permits telemetry only.");
+            if(remoteExecution&&executeRetention)throw new InvalidOperationException("Remote QA backup deletion remains disabled.");
+            if ((executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore || executeRetentionProof || collectUsage || executeFsrm || executeGithubDeploy) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
                 throw new InvalidOperationException("Private lab root required.");
+            if (executeAcmeStaging && (string.IsNullOrWhiteSpace(acmeEmail) || string.IsNullOrWhiteSpace(acmeKeyFile) || !Path.IsPathFullyQualified(acmeKeyFile)))
+                throw new InvalidOperationException("ACME staging email and protected account key path are required.");
+            if (executeFsrm && !productionExecution && Environment.GetEnvironmentVariable("ESC_FSRM_LAB_CONFIRM") != "DISPOSABLE_VM_ONLY")
+                throw new InvalidOperationException("FSRM disposable-VM acknowledgement is required.");
+            var nextUsageUtc=DateTime.MinValue;
+            var nextFsrmUtc=DateTime.MinValue;
             while (!token.IsCancellationRequested)
             {
-                try { await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()), token); var result = executeIis ? await client.ProvisionOnceAsync(privateRoot!, token) : await client.CheckOnceAsync(token); logger.LogInformation("Lab agent result: {Result}", result); }
+                try
+                {
+                    await client.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(token), WindowsServiceStatus.Collect()) { Processes = AdvancedHostMetrics.CollectProcesses(), Network = await AdvancedHostMetrics.CollectNetworkAsync(token), DatabaseEngines = await DatabaseCapabilityProbe.CollectAsync(token) }, token);
+                    if(executeFsrm && DateTime.UtcNow>=nextFsrmUtc)
+                    {
+                        var fsrm=await client.ReconcileFsrmAsync(privateRoot!,token);
+                        logger.LogInformation("FSRM hard quotas reconciled: {Configured}; failed: {Failed}",fsrm.Configured,fsrm.Failed);
+                        nextFsrmUtc=DateTime.UtcNow.AddMinutes(5);
+                    }
+                    if (executeIis || claimWithoutExecution)
+                    {
+                        var result = executeIis ? await client.ProvisionOnceAsync(privateRoot!, token) : await client.CheckOnceAsync(token);
+                        logger.LogInformation("Lab provisioning result: {Result}", result);
+                    }
+                    if (executeWebsiteOps)
+                    {
+                        var operation = await client.RunWebsiteOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab website operation result: {Result}", operation);
+                    }
+                    if (executeGithubDeploy)
+                    {
+                        var deployment = await client.RunGithubDeploymentOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab GitHub deployment result: {Result}", deployment);
+                    }
+                    if (executeDatabases)
+                    {
+                        var database = await client.RunDatabaseOperationOnceAsync(token);
+                        logger.LogInformation("Lab database provisioning result: {Result}", database);
+                    }
+                    if (executeBackup)
+                    {
+                        var backup = await client.RunBackupOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab backup result: {Result}", backup);
+                    }
+                    if (executeRestore)
+                    {
+                        var restore = await client.RunRestoreOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("Lab restore result: {Result}", restore);
+                    }
+                    if (executeRetentionProof)
+                    {
+                        var proof=await client.VerifyRetainedBackupOnceAsync(privateRoot!,token);
+                        logger.LogInformation("Lab retained backup verification: {Result}",proof);
+                    }
+                    if (executeRetention)
+                    {
+                        var cleanup = await client.RunRetentionCleanupOnceAsync(token);
+                        logger.LogInformation("Lab retention cleanup result: {Result}", cleanup);
+                    }
+                    if (executeExport)
+                    {
+                        var export = await client.RunBackupExportOnceAsync(token);
+                        logger.LogInformation("Lab backup export result: {Result}", export);
+                    }
+                    if (executeAcmeStaging)
+                    {
+                        var ssl = await client.RunAcmeStagingOnceAsync(privateRoot!, acmeEmail!, acmeKeyFile!, token);
+                        logger.LogInformation("ACME staging result: {Result}", ssl);
+                    }
+                    if (executeFileManager)
+                    {
+                        var files = await client.RunFileOperationOnceAsync(privateRoot!, token);
+                        logger.LogInformation("File Manager result: {Result}", files);
+                    }
+                    if(collectUsage && DateTime.UtcNow>=nextUsageUtc)
+                    {
+                        var usage=await client.PublishWebsiteUsageAsync(privateRoot!,token);
+                        logger.LogInformation("Website quota usage reported: {Reported}; failed: {Failed}",usage.Reported,usage.Failed);
+                        nextUsageUtc=DateTime.UtcNow.AddMinutes(5);
+                    }
+                }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
                 catch (Exception) { logger.LogWarning("Local lab polling failed; retrying later. Claimed jobs are never automatically replayed."); }
                 await Task.Delay(TimeSpan.FromSeconds(10), token);

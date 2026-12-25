@@ -6,7 +6,7 @@ namespace Esc.Panel.Agent;
 // These steps are enabled only by the explicitly gated disposable-VM lab worker.
 internal sealed class LabWelcomePageStep(string directory) : IProvisioningStep
 {
-    internal const string Body = "ESC hosting lab test";
+    internal static string Body => AgentExecutionPolicy.ProductionEnabled ? "ESC hosting site ready" : "ESC hosting lab test";
     public Task<IProvisioningCompensation> ApplyAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

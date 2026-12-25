@@ -1,9 +1,12 @@
 #requires -Version 5.1
+param([string]$MariaDbBin, [switch]$WindowsCustomerIis)
 $ErrorActionPreference = 'Stop'
 $root=Split-Path -Parent $PSScriptRoot
 Set-Location $root
-$bin=Join-Path $root '.tools\mariadb\mariadb-11.8.10-winx64\bin'
-if (-not (Test-Path -LiteralPath (Join-Path $bin 'mariadbd.exe'))) { throw 'MariaDB portable 11.8.10 is required in .tools/mariadb.' }
+$bin=if($MariaDbBin){(Resolve-Path -LiteralPath $MariaDbBin).Path}else{Join-Path $root '.tools\mariadb\mariadb-11.8.10-winx64\bin'}
+if (-not (Test-Path -LiteralPath (Join-Path $bin 'mariadbd.exe'))) { throw 'The selected portable MariaDB bin directory must contain mariadbd.exe.' }
+$toolsDirectory=Join-Path $root '.tools'
+if (!(Test-Path -LiteralPath $toolsDirectory -PathType Container)) { New-Item -ItemType Directory -Path $toolsDirectory | Out-Null }
 $data=Join-Path $root ('.tools\mariadb-test-' + [Guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $data) { throw 'Test data directory already exists; refusing to reuse it.' }
 $listener=New-Object System.Net.Sockets.TcpListener ([Net.IPAddress]::Loopback),23316
@@ -36,20 +39,33 @@ try {
  $env:ESC_PANEL_TEST_AUTH_FIXTURE='1'
  & dotnet run --project tests\Data.Integration --no-build
  if($LASTEXITCODE -ne 0){throw 'MariaDB integration test failed.'}
+ if ($WindowsCustomerIis) {
+  if ($env:ESC_PANEL_TEST_WINDOWS_IIS -ne 'DISPOSABLE_VM_ONLY') { throw 'IIS test requires a disposable Windows runner.' }
+  & dotnet build src/Api/Api.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'API build failed.' }
+  & dotnet build src/Agent/Agent.csproj --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Agent build failed.' }
+  & dotnet run --project tests/Fleet.HttpIntegration --configuration Release
+  if ($LASTEXITCODE -ne 0) { throw 'Windows browser and IIS acceptance failed.' }
+  return
+ }
+ $env:ESC_PANEL_TEST_MARIADB_EXE=$client
  & powershell -NoProfile -ExecutionPolicy Bypass -File tests\Auth-Smoke.ps1
  if($LASTEXITCODE -ne 0){throw 'Auth HTTP test failed.'}
  $env:ESC_PANEL_TEST_DOTNET=(Get-Command dotnet).Source
- & dotnet run --project tests\Mtls.Integration
+ & dotnet build tests\Mtls.Integration --disable-build-servers -p:UseAppHost=false
+ if($LASTEXITCODE -ne 0){throw 'mTLS integration build failed.'}
+ & dotnet tests\Mtls.Integration\bin\Debug\net10.0-windows\Mtls.Integration.dll
  if($LASTEXITCODE -ne 0){throw 'mTLS integration test failed.'}
- $counts = & $client --no-defaults --protocol=tcp --skip-ssl -h 127.0.0.1 -P 23316 -u root esc_panel_test --batch --skip-column-names -e "SELECT SUM(action_name='auth.login' AND outcome='success'), SUM(action_name='auth.login' AND outcome='denied'), SUM(action_name='jobs.create' AND outcome='denied'), SUM(action_name='jobs.create' AND outcome='failure'), SUM(action_name='jobs.read' AND outcome='success'), SUM(action_name='jobs.read' AND outcome='denied') FROM audit_events"
+ $counts = & $client --no-defaults --protocol=tcp --skip-ssl -h 127.0.0.1 -P 23316 -u root esc_panel_test --batch --skip-column-names -e "SELECT SUM(action_name='auth.login' AND outcome='success'), SUM(action_name='auth.login' AND outcome='denied'), SUM(action_name='site.create.requested' AND outcome='success'), SUM(action_name='jobs.read' AND outcome='success'), SUM(action_name='jobs.read' AND outcome='denied') FROM audit_events"
  if($LASTEXITCODE -ne 0){throw 'Audit verification failed.'}
  $values = $counts -split "\s+"
- if($values.Count -ne 6 -or [int]$values[0] -lt 1 -or [int]$values[1] -lt 1 -or [int]$values[2] -lt 2 -or [int]$values[3] -lt 1 -or [int]$values[4] -lt 1 -or [int]$values[5] -lt 1){throw 'Missing expected audit outcomes.'}
+ if($values.Count -ne 5 -or @($values | Where-Object { [int]$_ -lt 1 }).Count -ne 0){throw 'Missing expected audit outcomes.'}
  Write-Host 'PASS audit outcomes recorded'
 } finally {
  $env:DOTNET_GENERATE_ASPNET_CERTIFICATE=$oldDevCert
  Remove-Item Env:MYSQL_PWD -ErrorAction SilentlyContinue
- Remove-Item Env:ESC_PANEL_TEST_DATABASE,Env:ESC_PANEL_DISPOSABLE_DB,Env:ESC_PANEL_TEST_AUTH_FIXTURE -ErrorAction SilentlyContinue
+ Remove-Item Env:ESC_PANEL_TEST_DATABASE,Env:ESC_PANEL_DISPOSABLE_DB,Env:ESC_PANEL_TEST_AUTH_FIXTURE,Env:ESC_PANEL_TEST_MARIADB_EXE -ErrorAction SilentlyContinue
  if($p -and -not $p.HasExited){ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $null=$p.WaitForExit(5000) }
  if ($p -and $p.HasExited -and (Test-Path -LiteralPath $data)) {
   $resolved=(Resolve-Path -LiteralPath $data).Path

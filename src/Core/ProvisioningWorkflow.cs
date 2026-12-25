@@ -39,7 +39,7 @@ public static class ProvisioningWorkflow
         {
             // A step may have committed a resource before failing to verify it. Preserve
             // its dependencies until an operator reconciles the unknown state.
-            var uncertain = journal is not null && applying && failure is not NoSideEffectsException;
+            var uncertain = (journal is not null || removeOnSuccess) && applying && failure is not NoSideEffectsException;
             var failures = uncertain ? new List<string> { "unknown-step-state" } : await RollbackAsync(completed, journal);
             if (journal is not null)
             {

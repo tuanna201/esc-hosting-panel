@@ -1,1 +1,18 @@
-{"name":"esc-panel-web","private":true,"type":"module","version":"0.1.0-alpha","scripts":{"dev":"vite --host 127.0.0.1","build":"vite build"},"dependencies":{"vue":"^3.5.0"},"devDependencies":{"vite":"^7.0.0"}}
+{
+  "name": "esc-panel-web",
+  "private": true,
+  "type": "module",
+  "version": "1.1.0",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "lucide-vue-next": "^0.468.0",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "vite": "^7.0.0"
+  }
+}

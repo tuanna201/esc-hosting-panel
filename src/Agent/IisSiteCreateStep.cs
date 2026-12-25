@@ -1,11 +1,14 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Runtime.InteropServices;
 using Esc.Panel.Core;
 using Microsoft.Web.Administration;
 namespace Esc.Panel.Agent;
 // Internal only. Not exposed by the service; requires VM verification and a trusted private ancestor.
 internal sealed class IisSiteCreateStep(Guid jobId, string host, int port, string contentDirectory) : IProvisioningStep
 {
+    private const int IisObjectNotReady = unchecked((int)0x800710D8);
+
     public async Task<IProvisioningCompensation> ApplyAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -32,14 +35,29 @@ internal sealed class IisSiteCreateStep(Guid jobId, string host, int port, strin
             anonymous["userName"] = "";
             manager.CommitChanges();
         }
-        for (var attempt = 0; attempt < 30; attempt++)
+        for (var attempt = 0; attempt < 100; attempt++)
         {
             using var verify = new ServerManager();
-            var anonymous = verify.GetApplicationHostConfiguration().GetSection("system.webServer/security/authentication/anonymousAuthentication", name);
-            if (Matches(verify.Sites[name], name, binding, path) && string.Equals(anonymous["userName"] as string, "", StringComparison.Ordinal)) return new UndoSite(name, binding, path);
+            var site = verify.Sites[name];
+            if (Matches(site, name, binding, path, requireStopped: false) && IsStoppedAfterCreate(site!))
+            {
+                var anonymous = verify.GetApplicationHostConfiguration().GetSection("system.webServer/security/authentication/anonymousAuthentication", name);
+                if (string.Equals(anonymous["userName"] as string, "", StringComparison.Ordinal))
+                    return new UndoSite(name, binding, path);
+            }
             await Task.Delay(100, cancellationToken);
         }
         throw new InvalidOperationException("Site verification failed; manual inspection required.");
+    }
+
+    private static bool IsStoppedAfterCreate(Site site)
+    {
+        try { return site.State == ObjectState.Stopped; }
+        catch (COMException error) when (error.HResult == IisObjectNotReady)
+        {
+            // IIS can persist the configuration before WAS exposes the new site state.
+            return false;
+        }
     }
     internal static void VerifyAcl(DirectoryInfo directory, SecurityIdentifier appSid)
     {

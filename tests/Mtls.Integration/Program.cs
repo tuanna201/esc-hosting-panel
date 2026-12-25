@@ -10,10 +10,20 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using MySqlConnector;
 using Microsoft.Web.Administration;
+if (args is ["--ssl-vm-smoke", var sslRoot])
+{
+    await WebsiteSslVmSmoke.RunAsync(sslRoot);
+    return 0;
+}
+
 var db = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_DATABASE") ?? throw new Exception("Missing disposable database.");
 var options = new MySqlConnectionStringBuilder(db);
 var vmRoot = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_IIS_ROOT");
 var runIis = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_IIS_VM") == "DISPOSABLE_VM_ONLY" && !string.IsNullOrWhiteSpace(vmRoot) && Path.IsPathFullyQualified(vmRoot);
+var firewallTestIp = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_FIREWALL_SITE_IP");
+var runFirewall = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FIREWALL") == "DISPOSABLE_VM_ONLY" &&
+    !string.IsNullOrWhiteSpace(firewallTestIp);
+var runBackup = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_BACKUP_VM") == "DISPOSABLE_VM_ONLY";
 var testPort = Environment.GetEnvironmentVariable("ESC_PANEL_TEST_PORT") == "23317" ? 23317u : 23316u;
 if (options.Server != "127.0.0.1" || options.Port != testPort || options.Database != "esc_panel_test" || Environment.GetEnvironmentVariable("ESC_PANEL_DISPOSABLE_DB") != "1") throw new Exception("Disposable database required.");
 var rootPath = Path.Combine(Environment.CurrentDirectory, ".tools", "mtls-tests", Guid.NewGuid().ToString("N"));
@@ -48,7 +58,7 @@ var clientPassword = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 using var client = X509CertificateLoader.LoadPkcs12(clientSource.Export(X509ContentType.Pfx, clientPassword), clientPassword, X509KeyStorageFlags.UserKeySet);
 using var rogue = X509CertificateLoader.LoadPkcs12(rogueSource.Export(X509ContentType.Pfx, clientPassword), clientPassword, X509KeyStorageFlags.UserKeySet);
 var pin = Convert.ToHexString(SHA256.HashData(client.RawData));
-await using (var connection = new MySqlConnection(db)) {
+await using (var connection = MariaDbConnections.Create(db)) {
  await connection.OpenAsync();
  await using var command = connection.CreateCommand();
  command.CommandText = "UPDATE hosting_servers SET agent_cert_sha256=@pin WHERE server_id='server-a'; UPDATE panel_accounts SET enabled=1 WHERE username='auth-test'";
@@ -65,6 +75,16 @@ start.ArgumentList.Add(api);
 start.Environment["Logging__LogLevel__Microsoft.AspNetCore.Server.Kestrel"]="Debug"; start.Environment["ESC_PANEL_EXPERIMENTAL_AUTH"]="1"; start.Environment["ESC_PANEL_DATABASE"]=db;
 if (testPort == 23317) start.Environment["ESC_PANEL_LAB_TEST_PORT"]="23317";
 if (runIis) start.Environment["ESC_PANEL_LAB_IIS_SUCCESS"]="DISPOSABLE_VM_ONLY";
+if (runFirewall)
+{
+ start.Environment["ESC_PANEL_LAB_FIREWALL"]="DISPOSABLE_VM_ONLY";
+ start.Environment["ESC_PANEL_FIREWALL_SITE_IPS__server-a"]=WebsiteFirewallAddress.Local(firewallTestIp);
+}
+if (runBackup)
+{
+ start.Environment["ESC_PANEL_LAB_BACKUP"]="DISPOSABLE_VM_ONLY";
+ start.Environment["ESC_PANEL_LAB_RESTORE"]="DISPOSABLE_VM_ONLY";
+}
 start.Environment["ESC_PANEL_JWT_KEY"]=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 start.Environment["ESC_PANEL_LAB_STDIN_SHUTDOWN"]="1"; start.Environment["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"]="1"; start.Environment["ESC_PANEL_AGENT_CA"]=caPath;
 start.Environment["ESC_PANEL_TLS_PFX"]=serverPath; start.Environment["ESC_PANEL_TLS_PFX_PASSWORD"]=password;
@@ -90,11 +110,15 @@ try {
  if(noTls.StatusCode != HttpStatusCode.Unauthorized) throw new Exception("Agent endpoint allowed HTTP.");
  using var unknown=MakeHttp(rogue);
  try { var denied=await unknown.PostAsync("https://127.0.0.1:18576/agent/v1/jobs/claim",null); if(denied.StatusCode != HttpStatusCode.Unauthorized) throw new Exception("Unregistered certificate accepted."); } catch (HttpRequestException) { /* handshake rejection is also acceptable */ }
+ var testQueue = new MariaDbJobQueue(db);
+ var firstJob = await testQueue.EnqueueSiteAsync(new QueueSiteRequest("tenant-a", "lab-test", "server-a", "windows",
+    "lab-first-claim-" + Guid.NewGuid().ToString("N"), new SiteRequest("mtlsfirst", "mtls-first.example.com", 80)));
  using var good=MakeHttp(client);
  var result=await good.PostAsync("https://127.0.0.1:18576/agent/v1/jobs/claim",null);
  if(result.StatusCode != HttpStatusCode.OK) throw new Exception("Registered agent did not receive a job: " + result.StatusCode);
  using var payload=JsonDocument.Parse(await result.Content.ReadAsStringAsync());
  var jobId=payload.RootElement.GetProperty("jobId").GetGuid(); var lease=payload.RootElement.GetProperty("leaseToken").GetGuid();
+ if (jobId != firstJob.JobId) throw new Exception("Registered agent claimed an unexpected fixture job.");
  if (!runIis) {
   var pretend=await good.PostAsJsonAsync($"https://127.0.0.1:18576/agent/v1/jobs/{jobId}/complete",new { leaseToken=lease, verifiedSuccess=true });
   if(pretend.StatusCode != HttpStatusCode.Conflict) throw new Exception("Unverified success accepted.");
@@ -102,7 +126,6 @@ try {
  var failure=await good.PostAsJsonAsync($"https://127.0.0.1:18576/agent/v1/jobs/{jobId}/complete",new { leaseToken=lease, verifiedSuccess=false });
  if(failure.StatusCode != HttpStatusCode.OK) throw new Exception("Failed result rejected.");
  Console.WriteLine("PASS local mTLS handshake, certificate enrollment, job claim and fail-closed completion");
- var testQueue = new MariaDbJobQueue(db);
  await testQueue.EnqueueSiteAsync(new QueueSiteRequest("tenant-a", "lab-test", "server-a", "windows", "lab-agent-" + Guid.NewGuid().ToString("N"), new SiteRequest("labsite", "lab.example.com", 80)));
  using var agent = new LocalLabAgentClient(client, root);
  await agent.PublishMetricsAsync(new AgentTelemetry(await HostMetrics.CollectAsync(CancellationToken.None), WindowsServiceStatus.Collect()));
@@ -114,6 +137,46 @@ try {
  if(!loginResponse.IsSuccessStatusCode) throw new Exception("Admin lab login failed.");
  using var loginJson=JsonDocument.Parse(await loginResponse.Content.ReadAsStringAsync());
  var adminToken=loginJson.RootElement.GetProperty("accessToken").GetString();
+ if (runFirewall)
+ {
+  if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_FIREWALL_SERVICE_VM") == "DISPOSABLE_VM_ONLY")
+  {
+   var firewallPfx = Path.Combine(rootPath, "firewall-client.pfx");
+   await File.WriteAllBytesAsync(firewallPfx, clientSource.Export(X509ContentType.Pfx, clientPassword));
+   try
+   {
+    var serviceStart = new ProcessStartInfo("powershell.exe")
+    {
+     UseShellExecute=false, CreateNoWindow=true, RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true
+    };
+    var agentPath = Path.GetFullPath(Path.Combine("src", "Agent", "bin", "Debug", "net10.0-windows", "Agent.dll"));
+    foreach (var value in new[] { "-NoProfile", "-NonInteractive", "-File", Path.GetFullPath("tests/Firewall-ServiceVm.ps1"),
+        "-CaPath", caPath, "-ClientPath", firewallPfx, "-WebsiteLocalAddress", firewallTestIp!, "-DotnetPath", dotnet, "-AgentPath", agentPath })
+     serviceStart.ArgumentList.Add(value);
+    serviceStart.Environment["ESC_PANEL_TEST_CLIENT_PFX_PASSWORD"] = clientPassword;
+    using var serviceProcess = Process.Start(serviceStart) ?? throw new Exception("Firewall service harness did not start.");
+    var serviceErrors = serviceProcess.StandardError.ReadToEndAsync();
+    try
+    {
+     if (await serviceProcess.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60)) != "FIREWALL_SERVICE_READY")
+      throw new Exception("Firewall QA service did not become ready.");
+     await WebsiteFirewallVmSmoke.RunAsync(health, agent, adminToken!, firewallTestIp!, useService: true);
+    }
+    finally
+    {
+     if (!serviceProcess.HasExited) await serviceProcess.StandardInput.WriteLineAsync("stop");
+     await serviceProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(75));
+     if (serviceProcess.ExitCode != 0)
+     {
+      Console.Error.WriteLine(await serviceErrors);
+      throw new Exception("Firewall service setup or cleanup failed.");
+     }
+    }
+   }
+   finally { File.Delete(firewallPfx); }
+  }
+  else await WebsiteFirewallVmSmoke.RunAsync(health, agent, adminToken!, firewallTestIp!);
+ }
  using var metricsRequest=new HttpRequestMessage(HttpMethod.Get,"http://127.0.0.1:18575/api/v1/tenants/tenant-a/servers/server-a/metrics");
  metricsRequest.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",adminToken);
  var metricsResponse=await health.SendAsync(metricsRequest);
@@ -138,6 +201,7 @@ try {
  var workerStart = new ProcessStartInfo(dotnet) { UseShellExecute=false, CreateNoWindow=true, RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true };
  workerStart.ArgumentList.Add(Path.GetFullPath(Path.Combine("src","Agent","bin","Debug","net10.0-windows","Agent.dll")));
  workerStart.Environment["ESC_AGENT_LAB_SERVICE"]="1"; workerStart.Environment["ESC_AGENT_LAB_STDIN_SHUTDOWN"]="1";
+ workerStart.Environment["ESC_AGENT_LAB_CLAIM_ONLY"]="1";
  workerStart.Environment["ESC_AGENT_LAB_CLIENT_PFX"]=clientPath; workerStart.Environment["ESC_AGENT_LAB_CLIENT_PFX_PASSWORD"]=clientPassword; workerStart.Environment["ESC_AGENT_LAB_CA"]=caPath;
  using var worker = Process.Start(workerStart) ?? throw new Exception("Cannot start agent worker.");
  var workerOut=worker.StandardOutput.ReadToEndAsync(); var workerErr=worker.StandardError.ReadToEndAsync();
@@ -145,7 +209,7 @@ try {
   var processed=false;
   for (var i=0; i<80; i++) {
    if(worker.HasExited) throw new Exception("Agent worker exited early.");
-   await using var checkConn = new MySqlConnection(db); await checkConn.OpenAsync();
+   await using var checkConn = MariaDbConnections.Create(db); await checkConn.OpenAsync();
    await using var check = checkConn.CreateCommand(); check.CommandText="SELECT state FROM provisioning_jobs WHERE job_id=@id"; check.Parameters.AddWithValue("@id", serviceJob.JobId.ToString("D"));
    if ((string?)await check.ExecuteScalarAsync() == "needsAttention") { processed=true; break; }
    await Task.Delay(250);
@@ -157,6 +221,18 @@ try {
  }
  if(worker.ExitCode != 0) throw new Exception("Agent worker did not stop cleanly.");
  Console.WriteLine("PASS Windows Agent lab polling worker (console host)");
+ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_SERVICE_VM") == "DISPOSABLE_VM_ONLY")
+ {
+  var scmJob = await testQueue.EnqueueSiteAsync(new QueueSiteRequest("tenant-a", "lab-test", "server-a", "windows",
+      "lab-scm-" + Guid.NewGuid().ToString("N"), new SiteRequest("labscm", "scm.example.com", 80)));
+  await VerifyWindowsServiceAsync(db, scmJob.JobId, caPath, clientPath, clientPassword);
+  Console.WriteLine("PASS Windows Agent lab polling worker (Windows Service under LocalService)");
+ }
+ if (runBackup)
+ {
+  var customerToken=customerJson.RootElement.GetProperty("accessToken").GetString()!;
+  await BackupRestoreVmSmoke.RunAsync(db, health, agent, customerToken);
+ }
  if (runIis) {
   var host = "esc-" + Guid.NewGuid().ToString("N") + ".invalid";
   using var enqueue = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:18575/api/v1/tenants/tenant-a/jobs");
@@ -179,7 +255,7 @@ try {
   try {
    for (var i=0; i<120; i++) {
     if(vmWorker.HasExited) throw new Exception("IIS lab worker exited.");
-    await using var checkConn=new MySqlConnection(db); await checkConn.OpenAsync();
+    await using var checkConn=MariaDbConnections.Create(db); await checkConn.OpenAsync();
     await using var check=checkConn.CreateCommand(); check.CommandText="SELECT state FROM provisioning_jobs WHERE job_id=@id"; check.Parameters.AddWithValue("@id",vmJobId.ToString("D"));
     state=(string?)await check.ExecuteScalarAsync();
     if(state is "succeeded" or "needsAttention") break;
@@ -218,7 +294,7 @@ try {
   File.Delete(page); Directory.Delete(directory,recursive:false);
   Console.WriteLine("PASS IIS VM end-to-end create, HTTP verification, journal and guarded cleanup");
  }
- await using (var disableServer = new MySqlConnection(db)) {
+ await using (var disableServer = MariaDbConnections.Create(db)) {
   await disableServer.OpenAsync(); await using var command = disableServer.CreateCommand();
   command.CommandText = "UPDATE hosting_servers SET enabled=0 WHERE server_id='server-a'"; await command.ExecuteNonQueryAsync();
  }
@@ -235,4 +311,50 @@ try {
  if (Environment.GetEnvironmentVariable("ESC_MTLS_DEBUG") == "1") { Console.Error.WriteLine(await stdout); Console.Error.WriteLine(await stderr); }
  foreach (var file in new[] { "ca.cer", "server.pfx", "client.pfx" }) File.Delete(Path.Combine(rootPath, file));
  Directory.Delete(rootPath, recursive:false);
+}
+
+return 0;
+
+static async Task VerifyWindowsServiceAsync(string db, Guid jobId, string caPath, string clientPath, string password)
+{
+ var start = new ProcessStartInfo("powershell.exe")
+ {
+  UseShellExecute = false, CreateNoWindow = true,
+  RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+ };
+ foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-File",
+     Path.GetFullPath(Path.Combine("tests", "Agent-ServiceMtls.ps1")), "-CaPath", caPath, "-ClientPath", clientPath })
+  start.ArgumentList.Add(argument);
+ start.Environment["ESC_PANEL_TEST_CLIENT_PFX_PASSWORD"] = password;
+ using var helper = Process.Start(start) ?? throw new Exception("Could not start the Windows Service smoke helper.");
+ var errorOutput = helper.StandardError.ReadToEndAsync();
+ try
+ {
+  var ready = await helper.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(40));
+  if (ready != "SERVICE_READY") throw new Exception("Windows Service smoke helper did not become ready.");
+  for (var i = 0; i < 120; i++)
+  {
+   if (helper.HasExited) throw new Exception("Windows Service smoke helper exited early.");
+   await using var connection = MariaDbConnections.Create(db);
+   await connection.OpenAsync();
+   await using var command = connection.CreateCommand();
+   command.CommandText = "SELECT state FROM provisioning_jobs WHERE job_id=@id";
+   command.Parameters.AddWithValue("@id", jobId.ToString("D"));
+   if ((string?)await command.ExecuteScalarAsync() == "needsAttention") return;
+   await Task.Delay(250);
+  }
+  throw new Exception("Agent running under Windows Service did not process the mTLS fixture job.");
+ }
+ finally
+ {
+  if (!helper.HasExited)
+  {
+   try { await helper.StandardInput.WriteLineAsync("stop"); }
+   finally { helper.StandardInput.Close(); }
+   await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+  }
+  var diagnostics = await errorOutput;
+  if (helper.ExitCode != 0)
+   throw new Exception($"Windows Service smoke helper failed ({helper.ExitCode}). {diagnostics}");
+ }
 }

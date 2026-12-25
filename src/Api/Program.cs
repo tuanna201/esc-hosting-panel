@@ -1,7 +1,9 @@
+using Esc.Panel.Api;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 using System.Security.Cryptography.X509Certificates;
 using MySqlConnector;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.Http.Features;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,72 +12,446 @@ using Esc.Panel.Core;
 using Esc.Panel.Data;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddWindowsService(options => options.ServiceName =
+    Environment.GetEnvironmentVariable("ESC_PANEL_PRODUCTION_AGENT_MTLS") == "1"
+        ? "ESCPanelApiProduction"
+        : "ESCPanelApiLab");
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 65536);
 builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddFixedWindowLimiter("password-reset", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("local-login", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
+    options.AddFixedWindowLimiter("partner-api", limiter => { limiter.PermitLimit = 120; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
 });
 var config = builder.Configuration;
 var experimentalAuth = config["ESC_PANEL_EXPERIMENTAL_AUTH"] == "1";
+var productionAgentMtls = config["ESC_PANEL_PRODUCTION_AGENT_MTLS"] == "1";
+var productionAgentExecution = config["ESC_PANEL_PRODUCTION_AGENT_EXECUTION"] == "1";
+var signInHost = config["ESC_PANEL_SIGNIN_HTTPS_HOST"];
+var productionSignIn = !string.IsNullOrEmpty(signInHost);
+var productionAdmin = config["ESC_PANEL_PRODUCTION_ADMIN"] == "1";
+if (productionAdmin && !productionSignIn)
+    throw new InvalidOperationException("Public administration requires the production sign-in host.");
+if (productionAgentExecution && !productionAgentMtls)
+    throw new InvalidOperationException("Production Agent execution requires the production mTLS listener.");
+if (productionAgentMtls && (productionSignIn || experimentalAuth ||
+    config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" ||
+    !string.IsNullOrWhiteSpace(config["ESC_PANEL_REMOTE_AGENT_LAB"]) ||
+    config.AsEnumerable().Any(entry => entry.Key.StartsWith("ESC_PANEL_LAB_", StringComparison.OrdinalIgnoreCase) &&
+        !string.IsNullOrWhiteSpace(entry.Value))))
+    throw new InvalidOperationException("Production Agent requires a separate service without public or QA modes.");
+if (productionSignIn &&
+    (!PublicPanelSignIn.IsHost(signInHost!) || experimentalAuth ||
+     config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" ||
+     !string.IsNullOrWhiteSpace(config["ESC_PANEL_REMOTE_AGENT_LAB"]) ||
+     !string.IsNullOrWhiteSpace(config["ESC_PANEL_REMOTE_AGENT_EXECUTION"]) ||
+     config.AsEnumerable().Any(entry => entry.Key.StartsWith("ESC_PANEL_LAB_", StringComparison.OrdinalIgnoreCase) &&
+         !string.IsNullOrWhiteSpace(entry.Value))))
+    throw new InvalidOperationException("Public sign-in requires a dedicated HTTPS host and configuration without lab modes.");
+var accountAuthentication = experimentalAuth || productionSignIn || productionAgentMtls;
 MariaDbAccountStore? accounts = null;
+MariaDbAccountAdminStore? accountAdmin = null;
+MariaDbTenantAdminStore? tenantAdmin = null;
+MariaDbWindowsServerStore? windowsServers = null;
+MariaDbAlertStore? alerts = null;
+MariaDbLoginLimiter? loginLimiter = null;
 MariaDbPrincipalStore? principals = null;
 MariaDbAuditStore? audit = null;
 MariaDbTelemetryStore? telemetry = null;
 MariaDbJobQueue? jobs = null;
+MariaDbWebsiteStore? websites = null;
+MariaDbSiteServicesStore? siteServices = null;
+MariaDbServerRuntimeStore? serverRuntimes = null;
+MariaDbAutomaticSslStore? automaticSsl = null;
+MariaDbJobRecoveryStore? recovery = null;
 SessionTokenService? tokens = null;
-if (experimentalAuth)
+MariaDbSessionStore? sessions = null;
+MariaDbTotpStore? totp = null;
+TotpSecretProtector? totpProtector = null;
+TransferSecretProtector? transferProtector = null;
+MariaDbTransferSecretStore? transferSecrets = null;
+DatabaseSecretProtector? databaseProtector = null;
+MariaDbWebsiteDatabaseStore? websiteDatabases = null;
+MariaDbBackupStore? backups = null;
+MariaDbBackupAutomationStore? backupAutomation = null;
+MariaDbServicePlanStore? servicePlans = null;
+MariaDbWebsiteUsageStore? websiteUsage = null;
+MariaDbMemberIntegrationStore? memberIntegration = null;
+MariaDbPartnerApiStore? partnerApi = null;
+MariaDbFsrmQuotaStore? fsrmQuotas = null;
+MariaDbHostingMigrationStore? hostingMigrations = null;
+MariaDbWebsiteRetentionStore? websiteRetention = null;
+MariaDbRetentionVerificationLeases? retentionVerificationLeases = null;
+MariaDbGithubDeploymentStore? githubDeployments = null;
+byte[]? memberWebhookKey = null;
+if (accountAuthentication)
 {
-    var db = config["ESC_PANEL_DATABASE"];
-    var secret = config["ESC_PANEL_JWT_KEY"];
+    if (productionSignIn || productionAgentMtls)
+    {
+        foreach (var setting in new[] { "ESC_PANEL_DATABASE_FILE", "ESC_PANEL_JWT_KEY_FILE", "ESC_PANEL_MFA_KEY_FILE" })
+            if (string.IsNullOrWhiteSpace(config[setting]))
+                throw new InvalidOperationException("Public sign-in requires protected credential files.");
+    }
+
+    var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE");
+    var secret = PanelSecretSource.Read(config, "ESC_PANEL_JWT_KEY");
     if (string.IsNullOrWhiteSpace(db) || string.IsNullOrWhiteSpace(secret)) throw new InvalidOperationException("Experimental authentication requires database and JWT key configuration.");
     byte[] key;
     try { key = Convert.FromBase64String(secret); } catch (FormatException) { throw new InvalidOperationException("Invalid JWT key encoding."); }
-    tokens = new SessionTokenService(key, "esc-panel-alpha", "esc-panel-alpha");
-    CryptographicOperations.ZeroMemory(key);
+    if (productionSignIn || productionAgentMtls)
+    {
+        var database = new MySqlConnectionStringBuilder(db);
+        if (string.IsNullOrWhiteSpace(database.Database) ||
+            !string.Equals(database.Database, config["ESC_PANEL_SIGNIN_DATABASE"], StringComparison.Ordinal) ||
+            new[] { "esc_panel_test", "mysql", "sys", "information_schema", "performance_schema" }
+                .Contains(database.Database, StringComparer.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(database.UserID) ||
+            string.Equals(database.UserID, "root", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Public sign-in requires a dedicated panel database and application account.");
+    }
+    var tokenScope = productionSignIn || productionAgentMtls ? "esc-panel-signin" : "esc-panel-alpha";
+    tokens = new SessionTokenService(key, tokenScope, tokenScope);
+    try
+    {
+        var mfaKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_MFA_KEY");
+        if (!string.IsNullOrWhiteSpace(mfaKeyConfig))
+        {
+            byte[] mfaKey;
+            try { mfaKey = Convert.FromBase64String(mfaKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid MFA key encoding."); }
+            try
+            {
+                if (CryptographicOperations.FixedTimeEquals(key, mfaKey))
+                    throw new InvalidOperationException("MFA key must be distinct from JWT key.");
+                totpProtector = new TotpSecretProtector(mfaKey, 1);
+            }
+            finally { CryptographicOperations.ZeroMemory(mfaKey); }
+        }
+        totp = new MariaDbTotpStore(db, totpProtector);
+
+        var transferKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_TRANSFER_KEY");
+        if (!string.IsNullOrWhiteSpace(transferKeyConfig))
+        {
+            byte[] transferKey;
+            try { transferKey = Convert.FromBase64String(transferKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid transfer key encoding."); }
+            try
+            {
+                if (transferKey.Length != 32) throw new InvalidOperationException("Transfer key must decode to 32 bytes.");
+                if (CryptographicOperations.FixedTimeEquals(key, transferKey))
+                    throw new InvalidOperationException("Transfer key must be distinct from JWT key.");
+                if (!string.IsNullOrWhiteSpace(mfaKeyConfig))
+                {
+                    byte[] compareMfa;
+                    try { compareMfa = Convert.FromBase64String(mfaKeyConfig); }
+                    catch (FormatException) { throw new InvalidOperationException("Invalid MFA key encoding."); }
+                    try
+                    {
+                        if (compareMfa.Length == transferKey.Length && CryptographicOperations.FixedTimeEquals(compareMfa, transferKey))
+                            throw new InvalidOperationException("Transfer key must be distinct from MFA key.");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(compareMfa); }
+                }
+                transferProtector = new TransferSecretProtector(transferKey, 1);
+                transferSecrets = new MariaDbTransferSecretStore(db, transferProtector);
+            }
+            finally { CryptographicOperations.ZeroMemory(transferKey); }
+        }
+
+        var databaseKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE_CREDENTIAL_KEY");
+        if (!string.IsNullOrWhiteSpace(databaseKeyConfig))
+        {
+            byte[] databaseKey;
+            try { databaseKey = Convert.FromBase64String(databaseKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid database credential key encoding."); }
+            try
+            {
+                if (databaseKey.Length != 32) throw new InvalidOperationException("Database credential key must decode to 32 bytes.");
+                if (CryptographicOperations.FixedTimeEquals(key, databaseKey))
+                    throw new InvalidOperationException("Database credential key must be distinct from JWT key.");
+                if (!string.IsNullOrWhiteSpace(mfaKeyConfig))
+                {
+                    var compare = Convert.FromBase64String(mfaKeyConfig);
+                    try { if (compare.Length == databaseKey.Length && CryptographicOperations.FixedTimeEquals(compare,databaseKey)) throw new InvalidOperationException("Database credential key must be distinct from MFA key."); }
+                    finally { CryptographicOperations.ZeroMemory(compare); }
+                }
+                if (!string.IsNullOrWhiteSpace(transferKeyConfig))
+                {
+                    var compare = Convert.FromBase64String(transferKeyConfig);
+                    try { if (compare.Length == databaseKey.Length && CryptographicOperations.FixedTimeEquals(compare,databaseKey)) throw new InvalidOperationException("Database credential key must be distinct from transfer key."); }
+                    finally { CryptographicOperations.ZeroMemory(compare); }
+                }
+                databaseProtector = new DatabaseSecretProtector(databaseKey, 1);
+            }
+            finally { CryptographicOperations.ZeroMemory(databaseKey); }
+        }
+        var memberKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_MEMBER_WEBHOOK_KEY");
+        if (!string.IsNullOrWhiteSpace(memberKeyConfig))
+        {
+            byte[] memberKey;
+            try { memberKey = Convert.FromBase64String(memberKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid member webhook key encoding."); }
+            try
+            {
+                if (memberKey.Length != 32) throw new InvalidOperationException("Member webhook key must decode to 32 bytes.");
+                if (CryptographicOperations.FixedTimeEquals(key, memberKey))
+                    throw new InvalidOperationException("Member webhook key must be distinct from JWT key.");
+                foreach (var otherConfig in new[] { mfaKeyConfig, transferKeyConfig, databaseKeyConfig })
+                {
+                    if (string.IsNullOrWhiteSpace(otherConfig)) continue;
+                    byte[] compare;
+                    try { compare = Convert.FromBase64String(otherConfig); }
+                    catch (FormatException) { continue; }
+                    try
+                    {
+                        if (compare.Length == memberKey.Length && CryptographicOperations.FixedTimeEquals(compare, memberKey))
+                            throw new InvalidOperationException("Member webhook key must be distinct from other panel keys.");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(compare); }
+                }
+                memberWebhookKey = (byte[])memberKey.Clone();
+            }
+            finally { CryptographicOperations.ZeroMemory(memberKey); }
+        }
+    }
+    finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
+    accountAdmin = new MariaDbAccountAdminStore(db);
+    tenantAdmin = new MariaDbTenantAdminStore(db);
+    alerts = new MariaDbAlertStore(db);
+    if(config["ESC_PANEL_ALERT_CENTER"]=="1")
+    {
+        AlertSmtpOptions? smtp=null;
+        if(config["ESC_PANEL_ALERT_EMAIL"]=="1")
+        {
+            var host=config["ESC_PANEL_ALERT_SMTP_HOST"];
+            if(string.IsNullOrWhiteSpace(host)||!int.TryParse(config["ESC_PANEL_ALERT_SMTP_PORT"]??"587",out var smtpPort)||smtpPort is <1 or >65535)
+                throw new InvalidOperationException("Invalid alert SMTP configuration.");
+            var from=new System.Net.Mail.MailAddress(config["ESC_PANEL_ALERT_FROM"]??throw new InvalidOperationException("Missing alert sender."));
+            var to=new System.Net.Mail.MailAddress(config["ESC_PANEL_ALERT_TO"]??throw new InvalidOperationException("Missing alert recipient."));
+            var smtpUser=config["ESC_PANEL_ALERT_SMTP_USER"];
+            smtp=new(host,smtpPort,from.Address,to.Address,smtpUser,PanelSecretSource.Read(config,"ESC_PANEL_ALERT_SMTP_PASSWORD"));
+        }
+        var alertStore=alerts;
+        var smtpOptions=smtp;
+        builder.Services.AddHostedService<AlertCenterService>(sp=>new AlertCenterService(alertStore,smtpOptions,sp.GetRequiredService<ILogger<AlertCenterService>>()));
+    }
+    windowsServers = new MariaDbWindowsServerStore(db);
+    loginLimiter = new MariaDbLoginLimiter(db);
+    sessions = new MariaDbSessionStore(db);
     principals = new MariaDbPrincipalStore(db);
     audit = new MariaDbAuditStore(db);
     telemetry = new MariaDbTelemetryStore(db);
     jobs = new MariaDbJobQueue(db);
+    websites = new MariaDbWebsiteStore(db);
+    siteServices = new MariaDbSiteServicesStore(db);
+    websiteDatabases = new MariaDbWebsiteDatabaseStore(db, databaseProtector);
+    backups = new MariaDbBackupStore(db);
+    backupAutomation = new MariaDbBackupAutomationStore(db);
+    servicePlans = new MariaDbServicePlanStore(db);
+    websiteUsage = new MariaDbWebsiteUsageStore(db);
+    memberIntegration = new MariaDbMemberIntegrationStore(db);
+    partnerApi = new MariaDbPartnerApiStore(db);
+    fsrmQuotas = new MariaDbFsrmQuotaStore(db);
+    hostingMigrations = new MariaDbHostingMigrationStore(db);
+    websiteRetention = new MariaDbWebsiteRetentionStore(db);
+    retentionVerificationLeases = new MariaDbRetentionVerificationLeases(db);
+    githubDeployments = new MariaDbGithubDeploymentStore(db);
+    if (config["ESC_PANEL_MIGRATION_COORDINATOR"] == "1")
+    {
+        builder.Services.AddSingleton(hostingMigrations!);
+        builder.Services.AddHostedService<HostingMigrationCoordinatorService>();
+    }
+    if (config["ESC_PANEL_LAB_EXPORT"] == "DISPOSABLE_VM_ONLY")
+    {
+        builder.Services.AddSingleton(backupAutomation);
+        builder.Services.AddHostedService<BackupExportCleanupService>();
+    }
+    serverRuntimes = new MariaDbServerRuntimeStore(db);
+    automaticSsl = new MariaDbAutomaticSslStore(db);
+    if (config["ESC_PANEL_SSL_RENEWAL_SCHEDULER"] == "1")
+    {
+        builder.Services.AddSingleton(automaticSsl);
+        builder.Services.AddHostedService<SslRenewalScheduler>();
+    }
+    recovery = new MariaDbJobRecoveryStore(db);
 }
-var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1";
+var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" || productionAgentMtls;
+// Optional isolated multi-VM QA transport. Telemetry is the default; operations
+// require a separate disposable-VM flag, explicit private peers and lab mTLS.
+var remoteAgentLab = config["ESC_PANEL_REMOTE_AGENT_LAB"] == "ISOLATED_QA_ONLY";
+var remoteAgentExecution = config["ESC_PANEL_REMOTE_AGENT_EXECUTION"] == "DISPOSABLE_VM_ONLY";
+if(remoteAgentExecution&&!remoteAgentLab)throw new InvalidOperationException("Remote execution requires the isolated two-VM QA transport.");
+IPAddress agentBind = IPAddress.Loopback;
+var allowedAgentIps = new HashSet<IPAddress>();
+if (remoteAgentLab)
+{
+    if (!agentMtls || !IPAddress.TryParse(config["ESC_PANEL_AGENT_BIND_IP"], out var bindIp) || !PrivateIpv4(bindIp))
+        throw new InvalidOperationException("Remote QA requires an explicit private bind address and lab mTLS.");
+    var singlePeer=config["ESC_PANEL_AGENT_ALLOWED_IP"];
+    var peerList=config["ESC_PANEL_AGENT_ALLOWED_IPS"];
+    if(!string.IsNullOrWhiteSpace(singlePeer)&&!string.IsNullOrWhiteSpace(peerList))throw new InvalidOperationException("Conflicting remote peer configuration.");
+    var peers=(peerList??singlePeer??"").Split(',',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
+    if(peers.Length is <1 or >32)throw new InvalidOperationException("Remote QA requires 1 to 32 explicit private peers.");
+    foreach(var peer in peers)
+        if(!IPAddress.TryParse(peer,out var ip)||!PrivateIpv4(ip)||bindIp.Equals(ip)||!allowedAgentIps.Add(ip))
+            throw new InvalidOperationException("Invalid or duplicate remote QA peer.");
+    agentBind = bindIp;
+}
 MariaDbAgentStore? agents = null;
 MariaDbJobLeases? leases = null;
+MariaDbWebsiteOperationLeases? websiteOperationLeases = null;
+MariaDbFileOperationLeases? fileOperationLeases = null;
+MariaDbDatabaseOperationLeases? databaseOperationLeases = null;
 if (agentMtls)
 {
-    if (!experimentalAuth) throw new InvalidOperationException("Local agent test requires experimental authentication configuration.");
-    var db = config["ESC_PANEL_DATABASE"]!;
+    if (!accountAuthentication) throw new InvalidOperationException("Agent authentication configuration is required.");
+    var db = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE")!;
     var database = new MySqlConnectionStringBuilder(db);
     var labPort = config["ESC_PANEL_LAB_TEST_PORT"] == "23317" ? 23317u : 23316u;
-    if (database.Server != "127.0.0.1" || database.Port != labPort || database.Database != "esc_panel_test") throw new InvalidOperationException("Agent mTLS is limited to the disposable local test database.");
-    var rootPath = config["ESC_PANEL_AGENT_CA"] ?? throw new InvalidOperationException("Missing agent test CA.");
-    var serverPath = config["ESC_PANEL_TLS_PFX"] ?? throw new InvalidOperationException("Missing local TLS certificate.");
-    var serverPassword = config["ESC_PANEL_TLS_PFX_PASSWORD"] ?? throw new InvalidOperationException("Missing local TLS certificate password.");
+    if (productionAgentMtls)
+    {
+        if (database.Server != "127.0.0.1" || database.Database != config["ESC_PANEL_SIGNIN_DATABASE"] || database.Database == "esc_panel_test")
+            throw new InvalidOperationException("Production Agent requires the dedicated local panel database.");
+    }
+    else if (database.Server != "127.0.0.1" || database.Port != labPort || database.Database != "esc_panel_test")
+        throw new InvalidOperationException("Agent mTLS is limited to the disposable local test database.");
+    var rootPath = config["ESC_PANEL_AGENT_CA"] ?? throw new InvalidOperationException("Missing agent CA.");
     var rootCert = X509CertificateLoader.LoadCertificateFromFile(rootPath);
-    var serverCert = X509CertificateLoader.LoadPkcs12FromFile(serverPath, serverPassword, X509KeyStorageFlags.UserKeySet);
+    X509Certificate2 serverCert;
+    if (productionAgentMtls)
+    {
+        var configuredPin = config["ESC_PANEL_TLS_CERT_SHA256"];
+        if (string.IsNullOrWhiteSpace(configuredPin) || configuredPin.Length != 64 || !configuredPin.All(char.IsAsciiHexDigit))
+            throw new InvalidOperationException("Production Agent requires a machine-store TLS certificate fingerprint.");
+        var expectedPin = Convert.FromHexString(configuredPin);
+        using var store = new X509Store(StoreName.My, StoreLocation.LocalMachine);
+        store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+        var matches = store.Certificates.Cast<X509Certificate2>()
+            .Where(candidate => candidate.HasPrivateKey &&
+                CryptographicOperations.FixedTimeEquals(expectedPin, SHA256.HashData(candidate.RawData)) &&
+                DateTime.UtcNow >= candidate.NotBefore.ToUniversalTime() && DateTime.UtcNow <= candidate.NotAfter.ToUniversalTime())
+            .ToArray();
+        try
+        {
+            if (matches.Length != 1)
+                throw new InvalidOperationException("Production Agent TLS certificate is unavailable.");
+            serverCert = new X509Certificate2(matches[0]);
+        }
+        finally { foreach (var candidate in matches) candidate.Dispose(); }
+    }
+    else
+    {
+        var serverPath = config["ESC_PANEL_TLS_PFX"] ?? throw new InvalidOperationException("Missing local TLS certificate.");
+        var serverPassword = PanelSecretSource.Read(config, "ESC_PANEL_TLS_PFX_PASSWORD") ?? throw new InvalidOperationException("Missing local TLS certificate password.");
+        serverCert = X509CertificateLoader.LoadPkcs12FromFile(serverPath, serverPassword, X509KeyStorageFlags.UserKeySet);
+    }
     builder.Services.AddSingleton(new LabCertificates(rootCert, serverCert));
     agents = new MariaDbAgentStore(db);
     leases = new MariaDbJobLeases(db);
+    websiteOperationLeases = new MariaDbWebsiteOperationLeases(db);
+    fileOperationLeases = new MariaDbFileOperationLeases(db);
+    databaseOperationLeases = new MariaDbDatabaseOperationLeases(db);
     builder.WebHost.ConfigureKestrel(options => {
         options.Listen(IPAddress.Loopback, 18575);
-        options.Listen(IPAddress.Loopback, 18576, listen => listen.UseHttps(https => {
+        options.Listen(agentBind, 18576, listen => listen.UseHttps(https => {
             https.ServerCertificate = serverCert;
             https.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
-            https.ClientCertificateValidation = (certificate, _, _) => certificate is not null && AgentCertificateValidator.Validate(certificate, rootCert, Convert.ToHexString(SHA256.HashData(certificate.RawData)), DateTimeOffset.UtcNow);
+            https.ClientCertificateValidation = (certificate, _, _) => certificate is not null && AgentCertificateValidator.Validate(certificate, rootCert, Convert.ToHexString(SHA256.HashData(certificate.RawData)), DateTimeOffset.UtcNow, remoteAgentLab || productionAgentMtls);
         }));
     });
 }
 var app = builder.Build();
+var browserMfa = new BrowserMfa(TimeProvider.System);
+// The public IIS deployment serves the compiled Panel SPA from wwwroot.  API
+// routes remain explicit below; this only handles static assets and client-side
+// navigation after a successful production sign-in deployment.
+app.UseDefaultFiles();
+app.UseStaticFiles();
+if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
+if (transferProtector is not null) app.Lifetime.ApplicationStopped.Register(transferProtector.Dispose);
+if (databaseProtector is not null) app.Lifetime.ApplicationStopped.Register(databaseProtector.Dispose);
+if (memberWebhookKey is { } memberKeyToClear) app.Lifetime.ApplicationStopped.Register(() => CryptographicOperations.ZeroMemory(memberKeyToClear));
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
-var expected = config["ESC_PANEL_DEV_KEY"];
+var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
+var publicHealthHost = config["ESC_PANEL_PUBLIC_HEALTH_HOST"];
 app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
-    if (remote is null || !IPAddress.IsLoopback(remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote))
-    { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
-    if (context.Request.Path.StartsWithSegments("/api/v1/validate") || context.Request.Path.StartsWithSegments("/api/v1/metrics"))
+    if (remote?.IsIPv4MappedToIPv6 == true) remote = remote.MapToIPv4();
+    var panelAdminAuthorized = false;
+    if (productionAgentMtls && context.Connection.LocalPort == 18576)
+    {
+        if (remote is null || !IPAddress.IsLoopback(remote) || !context.Request.IsHttps ||
+            !AgentRemoteAccess.Allowed(context.Request.Method, context.Request.Path.Value ?? "", true))
+        { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+    }
+    else if (productionSignIn)
+    {
+        if (remote is not null && PublicHealthEndpoint.Allows(signInHost, context.Request.IsHttps,
+            context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin, browserMfaMinutes = 10 }, context.RequestAborted);
+            return;
+        }
+        // Include early denials and responses from endpoints without a cache policy.
+        if (context.Request.Path.StartsWithSegments("/api"))
+        {
+            context.Response.OnStarting(() =>
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                return Task.CompletedTask;
+            });
+        }
+        var allowedSignIn = PublicPanelSignIn.Allows(signInHost!, context.Request.IsHttps,
+            context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value);
+        var adminRoute = context.Request.Path.StartsWithSegments("/api/v1/admin");
+        var tenantRoute = context.Request.Path.StartsWithSegments("/api/v1/tenants");
+        var adminUtilityRoute = context.Request.Path.StartsWithSegments("/api/v1/metrics") ||
+            context.Request.Path.Value == "/api/v1/validate/site";
+        var adminHost = context.Request.IsHttps &&
+            string.Equals(context.Request.Host.Host, signInHost, StringComparison.OrdinalIgnoreCase) &&
+            context.Request.Host.Port is null or 443;
+        if (remote is null || (!allowedSignIn && !(productionAdmin && adminHost && (adminRoute || tenantRoute || adminUtilityRoute))))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+        if (adminRoute || tenantRoute || adminUtilityRoute)
+        {
+            var session = await ActiveSession(context, context.RequestAborted);
+            if (session is null)
+            { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+            if (adminRoute || adminUtilityRoute)
+            {
+                var principal = await principals!.LoadAsync(session.AccountId, context.RequestAborted);
+                if (principal?.Role != PanelRole.Admin)
+                { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+                panelAdminAuthorized = true;
+            }
+        }
+    }
+    else if (remoteAgentLab && context.Connection.LocalPort == 18576)
+    {
+        if (remote is null || !allowedAgentIps.Contains(remote) || !context.Request.IsHttps ||
+            !AgentRemoteAccess.Allowed(context.Request.Method,context.Request.Path.Value??"",remoteAgentExecution))
+        { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+    }
+    else if (remote is null || !IPAddress.IsLoopback(remote))
+    {
+        if (remote is not null && PublicHealthEndpoint.Allows(publicHealthHost, context.Request.IsHttps,
+            context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            await context.Response.WriteAsJsonAsync(new { status = "ok" }, context.RequestAborted);
+        }
+        else context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        return;
+    }
+    if (!panelAdminAuthorized && (context.Request.Path.StartsWithSegments("/api/v1/validate") || context.Request.Path.StartsWithSegments("/api/v1/metrics")))
     {
         var supplied = context.Request.Headers["X-ESC-Dev-Key"].ToString();
         if (string.IsNullOrEmpty(expected) || expected.Length < 32 || !KeyMatches(expected, supplied))
@@ -84,9 +460,32 @@ app.Use(async (context, next) =>
     await next();
 });
 app.UseRateLimiter();
+app.Use(async (context,next) =>
+{
+    try { await next(); }
+    catch (SubscriptionUnavailableException)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode=StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code="subscription_unavailable" });
+    }
+    catch (SubscriptionQuotaExceededException)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode=StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code="subscription_quota_exceeded" });
+    }
+    catch (SubscriptionStorageMigrationRequiredException)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode=StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code="subscription_storage_migration_required" });
+    }
+});
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "0.1.0-alpha", provisioning = false }));
+var labFirewallEnabled = agentMtls && config["ESC_PANEL_LAB_FIREWALL"] == "DISPOSABLE_VM_ONLY";
+app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "1.1.0", provisioning = false, websiteFirewall = labFirewallEnabled, signInOnly = productionSignIn && !productionAdmin, mfaRequired = productionSignIn }));
 app.MapGet("/api/v1/metrics/services", () => Results.Ok(WindowsServiceStatus.Collect()));
 app.MapGet("/api/v1/metrics/host", async (CancellationToken token) => Results.Ok(await HostMetrics.CollectAsync(token)));
 app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, ILogger<Program> log) =>
@@ -95,36 +494,700 @@ app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, 
     log.LogInformation("Site validation completed. TraceId={TraceId} Valid={Valid}", context.TraceIdentifier, errors.Count == 0);
     return errors.Count == 0 ? Results.Ok(new { valid = true }) : Results.ValidationProblem(errors);
 });
-if (experimentalAuth)
+if (accountAuthentication)
 {
-    app.MapPost("/api/v1/auth/login", async (LoginRequest request, CancellationToken token) =>
+    app.MapPost("/api/v1/auth/reset-password", async (PasswordResetRequest request, HttpContext context, CancellationToken token) =>
     {
-        var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
-        await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, account?.Id.ToString("D") ?? "anonymous", "auth.login", null, account is null ? "denied" : "success", Guid.NewGuid()), token);
-        return account is null ? Results.Unauthorized() : Results.Ok(new { accessToken = tokens!.Issue(account.Id, TimeSpan.FromMinutes(10)), expiresIn = 600 });
-    }).RequireRateLimiting("local-login");
-    app.MapPost("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
-    {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
-        if (id is null) { await LogDecision("anonymous", "jobs.access", "denied", token); return Results.Unauthorized(); }
-        var principal = await principals!.LoadAsync(id.Value, token);
-        if (principal is null) { await LogDecision(id.Value.ToString("D"), "jobs.access", "denied", token); return Results.Unauthorized(); }
-        if (!AccessControl.CanAccess(principal, PanelPermission.SiteManage, tenantId)) { await LogDecision(principal.SubjectId, "jobs.create", "denied", token); return Results.StatusCode(StatusCodes.Status403Forbidden); }
-        var input = new QueueSiteRequest(tenantId, principal.SubjectId, request.ServerId ?? "", request.Platform ?? "", context.Request.Headers["Idempotency-Key"].ToString(), new SiteRequest(request.Name, request.Hostname, request.Port));
-        try {
-            var result = await jobs!.EnqueueAuthorizedSiteAsync(input, id.Value, token);
-            return Results.Json(new { result.JobId, result.Existing, result.State }, statusCode: StatusCodes.Status202Accepted);
+        context.Response.Headers.CacheControl = "no-store";
+        var id = await totp!.ResetPasswordAsync(request.Username, request.RecoveryCode, request.TotpCode, request.NewPassword, token);
+        if (id is null)
+        {
+            await LogDecision("anonymous", "auth.password.reset", "denied", token);
+            return Results.Unauthorized();
         }
-        catch (ArgumentException) { await LogDecision(principal.SubjectId, "jobs.create", "failure", token); return Results.BadRequest(); }
-        catch (AuthorizationRevokedException) { await LogDecision(principal.SubjectId, "jobs.create", "denied", token); return Results.StatusCode(StatusCodes.Status403Forbidden); }
-        catch (ServerNotAssignedException) { await LogDecision(principal.SubjectId, "jobs.create", "denied", token); return Results.StatusCode(StatusCodes.Status403Forbidden); }
-        catch (IdempotencyConflictException) { await LogDecision(principal.SubjectId, "jobs.create", "failure", token); return Results.Conflict(); }
+        browserMfa.Forget(id.Value);
+        if (productionSignIn)
+            context.Response.Cookies.Delete(BrowserMfa.Cookie, new CookieOptions { Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict });
+        return Results.NoContent();
+    }).RequireRateLimiting("password-reset");
+    app.MapPost("/api/v1/auth/login", async (LoginRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        if (!await loginLimiter!.TryReserveAsync(request.Username, token))
+        {
+            await LogDecision("anonymous", "auth.attempt.limit", "denied", token);
+            return Results.Unauthorized();
+        }
+        var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
+        if (account is null)
+        {
+            await LogDecision("anonymous", "auth.login", "denied", token);
+            return Results.Unauthorized();
+        }
+        var issued = tokens!.IssueSession(account.Id, TimeSpan.FromMinutes(10));
+        var trustedHost = productionSignIn && context.Request.IsHttps;
+        var proof = trustedHost ? context.Request.Cookies[BrowserMfa.Cookie] : null;
+        long? counter = null;
+        DateTime enrollment = default;
+        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode, requireMfa: productionSignIn,
+            browser: trustedHost ? browserMfa : null, proof: proof, login: account,
+            verified: (step, created) => { counter = step; enrollment = created; }))
+        {
+            await LogDecision(account.Id.ToString("D"), "auth.login", "denied", token);
+            return Results.Unauthorized();
+        }
+        await LogDecision(account.Id.ToString("D"), "auth.login", "success", token);
+        DateTimeOffset? rememberedUntil = null;
+        if (trustedHost && request.RememberBrowser && counter.HasValue &&
+            string.Equals(context.Request.Headers.Origin.ToString(), "https://" + signInHost, StringComparison.OrdinalIgnoreCase))
+        {
+            await LogDecision(account.Id.ToString("D"), "auth.browser.remember", "success", token);
+            var grant = browserMfa.Remember(account.Id, counter.Value, enrollment);
+            rememberedUntil = grant.End;
+            context.Response.Cookies.Append(BrowserMfa.Cookie, grant.Value, new CookieOptions {
+                Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict, MaxAge = BrowserMfa.Lifetime });
+        }
+        else if (trustedHost && proof is not null && string.IsNullOrEmpty(request.TotpCode) && string.IsNullOrEmpty(request.RecoveryCode))
+            await LogDecision(account.Id.ToString("D"), "auth.browser.use", "success", token);
+        return Results.Ok(new { accessToken = issued.AccessToken, expiresIn = 600, rememberedUntil });
+    }).RequireRateLimiting("local-login");
+    // Enrollment is explicitly opt-in and restricted to the existing local lab boundary.
+    if (totpProtector is not null)
+    {
+        app.MapPost("/api/v1/auth/mfa/begin", async (MfaEnrollmentRequest request, HttpContext context, CancellationToken token) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            var session = await ActiveSession(context, token);
+            if (session is null) return Results.Unauthorized();
+            if (!await loginLimiter!.TryReserveAsync(request.Username, token))
+        {
+            await LogDecision("anonymous", "auth.attempt.limit", "denied", token);
+            return Results.Unauthorized();
+        }
+        var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
+            if (account is null || account.Id != session.AccountId) return Results.Unauthorized();
+            var secret = await totp!.BeginAsync(account.Id, session.SessionId, token);
+            if (secret is null) return Results.Conflict();
+            await LogDecision(account.Id.ToString("D"), "auth.mfa.begin", "success", token);
+            return Results.Ok(new { secret, issuer = "ESC Hosting Panel", account = account.Username, algorithm = "SHA1", digits = 6, period = 30 });
+        }).RequireRateLimiting("local-login");
+        app.MapPost("/api/v1/auth/mfa/confirm", async (MfaEnrollmentRequest request, HttpContext context, CancellationToken token) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            var session = await ActiveSession(context, token);
+            if (session is null) return Results.Unauthorized();
+            if (!await loginLimiter!.TryReserveAsync(request.Username, token))
+        {
+            await LogDecision("anonymous", "auth.attempt.limit", "denied", token);
+            return Results.Unauthorized();
+        }
+        var account = await accounts!.VerifyAsync(request.Username, request.Password, token);
+            if (account is null || account.Id != session.AccountId) return Results.Unauthorized();
+            var recoveryCodes = await totp!.ConfirmAsync(account.Id, session.SessionId, request.TotpCode, token);
+            if (recoveryCodes is null)
+            {
+                await LogDecision(account.Id.ToString("D"), "auth.mfa.confirm", "denied", token);
+                return Results.BadRequest();
+            }
+            await LogDecision(account.Id.ToString("D"), "auth.mfa.confirm", "success", token);
+            return Results.Ok(new { recoveryCodes });
+        }).RequireRateLimiting("local-login");
+    }
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/github-deployment", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{var result=await githubDeployments!.GetAsync(session.AccountId,session.SessionId,tenantId,siteId,token);return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
     });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/github-deployment", async (string tenantId, Guid siteId, GithubDeploymentRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();context.Response.Headers.CacheControl="no-store";
+        try
+        {
+            var result=await githubDeployments!.ConfigureAsync(session.AccountId,session.SessionId,tenantId,siteId,request.Owner,request.Repository,request.Branch,request.Enabled,request.RotateTrigger,token);
+            return result.Result==AccountStateResult.Success?Results.Ok(new{config=result.Configured!.Config,triggerToken=result.Configured.TriggerToken}):Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+        catch(MySqlException ex) when(ex.Number==1062){return Results.Conflict(new{code="github_trigger_conflict"});}
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/github-deployment/jobs", async (string tenantId, Guid siteId, GithubDeployRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var key=context.Request.Headers["Idempotency-Key"].ToString();
+        try
+        {
+            var result=await githubDeployments!.QueueManualAsync(session.AccountId,session.SessionId,tenantId,siteId,request.CommitSha,key,token);
+            return Results.Json(new{jobId=result.JobId,state=result.State,existing=result.Existing},statusCode:result.Existing?StatusCodes.Status200OK:StatusCodes.Status202Accepted);
+        }
+        catch(UnauthorizedAccessException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+        catch(GithubDeployConflictException){return Results.Conflict(new{code="github_deploy_conflict"});}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/github-deployment/jobs/{jobId:guid}/retry", async (string tenantId, Guid siteId, Guid jobId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await githubDeployments!.RetryAsync(session.AccountId,session.SessionId,tenantId,siteId,jobId,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/subscriptions", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{var result=await servicePlans!.ListSubscriptionsAsync(session.AccountId,session.SessionId,tenantId,token);return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/subscriptions/{subscriptionId:guid}/usage", async (string tenantId, Guid subscriptionId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{var result=await servicePlans!.GetUsageAsync(session.AccountId,session.SessionId,tenantId,subscriptionId,token);return result is null?Results.NotFound():Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backup-schedule", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await backupAutomation!.GetScheduleAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+        return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backup-schedule", async (string tenantId, Guid siteId, BackupScheduleRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return ServerStateResponse(await backupAutomation!.SetScheduleAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Scope, request.Cadence, request.DayOfWeek, request.TimeUtc, request.RetentionDays, request.Enabled, token));
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backups!.ListAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/items", async (string tenantId, Guid siteId, Guid backupId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backups!.ListItemsAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups", async (string tenantId, Guid siteId, BackupCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backups!.RequestCreateAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Scope, request.RetentionDays, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { backupId = result.BackupId, operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports", async (string tenantId, Guid siteId, Guid backupId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await backupAutomation!.RequestExportAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+        return result.Result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Json(new { exportId = result.ExportId, operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports", async (string tenantId, Guid siteId, Guid backupId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await backupAutomation!.ListExportsAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+        return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports/{exportId:guid}/download-ticket", async (string tenantId, Guid siteId, Guid backupId, Guid exportId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var issued = await backupAutomation!.IssueExportDownloadTicketAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, exportId, token);
+        return issued.Result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Ok(new { ticket = issued.Ticket }),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            _ => Results.NotFound()
+        };
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/exports/{exportId:guid}/download", async (string tenantId, Guid siteId, Guid backupId, Guid exportId, string? ticket, CancellationToken token) =>
+    {
+        var root = config["ESC_PANEL_LAB_EXPORT_ROOT"];
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root) || !Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+            return Results.NotFound();
+        var file = Path.Combine(Path.GetFullPath(root), exportId.ToString("N") + ".escbackup.zip");
+        if (!File.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return Results.NotFound();
+        var authorization = await backupAutomation!.ConsumeExportDownloadTicketAsync(siteId, backupId, exportId, ticket, token);
+        if (authorization.Result != AccountStateResult.Success) return Results.NotFound();
+        var info = new FileInfo(file);
+        if (authorization.Size is null || checked((ulong)info.Length) != authorization.Size.Value) return Results.Conflict();
+        return Results.File(file, "application/zip", "esc-backup-" + backupId.ToString("N") + ".escbackup.zip", enableRangeProcessing: false);
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/backups/{backupId:guid}/restore", async (string tenantId, Guid siteId, Guid backupId, BackupRestoreRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!request.Confirm) return Results.BadRequest(new { code = "restore_confirmation_required" });
+        try
+        {
+            var result = await backups!.RequestRestoreAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-engines", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await websiteDatabases!.ListEnginesAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/databases", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await websiteDatabases!.ListAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/databases", async (string tenantId, Guid siteId, DatabaseCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (databaseProtector is null) return Results.Conflict(new { code = "database_credential_key_missing" });
+        try
+        {
+            var result = await websiteDatabases!.RequestCreateAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Engine, request.QuotaMb, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { databaseId = result.DatabaseId, operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/databases/{databaseId:guid}/credential/reveal", async (string tenantId, Guid siteId, Guid databaseId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await websiteDatabases!.RevealPasswordOnceAsync(session.AccountId, session.SessionId, tenantId, siteId, databaseId, token);
+        return result.Result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Ok(new { password = result.Password }),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ListFileOperationsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files", async (string tenantId, Guid siteId, FileOperationRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.QueueFileOperationAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Kind, request.RelativePath, request.DestinationPath, request.ContentBase64, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/files/{operationId:guid}/result", async (string tenantId, Guid siteId, Guid operationId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ReadFileOperationResultAsync(session.AccountId, session.SessionId, tenantId, siteId, operationId, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { contentBase64 = result.ResultBase64 }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/transfer-access", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ListTransferAccessAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/transfer-access", async (string tenantId, Guid siteId, TransferAccessRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            if (request.Protocol == "ftp" && request.Enabled && transferSecrets is null)
+                return Results.Conflict(new { code = "ftp_secret_key_missing" });
+            var result = await siteServices!.SetTransferAccessAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Protocol, request.LoginName, request.SshPublicKey, request.ListenPort, request.Enabled, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { accessId = result.AccessId }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = request.Protocol == "ftp" && request.Enabled ? "ftp_credential_channel_pending" : "conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/transfer-access/{accessId:guid}/credential/reveal", async (string tenantId, Guid siteId, Guid accessId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (transferSecrets is null) return Results.Conflict(new { code = "ftp_secret_key_missing" });
+        try
+        {
+            var result = await transferSecrets.RevealOnceAsync(session.AccountId, session.SessionId, tenantId, siteId, accessId, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { password = result.Password }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/http-rules", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ListHttpRulesAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/http-rules", async (string tenantId, Guid siteId, HttpRuleRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.AddHttpRuleAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Kind, request.SourcePath, request.TargetValue, request.StatusCode, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { ruleId = result.RuleId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ListScheduledTasksAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks", async (string tenantId, Guid siteId, ScheduledTaskRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.AddScheduledTaskAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Name, request.ActionKind, request.ActionValue, request.ScheduleKind, request.ScheduleValue, request.Enabled, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { taskId = result.TaskId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await automaticSsl!.GetAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl", async (string tenantId, Guid siteId, AutomaticSslRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await automaticSsl!.SetAutomaticAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Enabled, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { enabled = request.Enabled, orderId = result.OrderId }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/runtimes", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListRuntimeOptionsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/settings", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.GetSettingsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/settings", async (string tenantId, Guid siteId, WebsiteHostingSettingsRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var desired = new WebsiteHostingSettings(request.DocumentRoot ?? "", request.RuntimeKind ?? "", request.RuntimeVersion, request.CpuLimitPercent, request.PrivateMemoryMb, DateTime.UtcNow);
+            var result = await websites!.UpdateSettingsAsync(session.AccountId, session.SessionId, tenantId, siteId, desired, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId, state = "queued" }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/retention/preflight", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        var preflight=await websiteRetention!.PreflightAsync(session.AccountId,session.SessionId,tenantId,siteId,token);
+        return preflight is null?Results.NotFound():Results.Ok(preflight);
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/retention", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        var retention=await websiteRetention!.GetAsync(session.AccountId,session.SessionId,tenantId,siteId,token);
+        return retention is null?Results.NotFound():Results.Ok(retention);
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/retention/{action}", async (string tenantId, Guid siteId, string action, RetentionConfirmation request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        try
+        {
+            var state=await websiteRetention!.RequestAsync(session.AccountId,session.SessionId,tenantId,siteId,action,request.Confirmation??"",token);
+            return state switch
+            {
+                "forbidden" => Results.StatusCode(StatusCodes.Status403Forbidden),
+                "not-found" => Results.NotFound(),
+                "conflict" => Results.Conflict(new {code="retention_state_conflict"}),
+                "invalid-confirmation" => Results.BadRequest(new {code="confirmation_mismatch"}),
+                _ => Results.Accepted(value:new {state,execution="manual_review_only",purgeExecutorEnabled=false})
+            };
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/operations", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListOperationsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/operations", async (string tenantId, Guid siteId, WebsiteOperationRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.QueueOperationAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Kind, context.Request.Headers["Idempotency-Key"].ToString(), token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/domains", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListDomainsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/domains", async (string tenantId, Guid siteId, DomainReserveRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ReserveDomainAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Hostname, request.Kind, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { domainId = result.DomainId, bindingState = "pending" }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListAsync(session.AccountId, session.SessionId, tenantId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/website-servers", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.ListServersAsync(session.AccountId, session.SessionId, tenantId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites", async (string tenantId, SiteCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        if (request.Platform is not (null or "windows")) return Results.BadRequest();
+        var input = new QueueSiteRequest(tenantId, session.AccountId.ToString("D"), request.ServerId ?? "", "windows", context.Request.Headers["Idempotency-Key"].ToString(), new SiteRequest(request.Name, request.Hostname, request.Port), request.SubscriptionId);
+        try
+        {
+            var result = await jobs!.EnqueueWebsiteAsync(input, session.AccountId, session.SessionId, token);
+            return Results.Json(new { siteId = result.JobId, result.JobId, result.Existing, result.State }, statusCode: StatusCodes.Status202Accepted);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (AuthorizationRevokedException) { return Results.StatusCode(StatusCodes.Status403Forbidden); }
+        catch (ServerNotAssignedException) { return Results.StatusCode(StatusCodes.Status403Forbidden); }
+        catch (IdempotencyConflictException) { return Results.Conflict(new { code = "idempotency_conflict" }); }
+        catch (WebsiteConflictException) { return Results.Conflict(new { code = "website_conflict" }); }
+        catch (SubscriptionUnavailableException) { return Results.Conflict(new { code = "subscription_unavailable" }); }
+        catch (SubscriptionQuotaExceededException) { return Results.Conflict(new { code = "website_quota_exceeded" }); }
+        catch (SubscriptionServerConflictException) { return Results.Conflict(new { code = "subscription_server_conflict" }); }
+        catch (FtpPortUnavailableException) { return Results.Conflict(new { code = "ftp_port_unavailable" }); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/jobs", (string tenantId) =>
+        Results.Conflict(new { code = "direct_provisioning_disabled", use = "/api/v1/tenants/{tenantId}/websites" }));
     app.MapGet("/api/v1/tenants/{tenantId}/jobs", async (string tenantId, HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) { await LogDecision("anonymous", "jobs.access", "denied", token); return Results.Unauthorized(); }
         var principal = await principals!.LoadAsync(id.Value, token);
         if (principal is null) { await LogDecision(id.Value.ToString("D"), "jobs.access", "denied", token); return Results.Unauthorized(); }
@@ -134,8 +1197,7 @@ if (experimentalAuth)
     });
     app.MapGet("/api/v1/tenants/{tenantId}/jobs/{jobId:guid}", async (string tenantId, Guid jobId, HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) { await LogDecision("anonymous", "job.read", "denied", token); return Results.Unauthorized(); }
         var principal = await principals!.LoadAsync(id.Value, token);
         if (principal is null) { await LogDecision(id.Value.ToString("D"), "job.read", "denied", token); return Results.Unauthorized(); }
@@ -143,15 +1205,14 @@ if (experimentalAuth)
         try
         {
             var result = await jobs!.GetAsync(tenantId, jobId, token);
-            await LogDecision(principal.SubjectId, "job.read", result is null ? "not_found" : "success", token);
+            await LogDecision(principal.SubjectId, "job.read", result is null ? "failure" : "success", token);
             return result is null ? Results.NotFound() : Results.Ok(result);
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
     app.MapGet("/api/v1/tenants/{tenantId}/servers/{serverId}/metrics", async (string tenantId, string serverId, HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) { await LogDecision("anonymous", "telemetry.read", "denied", token); return Results.Unauthorized(); }
         var principal = await principals!.LoadAsync(id.Value, token);
         if (principal is null) { await LogDecision(id.Value.ToString("D"), "telemetry.read", "denied", token); return Results.Unauthorized(); }
@@ -162,13 +1223,578 @@ if (experimentalAuth)
             return result is null ? Results.NotFound() : Results.Ok(result);
         } catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapPost("/api/v1/admin/accounts", async (AccountCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!TryAccountRole(request.Role, out var role)) return Results.BadRequest();
+        try
+        {
+            var result = await accountAdmin!.CreateAsync(session.AccountId, session.SessionId, request.Username, request.Password, role, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { accountId = result.AccountId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/accounts/{accountId:guid}/role", async (Guid accountId, AccountRoleRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!TryAccountRole(request.Role, out var role)) return Results.BadRequest();
+        var result = await accountAdmin!.SetRoleAsync(session.AccountId, session.SessionId, accountId, role, token);
+        return result switch
+        {
+            AccountStateResult.Success => (IResult)Results.NoContent(),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
+    // Public certificate enrollment is available only in the existing disposable mTLS lab.
+    if (agentMtls)
+    {
+        app.MapPut("/api/v1/admin/servers/{serverId}/certificate", async (string serverId, ServerCertificateRequest request, HttpContext context, CancellationToken token) =>
+        {
+            var session = await ActiveSession(context, token);
+            if (session is null) return Results.Unauthorized();
+            var principal = await principals!.LoadAsync(session.AccountId, token);
+            if (principal?.Role != PanelRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            if (string.IsNullOrWhiteSpace(request.CertificateBase64) || request.CertificateBase64.Length > 32768) return Results.BadRequest();
+            try
+            {
+                var bytes = Convert.FromBase64String(request.CertificateBase64);
+                using var cert = X509CertificateLoader.LoadCertificate(bytes);
+                var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
+                var root = app.Services.GetRequiredService<LabCertificates>().Root;
+                if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab || productionAgentMtls)) return Results.BadRequest();
+                var result = await windowsServers!.SetValidatedCertificateAsync(session.AccountId, session.SessionId, serverId, pin, cert.NotAfter.ToUniversalTime(), token);
+                return ServerStateResponse(result);
+            }
+            catch (FormatException) { return Results.BadRequest(); }
+            catch (CryptographicException) { return Results.BadRequest(); }
+            catch (ArgumentException) { return Results.BadRequest(); }
+        });
+    }
+    app.MapDelete("/api/v1/admin/servers/{serverId}/certificate", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try { return ServerStateResponse(await windowsServers!.SetCertificateAsync(session.AccountId, session.SessionId, serverId, null, token)); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/enabled", async (string serverId, AccountStateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.Enabled is null) return Results.BadRequest();
+        if (request.Enabled.Value && !agentMtls) return Results.Conflict();
+        try { return ServerStateResponse(await windowsServers!.SetEnabledAsync(session.AccountId, session.SessionId, serverId, request.Enabled.Value, token)); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/audit", async (string? action, string? outcome, int? limit, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var events = await audit!.ListAsync(session.AccountId, session.SessionId, action, outcome, limit ?? 100, token);
+            if (events is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Ok(events);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/admin/jobs/recover-expired", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await recovery!.QuarantineExpiredAsync(session.AccountId, session.SessionId, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/migrations/{migrationId:guid}/verify",async(Guid migrationId,MigrationVerificationRequest request,HttpContext context,CancellationToken token)=>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await hostingMigrations!.VerifyTargetAsync(session.AccountId,session.SessionId,migrationId,request.Note,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPost("/api/v1/admin/migrations/{migrationId:guid}/rollback",async(Guid migrationId,HttpContext context,CancellationToken token)=>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await hostingMigrations!.RollbackAsync(session.AccountId,session.SessionId,migrationId,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/migrations", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var result=await hostingMigrations!.ListAsync(session.AccountId,session.SessionId,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/migrations/advance", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var principal=await principals!.LoadAsync(session.AccountId,token);if(principal?.Role!=PanelRole.Admin)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(new{advanced=await hostingMigrations!.AdvancePendingAsync(token)});
+    });
+    app.MapPost("/api/v1/admin/migrations", async (HostingMigrationRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        HostingMigrationPrepared? prepared=null;
+        try
+        {
+            var p=await hostingMigrations!.PrepareAsync(session.AccountId,session.SessionId,request.SourceTenantId??"",request.SourceSiteId,request.SourceBackupId,request.TargetSubscriptionId,request.TargetServerId,request.TargetSiteName,request.TargetHostname,request.TargetPort,token);
+            if(p.Result!=AccountStateResult.Success||p.Prepared is null)
+                return p.Result switch{AccountStateResult.Forbidden=>(IResult)Results.StatusCode(StatusCodes.Status403Forbidden),AccountStateResult.NotFound=>Results.NotFound(),_=>Results.Conflict()};
+            prepared=p.Prepared;
+            var queue=new QueueSiteRequest(prepared.TargetTenantId,session.AccountId.ToString("D"),request.TargetServerId??"","windows","migration-"+prepared.MigrationId.ToString("N"),new SiteRequest(request.TargetSiteName,request.TargetHostname,request.TargetPort),request.TargetSubscriptionId);
+            var site=await jobs!.EnqueueWebsiteAsync(queue,session.AccountId,session.SessionId,token);
+            var attached=await hostingMigrations.AttachTargetAsync(session.AccountId,session.SessionId,prepared.MigrationId,site.JobId,token);
+            if(attached!=AccountStateResult.Success)return Results.Conflict(new{code="migration_attach_failed",migrationId=prepared.MigrationId,siteId=site.JobId});
+            return Results.Json(new{migrationId=prepared.MigrationId,targetSiteId=site.JobId,state="provisioning",existingSiteJob=site.Existing},statusCode:StatusCodes.Status202Accepted);
+        }
+        catch(SubscriptionUnavailableException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"subscription-unavailable",token);return Results.Conflict(new{code="subscription_unavailable"});}
+        catch(SubscriptionQuotaExceededException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"quota-exceeded",token);return Results.Conflict(new{code="subscription_quota_exceeded"});}
+        catch(SubscriptionServerConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"server-conflict",token);return Results.Conflict(new{code="subscription_server_conflict"});}
+        catch(SubscriptionStorageMigrationRequiredException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"storage-migration-required",token);return Results.Conflict(new{code="subscription_storage_migration_required"});}
+        catch(ServerNotAssignedException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"server-not-assigned",token);return Results.Conflict(new{code="server_not_assigned"});}
+        catch(WebsiteConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"website-conflict",token);return Results.Conflict(new{code="website_conflict"});}
+        catch(IdempotencyConflictException){if(prepared is not null)await hostingMigrations!.MarkPreparationFailedAsync(session.AccountId,session.SessionId,prepared.MigrationId,"idempotency-conflict",token);return Results.Conflict(new{code="idempotency_conflict"});}
+        catch(AuthorizationRevokedException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/partner-clients", async (string? tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{var result=await partnerApi!.ListClientsAsync(session.AccountId,session.SessionId,tenantId,token);return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPost("/api/v1/admin/partner-clients", async (PartnerApiClientCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        try
+        {
+            var result=await partnerApi!.CreateClientAsync(session.AccountId,session.SessionId,request.TenantId,request.Name,request.Scopes,request.ExpiresUtc,token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new{clientId=result.Created!.ClientId,apiKey=result.Created.ApiKey},statusCode:StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPut("/api/v1/admin/partner-clients/{clientId:guid}/enabled", async (Guid clientId, PartnerApiClientStateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await partnerApi!.SetEnabledAsync(session.AccountId,session.SessionId,clientId,request.Enabled,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/integrations/member/products", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var result=await memberIntegration!.ListMappingsAsync(session.AccountId,session.SessionId,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapPut("/api/v1/admin/integrations/member/products", async (MemberProductMapRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await memberIntegration!.UpsertMappingAsync(session.AccountId,session.SessionId,request.ProductId,request.PlanId,request.Enabled,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/service-plans", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        var result=await servicePlans!.ListPlansAsync(session.AccountId,session.SessionId,true,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/service-plans", async (ServicePlanRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try
+        {
+            var limits=request.ToLimits();var result=await servicePlans!.CreatePlanAsync(session.AccountId,session.SessionId,request.PlanCode,request.DisplayName,limits,token);
+            return result.Result switch{AccountStateResult.Success=>(IResult)Results.Json(new{planId=result.PlanId},statusCode:StatusCodes.Status201Created),AccountStateResult.Forbidden=>Results.StatusCode(StatusCodes.Status403Forbidden),_=>Results.Conflict()};
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+        catch(InvalidOperationException){return Results.Conflict(new{code="plan_code_conflict"});}
+    });
+    app.MapPut("/api/v1/admin/service-plans/{planId:guid}", async (Guid planId, ServicePlanRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await servicePlans!.UpdatePlanAsync(session.AccountId,session.SessionId,planId,request.PlanCode,request.DisplayName,request.ToLimits(),request.Enabled,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+        catch(InvalidOperationException){return Results.Conflict(new{code="plan_code_conflict"});}
+    });
+    app.MapPost("/api/v1/admin/tenants/{tenantId}/subscriptions", async (string tenantId, SubscriptionCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try
+        {
+            var result=await servicePlans!.CreateSubscriptionAsync(session.AccountId,session.SessionId,tenantId,request.PlanId,request.DisplayName,request.ExternalSource,request.ExternalServiceId,request.EndsUtc,token);
+            return result.Result switch{AccountStateResult.Success=>(IResult)Results.Json(new{subscriptionId=result.SubscriptionId},statusCode:StatusCodes.Status201Created),AccountStateResult.Forbidden=>Results.StatusCode(StatusCodes.Status403Forbidden),AccountStateResult.NotFound=>Results.NotFound(),_=>Results.Conflict()};
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/subscriptions", async (string? q, string? status, int? offset, int? size, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var search = q?.Trim() ?? "";
+        var filter = status ?? "";
+        var skip = offset ?? 0;
+        var take = size ?? 25;
+        if (search.Length > 200 || filter is not ("" or "active" or "expired" or "suspended" or "cancelled") ||
+            skip < 0 || take is < 1 or > 100) return Results.BadRequest();
+        context.Response.Headers.CacheControl = "no-store";
+        var page = await servicePlans!.ListAdminSubscriptionsAsync(session.AccountId, session.SessionId, search, filter, skip, take, token);
+        return page is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(page);
+    });
+    app.MapPut("/api/v1/admin/subscriptions/{subscriptionId:guid}/status", async (Guid subscriptionId, SubscriptionStatusRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await servicePlans!.SetSubscriptionStatusAsync(session.AccountId,session.SessionId,subscriptionId,request.Status,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/servers/{serverId}/backup-storage", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await backupAutomation!.GetStorageAsync(session.AccountId, session.SessionId, serverId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/backup-storage", async (string serverId, BackupStorageRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return ServerStateResponse(await backupAutomation!.SetStorageAsync(session.AccountId, session.SessionId, serverId, request.Provider, request.Endpoint, request.Region, request.Bucket, request.Prefix, request.Enabled, token));
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/servers/{serverId}/database-engines", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await websiteDatabases!.ListAdminEnginesAsync(session.AccountId, session.SessionId, serverId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/database-engines", async (string serverId, DatabaseEngineRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try { return ServerStateResponse(await websiteDatabases!.UpsertEngineAsync(session.AccountId, session.SessionId, serverId, request.Engine, request.Version, request.Enabled, token)); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/admin/servers/{serverId}/database-engines/{engine}", async (string serverId, string engine, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await websiteDatabases!.DeleteUnusedEngineAsync(session.AccountId, session.SessionId, serverId, engine, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "database_engine_in_use" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/servers/{serverId}/runtimes", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await serverRuntimes!.ListAsync(session.AccountId, session.SessionId, serverId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/runtimes", async (string serverId, ServerRuntimeRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return ServerStateResponse(await serverRuntimes!.UpsertAsync(session.AccountId, session.SessionId, serverId, request.Kind, request.Version, request.Enabled, token));
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/alerts",async(HttpContext context,CancellationToken token)=>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        var result=await alerts!.ListAsync(session.AccountId,session.SessionId,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/alerts/{alertId:guid}/acknowledge",async(Guid alertId,HttpContext context,CancellationToken token)=>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        try{return ServerStateResponse(await alerts!.AcknowledgeAsync(session.AccountId,session.SessionId,alertId,token));}
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/servers/fleet", async (HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        var result=await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token);
+        return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+    });
+    app.MapGet("/api/v1/admin/servers/{serverId}/history", async (string serverId,int? hours,HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        try
+        {
+            var result=await windowsServers!.HistoryAsync(session.AccountId,session.SessionId,serverId,hours??24,token);
+            return result is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(result);
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapPut("/api/v1/admin/servers/{serverId}/placement-policy", async (string serverId,ServerPlacementPolicyRequest request,HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);
+        if(session is null)return Results.Unauthorized();
+        if(request.Group is null||request.Maintenance is null||request.MaxSites is null||
+           request.MinFreeDiskBytes is null||request.MaxCpuPercent is null||request.MaxMemoryPercent is null)return Results.BadRequest();
+        try
+        {
+            return ServerStateResponse(await windowsServers!.SetPlacementPolicyAsync(session.AccountId,session.SessionId,serverId,
+                request.Group,request.Maintenance.Value,request.MaxSites.Value,request.MinFreeDiskBytes.Value,
+                request.MaxCpuPercent.Value,request.MaxMemoryPercent.Value,token));
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/servers", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await windowsServers!.ListAsync(session.AccountId, session.SessionId, null, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/servers", async (WindowsServerCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await windowsServers!.RegisterAsync(session.AccountId, session.SessionId, request.ServerId, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { serverId = request.ServerId, platform = "windows", enabled = false }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/admin/servers/{serverId}", async (string serverId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await windowsServers!.DeleteUnusedAsync(session.AccountId, session.SessionId, serverId, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "server_in_use" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/tenants/{tenantId}/servers", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await windowsServers!.ListAsync(session.AccountId, session.SessionId, tenantId, token);
+            if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/tenants/{tenantId}/servers/{serverId}", async (string tenantId, string serverId, TenantMembershipRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.Assigned is null) return Results.BadRequest();
+        try
+        {
+            var result = await windowsServers!.SetAssignmentAsync(session.AccountId, session.SessionId, tenantId, serverId, request.Assigned.Value, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/tenants", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await tenantAdmin!.ListAsync(session.AccountId, session.SessionId, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
+    });
+    app.MapPost("/api/v1/admin/tenants", async (TenantCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await tenantAdmin!.CreateAsync(session.AccountId, session.SessionId, request.TenantId, request.DisplayName, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { tenantId = request.TenantId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/tenants/{tenantId}/members", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await tenantAdmin!.ListMembersAsync(session.AccountId, session.SessionId, tenantId, token);
+            if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Ok(result);
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/admin/tenants/{tenantId}/members/{accountId:guid}", async (string tenantId, Guid accountId, TenantMembershipRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.Assigned is null) return Results.BadRequest();
+        try
+        {
+            var result = await tenantAdmin!.SetMembershipAsync(session.AccountId, session.SessionId, tenantId, accountId, request.Assigned.Value, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/domains", async (string? q, int? offset, int? size, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var search = q?.Trim() ?? "";
+        var skip = offset ?? 0;
+        var take = size ?? 25;
+        if (search.Length > 253 || skip < 0 || take is < 1 or > 100) return Results.BadRequest();
+        context.Response.Headers.CacheControl = "no-store";
+        var domains = await tenantAdmin!.ListDomainsAsync(session.AccountId, session.SessionId, search, skip, take, token);
+        return domains is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(domains);
+    });
+    app.MapGet("/api/v1/admin/customers", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await tenantAdmin!.ListCustomersAsync(session.AccountId, session.SessionId, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
+    });
+    app.MapGet("/api/v1/admin/accounts", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var result = await accountAdmin!.ListAsync(session.AccountId, session.SessionId, token);
+        if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        return Results.Ok(result);
+    });
+    app.MapPut("/api/v1/admin/accounts/{accountId:guid}/enabled", async (Guid accountId, AccountStateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.Enabled is null) return Results.BadRequest();
+        var result = await accountAdmin!.SetEnabledAsync(session.AccountId, session.SessionId, accountId, request.Enabled.Value, token);
+        return result switch
+        {
+            AccountStateResult.Success => (IResult)Results.NoContent(),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
+    app.MapGet("/api/v1/auth/sessions", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var active = await sessions!.ListActiveAsync(session.AccountId, token);
+        return Results.Ok(active.Select(s => new { s.SessionId, s.CreatedUtc, s.ExpiresUtc, current = s.SessionId == session.SessionId }));
+    });
+    app.MapDelete("/api/v1/auth/sessions/{sessionId:guid}", async (Guid sessionId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!await sessions!.RevokeAsync(session.AccountId, sessionId, token)) return Results.NotFound();
+        await LogDecision(session.AccountId.ToString("D"), "auth.session.revoke", "success", token);
+        return Results.NoContent();
+    });
+    app.MapPost("/api/v1/auth/logout", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (productionSignIn && context.Request.Headers["X-ESC-Forget-Browser"] == "1")
+        {
+            browserMfa.Forget(session.AccountId);
+            context.Response.Cookies.Delete(BrowserMfa.Cookie, new CookieOptions { Path="/", Secure=true, HttpOnly=true, SameSite=SameSiteMode.Strict });
+            await LogDecision(session.AccountId.ToString("D"), "auth.browser.forget", "success", token);
+        }
+        await sessions!.RevokeAsync(session.AccountId, session.SessionId, token);
+        await LogDecision(session.AccountId.ToString("D"), "auth.logout", "success", token);
+        return Results.NoContent();
+    });
     app.MapGet("/api/v1/auth/me", async (HttpContext context, CancellationToken token) =>
     {
-        var authorization = context.Request.Headers.Authorization.ToString();
-        var id = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.Validate(authorization[7..]) : null;
+        var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) return Results.Unauthorized();
         var principal = await principals!.LoadAsync(id.Value, token);
-        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds });
+        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds, signInOnly = productionSignIn && !productionAdmin });
     });
 }
 if (agentMtls)
@@ -177,45 +1803,552 @@ if (agentMtls)
     {
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
-        try { return await telemetry!.PutAsync(identity.ServerId, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
+        try { return await telemetry!.PutAuthenticatedAsync(identity, snapshot, token) ? Results.NoContent() : Results.Unauthorized(); }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/agent/v1/github-deployments/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if(config["ESC_PANEL_LAB_GITHUB_DEPLOY"]!="DISPOSABLE_VM_ONLY")return Results.NotFound();
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        var lease=await githubDeployments!.TryClaimAuthenticatedAsync(identity,token);
+        return lease is null?Results.NoContent():Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/github-deployments/{jobId:guid}/complete", async (Guid jobId, AgentGithubDeployCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if(config["ESC_PANEL_LAB_GITHUB_DEPLOY"]!="DISPOSABLE_VM_ONLY")return Results.NotFound();
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        return await githubDeployments!.CompleteAuthenticatedAsync(identity,jobId,request.LeaseToken,request.Success,request.CommitSha,request.ErrorCode,token)?Results.NoContent():Results.Conflict();
+    });
+    app.MapGet("/agent/v1/fsrm/quotas", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        var result=await fsrmQuotas!.ListAuthenticatedAsync(identity,token);
+        return result is null?Results.Unauthorized():Results.Ok(result);
+    });
+    app.MapPost("/agent/v1/fsrm/report", async (IReadOnlyList<AgentFsrmReport> reports, HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        return await fsrmQuotas!.ReportAuthenticatedAsync(identity,reports,token)?Results.NoContent():Results.BadRequest();
+    });
+    app.MapGet("/agent/v1/usage/sites", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        var result=await websiteUsage!.ListSitesAuthenticatedAsync(identity,token);
+        return result is null?Results.Unauthorized():Results.Ok(result);
+    });
+    app.MapPost("/agent/v1/usage", async (IReadOnlyList<AgentSiteUsage> usage, HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);if(identity is null)return Results.Unauthorized();
+        return await websiteUsage!.PutAuthenticatedAsync(identity,usage,token)?Results.NoContent():Results.BadRequest();
     });
     app.MapPost("/agent/v1/jobs/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
-        var lease = await leases!.TryClaimAsync(identity.ServerId, identity.Platform, token);
+        var lease = await leases!.TryClaimAuthenticatedAsync(identity, token);
         return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/ssl-orders/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await automaticSsl!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/complete", async (Guid orderId, AgentSslComplete request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        if (request.LeaseToken == Guid.Empty || string.IsNullOrWhiteSpace(request.CertificateSha256) || request.NotAfterUtc.Kind != DateTimeKind.Utc)
+            return Results.BadRequest();
+        return await automaticSsl!.CompleteIssuedAuthenticatedAsync(identity, orderId, request.LeaseToken, request.CertificateSha256, request.NotAfterUtc, token)
+            ? Results.Ok(new { state = "issued" }) : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/fail", async (Guid orderId, AgentSslFailure request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await automaticSsl!.FailAuthenticatedAsync(identity, orderId, request.LeaseToken, request.ErrorCode ?? "acme-failed", token)
+            ? Results.Ok(new { state = "failed" }) : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/transfer-access/{accessId:guid}/credential", async (Guid accessId, AgentTransferCredential request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_FTP"] != "DISPOSABLE_VM_ONLY" || transferSecrets is null) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await transferSecrets.StoreGeneratedCredentialAuthenticatedAsync(identity, request.OperationId, request.LeaseToken, accessId, request.Password ?? "", token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/backup-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_BACKUP"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        await backupAutomation!.EnqueueDueSchedulesAuthenticatedAsync(identity, token);
+        var lease = await backups!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/backup-operations/{operationId:guid}/complete", async (Guid operationId, AgentBackupCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_BACKUP"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var items = (request.Items ?? Array.Empty<AgentBackupItemResult>())
+            .Select(i => new BackupItemResult(i.ItemId,i.Kind ?? "",i.DatabaseId,i.Engine,i.SizeBytes,i.Sha256 ?? "",i.StorageKey ?? "",i.State ?? "",i.ErrorCode))
+            .ToArray();
+        return await backups!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, items, request.TotalSizeBytes, request.ManifestSha256 ?? "", request.Success, request.ErrorCode, token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/restore-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_RESTORE"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await backups!.TryClaimRestoreAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/restore-operations/{operationId:guid}/complete", async (Guid operationId, AgentRestoreCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_RESTORE"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await backups!.CompleteRestoreAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, request.ErrorCode, token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/backup-retention/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_RETENTION"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await backupAutomation!.TryClaimRetentionCleanupAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/backup-retention/{operationId:guid}/complete", async (Guid operationId, AgentRetentionCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_RETENTION"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await backupAutomation!.CompleteRetentionCleanupAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, request.ErrorCode, token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/backup-exports/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_EXPORT"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await backupAutomation!.TryClaimExportAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/backup-exports/{exportId:guid}/fail", async (Guid exportId, AgentExportFailure request, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_EXPORT"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await backupAutomation!.FailExportAuthenticatedAsync(identity, request.OperationId, request.LeaseToken, exportId, request.ErrorCode ?? "export-failed", token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPut("/agent/v1/backup-exports/{exportId:guid}/upload", async (Guid exportId, Guid operationId, Guid leaseToken, HttpContext context, CancellationToken token) =>
+    {
+        if (config["ESC_PANEL_LAB_EXPORT"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        if (!await backupAutomation!.ValidateExportUploadAuthenticatedAsync(identity, operationId, leaseToken, exportId, token)) return Results.Conflict();
+
+        var root = config["ESC_PANEL_LAB_EXPORT_ROOT"];
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root) || !Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+            return Results.Conflict(new { code = "export_root_unavailable" });
+
+        const long maxBytes = 100L * 1024 * 1024 * 1024;
+        var sizeFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (sizeFeature is not null && !sizeFeature.IsReadOnly) sizeFeature.MaxRequestBodySize = maxBytes;
+        if (context.Request.ContentLength is long contentLength && (contentLength <= 0 || contentLength > maxBytes)) return Results.BadRequest();
+
+        var finalPath = Path.Combine(Path.GetFullPath(root), exportId.ToString("N") + ".escbackup.zip");
+        var partialPath = finalPath + "." + Guid.NewGuid().ToString("N") + ".partial";
+        long total = 0;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        try
+        {
+            await using (var output = new FileStream(partialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                var buffer = new byte[1024 * 1024];
+                while (true)
+                {
+                    var read = await context.Request.Body.ReadAsync(buffer.AsMemory(), token);
+                    if (read == 0) break;
+                    total = checked(total + read);
+                    if (total > maxBytes) return Results.BadRequest();
+                    hash.AppendData(buffer, 0, read);
+                    await output.WriteAsync(buffer.AsMemory(0, read), token);
+                }
+            }
+            if (total == 0) return Results.BadRequest();
+            var sha = Convert.ToHexString(hash.GetHashAndReset());
+            if (File.Exists(finalPath)) File.Delete(finalPath);
+            File.Move(partialPath, finalPath);
+            if (!await backupAutomation.CompleteExportUploadAuthenticatedAsync(identity, operationId, leaseToken, exportId, checked((ulong)total), sha, token))
+            {
+                File.Delete(finalPath);
+                return Results.Conflict();
+            }
+            return Results.NoContent();
+        }
+        finally
+        {
+            try { if (File.Exists(partialPath)) File.Delete(partialPath); } catch { }
+        }
+    });
+    app.MapPost("/agent/v1/database-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await databaseOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/database-operations/{operationId:guid}/credential", async (Guid operationId, AgentDatabaseCredential request, HttpContext context, CancellationToken token) =>
+    {
+        if ((!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") || databaseProtector is null) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await websiteDatabases!.StoreGeneratedPasswordAuthenticatedAsync(identity, operationId, request.LeaseToken, request.DatabaseId, request.Password ?? "", token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/database-operations/{operationId:guid}/complete", async (Guid operationId, AgentDatabaseCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if (!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await databaseOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.VerifiedSuccess, request.ErrorCode, token)
+            ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/file-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await fileOperationLeases!.TryClaimAuthenticatedAsync(identity, token, extended: context.Request.Headers["X-ESC-File-Operations"] == "2");
+        return lease is null ? Results.NoContent() : Results.Ok(new {
+            lease.OperationId, lease.LeaseToken, lease.SiteId, lease.SubscriptionId, lease.StorageLayoutVersion, lease.Kind, lease.RelativePath, lease.DestinationPath,
+            contentBase64 = lease.ContentPayload is null ? null : Convert.ToBase64String(lease.ContentPayload),
+            lease.DocumentRoot, lease.ExpiresUtc
+        });
+    });
+    app.MapPost("/agent/v1/file-operations/{operationId:guid}/complete", async (Guid operationId, AgentFileCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        byte[]? resultBytes = null;
+        if (request.ResultBase64 is not null)
+        {
+            if (request.ResultBase64.Length > 1_500_000) return Results.BadRequest();
+            try { resultBytes = Convert.FromBase64String(request.ResultBase64); }
+            catch (FormatException) { return Results.BadRequest(); }
+        }
+        return await fileOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.Success, resultBytes, request.ErrorCode, token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    // Non-destructive artifact proof only. No IIS reconstruction or purge endpoint is exposed.
+    app.MapPost("/agent/v1/retention-verifications/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);
+        if(identity is null)return Results.Unauthorized();
+        if(config["ESC_PANEL_LAB_RETENTION_VERIFY"]!="DISPOSABLE_VM_ONLY")return Results.NoContent();
+        var lease=await retentionVerificationLeases!.TryClaimAuthenticatedAsync(identity,token);
+        return lease is null?Results.NoContent():Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/retention-verifications/{verificationId:guid}/renew", async (Guid verificationId, RetentionVerificationRenewal request, HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);
+        if(identity is null)return Results.Unauthorized();
+        if(config["ESC_PANEL_LAB_RETENTION_VERIFY"]!="DISPOSABLE_VM_ONLY")return Results.Conflict();
+        var expires=await retentionVerificationLeases!.RenewAuthenticatedAsync(identity,verificationId,request.LeaseToken,token);
+        context.Response.Headers.CacheControl="no-store";
+        return expires is null?Results.Conflict():Results.Ok(new { expiresUtc=expires.Value });
+    });
+    app.MapPost("/agent/v1/retention-verifications/{verificationId:guid}/complete", async (Guid verificationId, RetentionVerificationCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        var identity=await FindAgent(context,token);
+        if(identity is null)return Results.Unauthorized();
+        if(config["ESC_PANEL_LAB_RETENTION_VERIFY"]!="DISPOSABLE_VM_ONLY")return Results.Conflict();
+        return await retentionVerificationLeases!.CompleteAuthenticatedAsync(identity,verificationId,request.LeaseToken,request.Verified,request.EvidenceSha256,token)
+            ?Results.NoContent():Results.Conflict();
+    });
+    app.MapPost("/agent/v1/website-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await websiteOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/website-operations/{operationId:guid}/complete", async (Guid operationId, AgentCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        if (request.VerifiedSuccess && !productionAgentExecution && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
+        return await websiteOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.VerifiedSuccess, token)
+            ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
     app.MapPost("/agent/v1/jobs/{jobId:guid}/complete", async (Guid jobId, AgentCompletion request, HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         // Success is only enabled for an explicit local, disposable-VM lab.
-        if (request.VerifiedSuccess && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
-        return await leases!.CompleteAsync(identity.ServerId, jobId, request.LeaseToken, request.VerifiedSuccess, token)
+        if (request.VerifiedSuccess && !productionAgentExecution && config["ESC_PANEL_LAB_IIS_SUCCESS"] != "DISPOSABLE_VM_ONLY") return Results.Conflict();
+        return await leases!.CompleteAuthenticatedAsync(identity, jobId, request.LeaseToken, request.VerifiedSuccess, token)
             ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
 }
+if (experimentalAuth && githubDeployments is not null)
+{
+    app.MapPost("/api/v1/github/deploy/{siteId:guid}", async (Guid siteId, GithubDeployRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var authorization=context.Request.Headers.Authorization.ToString();
+        var trigger=authorization.StartsWith("Bearer escg_",StringComparison.Ordinal)?authorization[7..]:null;
+        var idempotency=context.Request.Headers["Idempotency-Key"].ToString();
+        try
+        {
+            var result=await githubDeployments.QueueExternalAsync(siteId,trigger,request.CommitSha,idempotency,token);
+            if(result is null)return Results.Unauthorized();
+            return Results.Json(new{jobId=result.JobId,state=result.State,existing=result.Existing},statusCode:result.Existing?StatusCodes.Status200OK:StatusCodes.Status202Accepted);
+        }
+        catch(GithubDeployConflictException){return Results.Conflict(new{code="github_deploy_conflict"});}
+    }).RequireRateLimiting("partner-api");
+}
+
+if (experimentalAuth && partnerApi is not null)
+{
+    app.MapGet("/partner/v1/me", async (HttpContext context, CancellationToken token) =>
+    {
+        var principal=await PartnerPrincipal(context,token);return principal is null?Results.Unauthorized():Results.Ok(new{clientId=principal.ClientId,tenantId=principal.TenantId,name=principal.ClientName,scopes=principal.Scopes});
+    }).RequireRateLimiting("partner-api");
+
+    app.MapGet("/partner/v1/subscriptions", async (HttpContext context, CancellationToken token) =>
+    {
+        var principal=await PartnerPrincipal(context,token);if(principal is null)return Results.Unauthorized();
+        try{return Results.Ok(await partnerApi.ListSubscriptionsAsync(principal,token));}
+        catch(PartnerScopeException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+    }).RequireRateLimiting("partner-api");
+
+    app.MapGet("/partner/v1/websites", async (HttpContext context, CancellationToken token) =>
+    {
+        var principal=await PartnerPrincipal(context,token);if(principal is null)return Results.Unauthorized();
+        try{return Results.Ok(await partnerApi.ListWebsitesAsync(principal,token));}
+        catch(PartnerScopeException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+    }).RequireRateLimiting("partner-api");
+
+    app.MapPost("/partner/v1/websites", async (PartnerWebsiteCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var principal=await PartnerPrincipal(context,token);if(principal is null)return Results.Unauthorized();
+        try
+        {
+            MariaDbPartnerApiStore.RequireScope(principal,"hosting.write");
+            var suppliedKey=context.Request.Headers["Idempotency-Key"].ToString();
+            if(string.IsNullOrWhiteSpace(suppliedKey)||suppliedKey.Length>128||suppliedKey.Any(char.IsControl))return Results.BadRequest(new{code="idempotency_key_required"});
+            var hash=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(suppliedKey)));
+            var idempotency="p-"+principal.ClientId.ToString("N")+"-"+hash;
+            var queue=new QueueSiteRequest(principal.TenantId,"partner-"+principal.ClientId.ToString("N"),request.ServerId??"","windows",idempotency,new SiteRequest(request.Name,request.Hostname,request.Port),request.SubscriptionId);
+            var created=await jobs!.EnqueuePartnerWebsiteAsync(queue,token);
+            return Results.Json(new{siteId=created.JobId,jobId=created.JobId,existing=created.Existing},statusCode:created.Existing?StatusCodes.Status200OK:StatusCodes.Status202Accepted);
+        }
+        catch(PartnerScopeException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+        catch(SubscriptionUnavailableException){return Results.Conflict(new{code="subscription_unavailable"});}
+        catch(SubscriptionQuotaExceededException){return Results.Conflict(new{code="subscription_quota_exceeded"});}
+        catch(SubscriptionServerConflictException){return Results.Conflict(new{code="subscription_server_conflict"});}
+        catch(ServerNotAssignedException){return Results.Conflict(new{code="server_not_assigned"});}
+        catch(WebsiteConflictException){return Results.Conflict(new{code="website_conflict"});}
+        catch(IdempotencyConflictException){return Results.Conflict(new{code="idempotency_conflict"});}
+        catch(ArgumentException){return Results.BadRequest();}
+    }).RequireRateLimiting("partner-api");
+}
+
+var configuredMemberWebhookKey = memberWebhookKey;
+if (experimentalAuth && configuredMemberWebhookKey is not null && memberIntegration is not null)
+{
+    app.MapPost("/api/v1/integrations/member/services/sync", async (HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var timestampText=context.Request.Headers["X-ESC-Member-Timestamp"].ToString();
+        var signatureText=context.Request.Headers["X-ESC-Member-Signature"].ToString();
+        if(!long.TryParse(timestampText,out var unixSeconds)||signatureText.Length!=64||!signatureText.All(char.IsAsciiHexDigit))
+            return Results.Unauthorized();
+        DateTimeOffset timestamp;
+        try{timestamp=DateTimeOffset.FromUnixTimeSeconds(unixSeconds);}catch(ArgumentOutOfRangeException){return Results.Unauthorized();}
+        if(Math.Abs((DateTimeOffset.UtcNow-timestamp).TotalMinutes)>5)return Results.Unauthorized();
+
+        byte[] body;
+        await using(var memory=new MemoryStream())
+        {
+            await context.Request.Body.CopyToAsync(memory,token);
+            if(memory.Length is <=0 or >65536)return Results.BadRequest();
+            body=memory.ToArray();
+        }
+        byte[] supplied;
+        try{supplied=Convert.FromHexString(signatureText);}catch(FormatException){return Results.Unauthorized();}
+        var timestampBytes=Encoding.ASCII.GetBytes(timestampText+"\n");
+        var canonical=new byte[timestampBytes.Length+body.Length];
+        Buffer.BlockCopy(timestampBytes,0,canonical,0,timestampBytes.Length);
+        Buffer.BlockCopy(body,0,canonical,timestampBytes.Length,body.Length);
+        var expectedSignature=HMACSHA256.HashData(configuredMemberWebhookKey,canonical);
+        var signatureOk=supplied.Length==expectedSignature.Length&&CryptographicOperations.FixedTimeEquals(supplied,expectedSignature);
+        CryptographicOperations.ZeroMemory(supplied);CryptographicOperations.ZeroMemory(expectedSignature);CryptographicOperations.ZeroMemory(canonical);
+        if(!signatureOk){CryptographicOperations.ZeroMemory(body);return Results.Unauthorized();}
+
+        MemberServiceSyncRequest? request;
+        try{request=System.Text.Json.JsonSerializer.Deserialize<MemberServiceSyncRequest>(body,new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));}
+        catch(System.Text.Json.JsonException){CryptographicOperations.ZeroMemory(body);return Results.BadRequest();}
+        var requestHash=SHA256.HashData(body);CryptographicOperations.ZeroMemory(body);
+        if(request is null){CryptographicOperations.ZeroMemory(requestHash);return Results.BadRequest();}
+        try
+        {
+            var sync=new MemberServiceSync(request.EventId??"",request.ServiceId??"",request.ProductId??"",request.TenantId??"",request.DisplayName??"",request.State??"",request.ServerId,request.SiteName,request.Hostname,request.Port);
+            var result=await memberIntegration.SyncServiceAsync(sync,requestHash,token);
+            if(result is null)return Results.Conflict(new{code="member_mapping_or_tenant_unavailable"});
+
+            Guid? siteId=null;Guid? jobId=null;bool? existingJob=null;
+            if(result.Status=="active"&&!string.IsNullOrWhiteSpace(request.ServerId)&&!string.IsNullOrWhiteSpace(request.SiteName)&&!string.IsNullOrWhiteSpace(request.Hostname))
+            {
+                var idempotencyHash=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(request.ServiceId??"")));
+                var queue=new QueueSiteRequest(request.TenantId??"","member.esc.vn",request.ServerId!,"windows","member-"+idempotencyHash,new SiteRequest(request.SiteName,request.Hostname,request.Port),result.SubscriptionId);
+                var created=await jobs!.EnqueueMemberWebsiteAsync(queue,token);
+                siteId=created.JobId;jobId=created.JobId;existingJob=created.Existing;
+            }
+            return Results.Ok(new{subscriptionId=result.SubscriptionId,status=result.Status,existingEvent=result.ExistingEvent,siteId,jobId,existingJob});
+        }
+        catch(MemberEventConflictException){return Results.Conflict(new{code="member_event_conflict"});}
+        catch(SubscriptionUnavailableException){return Results.Conflict(new{code="subscription_unavailable"});}
+        catch(SubscriptionQuotaExceededException){return Results.Conflict(new{code="subscription_quota_exceeded"});}
+        catch(ServerNotAssignedException){return Results.Conflict(new{code="server_not_assigned"});}
+        catch(WebsiteConflictException){return Results.Conflict(new{code="website_conflict"});}
+        catch(IdempotencyConflictException){return Results.Conflict(new{code="idempotency_conflict"});}
+        catch(AuthorizationRevokedException){return Results.StatusCode(StatusCodes.Status403Forbidden);}
+        catch(InvalidOperationException){return Results.Conflict(new{code="member_sync_busy"});}
+        catch(ArgumentException){return Results.BadRequest();}
+        finally{CryptographicOperations.ZeroMemory(requestHash);}
+    });
+}
+
 if (agentMtls && config["ESC_PANEL_LAB_STDIN_SHUTDOWN"] == "1")
     _ = Task.Run(async () => { await Console.In.ReadLineAsync(); app.Lifetime.StopApplication(); });
+if (labFirewallEnabled)
+{
+    var firewallDb = PanelSecretSource.Read(config, "ESC_PANEL_DATABASE")!;
+    WebsiteFirewallEndpoints.Map(app, new MariaDbWebsiteFirewallStore(firewallDb), ActiveSession, FindAgent);
+}
 app.Run();
+async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token)
+{
+    var authorization = context.Request.Headers.Authorization.ToString();
+    var session = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.ValidateSession(authorization[7..]) : null;
+    return session is not null && await sessions!.IsActiveAsync(session.AccountId, session.SessionId, token) ? session : null;
+}
+async Task<PartnerApiPrincipal?> PartnerPrincipal(HttpContext context,CancellationToken token)
+{
+    var authorization=context.Request.Headers.Authorization.ToString();
+    if(!authorization.StartsWith("Bearer escp_",StringComparison.Ordinal))return null;
+    return await partnerApi!.AuthenticateAsync(authorization[7..],token);
+}
 async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken token)
 {
     if (!context.Request.IsHttps || context.Connection.LocalPort != 18576) return null;
     var cert = await context.Connection.GetClientCertificateAsync(token);
     if (cert is null) return null;
-    var identity = await agents!.FindByCertificateAsync(Convert.ToHexString(SHA256.HashData(cert.RawData)), token);
+    var pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
+    var root = app.Services.GetRequiredService<LabCertificates>().Root;
+    if (!AgentCertificateValidator.Validate(cert, root, pin, DateTimeOffset.UtcNow, remoteAgentLab || productionAgentMtls))
+    {
+        await LogDecision("anonymous", "agent.auth", "denied", token);
+        return null;
+    }
+    var identity = await agents!.FindByCertificateAsync(pin, token);
     if (identity is null) await LogDecision("anonymous", "agent.auth", "denied", token);
     return identity;
 }
 async Task LogDecision(string actor, string action, string outcome, CancellationToken token) => await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, actor, action, null, outcome, Guid.NewGuid()), token);
+static IResult ServerStateResponse(AccountStateResult result) => result switch
+{
+    AccountStateResult.Success => Results.NoContent(),
+    AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+    AccountStateResult.NotFound => Results.NotFound(),
+    _ => Results.Conflict()
+};
+static bool PrivateIpv4(IPAddress ip)
+{
+    if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+    var b = ip.GetAddressBytes();
+    return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+}
+static bool TryAccountRole(string? value, out PanelRole role) =>
+    Enum.TryParse(value, false, out role) && Enum.IsDefined(role) && string.Equals(value, role.ToString(), StringComparison.Ordinal);
 static bool KeyMatches(string expected, string actual) => CryptographicOperations.FixedTimeEquals(SHA256.HashData(Encoding.UTF8.GetBytes(expected)), SHA256.HashData(Encoding.UTF8.GetBytes(actual)));
 public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 server) : IDisposable
 {
+    public X509Certificate2 Root => root;
     public void Dispose() { server.Dispose(); root.Dispose(); }
 }
+public record DatabaseEngineRequest(string? Engine, string? Version, bool Enabled);
+public record ServerRuntimeRequest(string? Kind, string? Version, bool Enabled);
+public record ServerCertificateRequest(string? CertificateBase64);
+public record WindowsServerCreateRequest(string? ServerId);
+public record TenantCreateRequest(string? TenantId, string? DisplayName);
+public record TenantMembershipRequest(bool? Assigned);
+public record AccountStateRequest(bool? Enabled);
+public record AccountCreateRequest(string? Username, string? Password, string? Role);
+public record AccountRoleRequest(string? Role);
+public record AgentExportFailure(Guid OperationId, Guid LeaseToken, string? ErrorCode);
+public record AgentRetentionCompletion(Guid LeaseToken, bool Success, string? ErrorCode);
+public record AgentRestoreCompletion(Guid LeaseToken, bool Success, string? ErrorCode);
+public record AgentBackupItemResult(Guid ItemId, string? Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string? Sha256, string? StorageKey, string? State, string? ErrorCode);
+public record AgentBackupCompletion(Guid LeaseToken, bool Success, ulong TotalSizeBytes, string? ManifestSha256, string? ErrorCode, IReadOnlyList<AgentBackupItemResult>? Items);
+public record AgentDatabaseCredential(Guid LeaseToken, Guid DatabaseId, string? Password);
+public record AgentDatabaseCompletion(Guid LeaseToken, bool VerifiedSuccess, string? ErrorCode);
+public record AgentTransferCredential(Guid OperationId, Guid LeaseToken, string? Password);
+public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultBase64, string? ErrorCode);
+public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
+public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
-public record LoginRequest(string? Username, string? Password);
-public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port);
+public record PasswordResetRequest(string? Username, string? RecoveryCode, string? TotpCode, string? NewPassword);
+public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null, bool RememberBrowser = false);
+public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
+public record AgentGithubDeployCompletion(Guid LeaseToken,bool Success,string? CommitSha,string? ErrorCode);
+public record GithubDeploymentRequest(string? Owner,string? Repository,string? Branch,bool Enabled,bool RotateTrigger);
+public record GithubDeployRequest(string? CommitSha);
+public record HostingMigrationRequest(string? SourceTenantId,Guid SourceSiteId,Guid SourceBackupId,Guid TargetSubscriptionId,string? TargetServerId,string? TargetSiteName,string? TargetHostname,int TargetPort=80);
+public record PartnerApiClientCreateRequest(string? TenantId,string? Name,IReadOnlyList<string>? Scopes,DateTime? ExpiresUtc);
+public record PartnerApiClientStateRequest(bool Enabled);
+public record PartnerWebsiteCreateRequest(Guid SubscriptionId,string? ServerId,string? Name,string? Hostname,int Port=80);
+public record MemberProductMapRequest(string? ProductId, Guid PlanId, bool Enabled);
+public record MemberServiceSyncRequest(string? EventId,string? ServiceId,string? ProductId,string? TenantId,string? DisplayName,string? State,string? ServerId,string? SiteName,string? Hostname,int Port=80);
+public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,bool Enabled,int MaxWebsites,int MaxDomainsPerSite,int MaxDatabasesPerSite,int MaxBackupSetsPerSite,int MaxScheduledTasksPerSite,int MaxTransferAccountsPerSite,int DiskQuotaMb,int BandwidthQuotaMbMonth,int DatabaseQuotaMb,int BackupRetentionDays,int CpuLimitPercent,int PrivateMemoryMb,bool AllowPhp,bool AllowAspnet,bool AllowSsl)
+{
+    public ServicePlanLimits ToLimits()=>new(MaxWebsites,MaxDomainsPerSite,MaxDatabasesPerSite,MaxBackupSetsPerSite,MaxScheduledTasksPerSite,MaxTransferAccountsPerSite,DiskQuotaMb,BandwidthQuotaMbMonth,DatabaseQuotaMb,BackupRetentionDays,CpuLimitPercent,PrivateMemoryMb,AllowPhp,AllowAspnet,AllowSsl);
+}
+public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
+public record SubscriptionStatusRequest(string? Status);
+public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
+public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);
+public record BackupRestoreRequest(bool Confirm);
+public record BackupCreateRequest(string? Scope, int RetentionDays);
+public record DatabaseCreateRequest(string? Engine, int QuotaMb);
+public record FileOperationRequest(string? Kind, string? RelativePath, string? DestinationPath, string? ContentBase64);
+public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
+public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);
+public record ScheduledTaskRequest(string? Name, string? ActionKind, string? ActionValue, string? ScheduleKind, string? ScheduleValue, bool Enabled);
+public record AutomaticSslRequest(bool Enabled);
+public record WebsiteHostingSettingsRequest(string? DocumentRoot, string? RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb);
+public record WebsiteOperationRequest(string? Kind);
+public record DomainReserveRequest(string? Hostname, string? Kind);
+public record SiteCreateRequest(string? ServerId, string? Platform, string? Name, string? Hostname, int Port, Guid? SubscriptionId);
 public partial class Program;
+
+internal sealed record RetentionConfirmation(string? Confirmation);
+
+internal sealed record RetentionVerificationCompletion(Guid LeaseToken,bool Verified,string? EvidenceSha256);
+
+internal sealed record RetentionVerificationRenewal(Guid LeaseToken);
+
+internal sealed record ServerPlacementPolicyRequest(string? Group,bool? Maintenance,int? MaxSites,ulong? MinFreeDiskBytes,int? MaxCpuPercent,int? MaxMemoryPercent);
+
+internal sealed record MigrationVerificationRequest(string? Note);

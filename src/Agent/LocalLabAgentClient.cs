@@ -7,16 +7,28 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 namespace Esc.Panel.Agent;
 public enum LabAgentResult { NoJobs, NeedsAttention, Succeeded }
-// Local test transport only; IIS execution requires explicit disposable-VM gates.
-public sealed class LocalLabAgentClient : IDisposable
+internal sealed record UsageCollectionResult(int Reported,int Failed);
+internal sealed record FsrmReconcileResult(int Configured,int Failed);
+// Laboratory transport; IIS execution requires explicit disposable-VM gates.
+public sealed partial class LocalLabAgentClient : IDisposable
 {
     private readonly HttpClient http;
-    public LocalLabAgentClient(X509Certificate2 clientCertificate, X509Certificate2 trustedRoot)
+    private readonly bool telemetryOnly;
+    public LocalLabAgentClient(X509Certificate2 clientCertificate, X509Certificate2 trustedRoot, Uri? remoteQaEndpoint = null, bool allowRemoteExecution = false, bool requireOnlineRevocation = false)
     {
         ArgumentNullException.ThrowIfNull(clientCertificate); ArgumentNullException.ThrowIfNull(trustedRoot);
         var rootConstraints = trustedRoot.Extensions.OfType<X509BasicConstraintsExtension>().ToArray();
         if (!clientCertificate.HasPrivateKey || rootConstraints.Length != 1 || !rootConstraints[0].CertificateAuthority) throw new ArgumentException("Invalid laboratory certificates.");
-        var handler = new HttpClientHandler();
+        if(allowRemoteExecution&&(remoteQaEndpoint is null||Environment.GetEnvironmentVariable("ESC_AGENT_REMOTE_EXECUTION")!="DISPOSABLE_VM_ONLY"||Environment.GetEnvironmentVariable("ESC_IIS_LAB_CONFIRM")!="DISPOSABLE_VM_ONLY"))
+            throw new InvalidOperationException("Remote execution requires explicit disposable-VM gates.");
+        telemetryOnly = remoteQaEndpoint is not null && !allowRemoteExecution;
+        if (remoteQaEndpoint is not null &&
+            (remoteQaEndpoint.Scheme != "https" || remoteQaEndpoint.Port != 18576 ||
+             !string.IsNullOrEmpty(remoteQaEndpoint.UserInfo) || remoteQaEndpoint.AbsolutePath != "/" ||
+             !string.IsNullOrEmpty(remoteQaEndpoint.Query) || !string.IsNullOrEmpty(remoteQaEndpoint.Fragment) ||
+             !IPAddress.TryParse(remoteQaEndpoint.Host, out var ip) || !PrivateIpv4(ip)))
+            throw new ArgumentException("Remote QA requires an explicit private HTTPS IPv4 endpoint.");
+        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false };
         handler.ClientCertificates.Add(clientCertificate);
         handler.ServerCertificateCustomValidationCallback = (_, certificate, _, errors) =>
         {
@@ -25,19 +37,79 @@ public sealed class LocalLabAgentClient : IDisposable
             chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             chain.ChainPolicy.CustomTrustStore.Add(trustedRoot);
             chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.RevocationMode = remoteQaEndpoint is not null || requireOnlineRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
+            chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+            chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(5);
             chain.ChainPolicy.DisableCertificateDownloads = true;
             return chain.Build(certificate);
         };
-        http = new HttpClient(handler) { BaseAddress = new Uri("https://127.0.0.1:18576"), Timeout = TimeSpan.FromSeconds(10) };
+        http = new HttpClient(handler) { BaseAddress = remoteQaEndpoint ?? new Uri("https://127.0.0.1:18576"), Timeout = TimeSpan.FromSeconds(10) };
     }
     public async Task PublishMetricsAsync(AgentTelemetry snapshot, CancellationToken cancellationToken = default)
     {
         using var response = await http.PostAsJsonAsync("/agent/v1/telemetry", snapshot, cancellationToken);
         response.EnsureSuccessStatusCode();
     }
+    internal async Task<UsageCollectionResult> PublishWebsiteUsageAsync(string privateRoot,CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if(!Path.IsPathFullyQualified(privateRoot))throw new ArgumentException("Absolute private root required.");
+        using var inventory=await http.GetAsync("/agent/v1/usage/sites",cancellationToken);
+        inventory.EnsureSuccessStatusCode();
+        var sites=await inventory.Content.ReadFromJsonAsync<IReadOnlyList<LabUsageSite>>(cancellationToken)??Array.Empty<LabUsageSite>();
+        if(sites.Count>200)throw new InvalidOperationException("Usage inventory exceeds server limit.");
+        var reports=new List<SiteUsageSnapshot>();var failed=0;
+        foreach(var site in sites)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var siteParent=ManagedStorageLayout.SiteParent(privateRoot,site.SubscriptionId,site.StorageLayoutVersion);
+                reports.Add(await WindowsSiteUsageCollector.CollectAsync(siteParent,new SiteUsageTarget(site.SiteId,site.DocumentRoot),cancellationToken));
+            }
+            catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+            catch{failed++;}
+        }
+        if(reports.Count>0)
+        {
+            using var report=await http.PostAsJsonAsync("/agent/v1/usage",reports,cancellationToken);
+            report.EnsureSuccessStatusCode();
+        }
+        return new(reports.Count,failed);
+    }
+    internal async Task<FsrmReconcileResult> ReconcileFsrmAsync(string privateRoot,CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if(!Path.IsPathFullyQualified(privateRoot))throw new ArgumentException("Absolute private root required.");
+        using var inventory=await http.GetAsync("/agent/v1/fsrm/quotas",cancellationToken);
+        inventory.EnsureSuccessStatusCode();
+        var quotas=await inventory.Content.ReadFromJsonAsync<IReadOnlyList<LabFsrmQuota>>(cancellationToken)??Array.Empty<LabFsrmQuota>();
+        if(quotas.Count>1000)throw new InvalidOperationException("FSRM quota inventory exceeds server limit.");
+        var reports=new List<LabFsrmReport>(quotas.Count);var configured=0;var failed=0;
+        foreach(var quota in quotas)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            FsrmApplyResult result;
+            try
+            {
+                var root=ManagedStorageLayout.SubscriptionRoot(privateRoot,quota.SubscriptionId);
+                result=await FsrmQuotaAction.EnsureHardQuotaAsync(root,quota.DiskQuotaMb,cancellationToken);
+            }
+            catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+            catch{result=new(false,"failed","fsrm-reconcile-failed");}
+            if(result.Success)configured++;else failed++;
+            reports.Add(new(quota.SubscriptionId,quota.DiskQuotaMb,result.Success,result.Status,result.ErrorCode,DateTime.UtcNow));
+        }
+        if(reports.Count>0)
+        {
+            using var report=await http.PostAsJsonAsync("/agent/v1/fsrm/report",reports,cancellationToken);
+            report.EnsureSuccessStatusCode();
+        }
+        return new(configured,failed);
+    }
     public async Task<LabAgentResult> CheckOnceAsync(CancellationToken cancellationToken = default)
     {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
         using var response = await http.PostAsync("/agent/v1/jobs/claim", null, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
         response.EnsureSuccessStatusCode();
@@ -50,6 +122,7 @@ public sealed class LocalLabAgentClient : IDisposable
     }
     internal async Task<LabAgentResult> ProvisionOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
     {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
         using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
         if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("Disposable VM administrator required.");
@@ -57,35 +130,564 @@ public sealed class LocalLabAgentClient : IDisposable
         using var response = await http.PostAsync("/agent/v1/jobs/claim", null, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
         response.EnsureSuccessStatusCode();
-        var lease = await response.Content.ReadFromJsonAsync<LabLease>(cancellationToken) ?? throw new InvalidOperationException("Missing job.");
-        var valid = lease.JobId != Guid.Empty && lease.LeaseToken != Guid.Empty &&
+        // Finish reading the claim even if the host starts shutting down after the server awarded it.
+        using var claimRead = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var lease = await response.Content.ReadFromJsonAsync<LabLease>(claimRead.Token) ?? throw new InvalidOperationException("Missing job.");
+        if (lease.JobId == Guid.Empty || lease.LeaseToken == Guid.Empty)
+            throw new InvalidOperationException("Invalid job or lease identity.");
+        var valid =
             lease.Platform == "windows" && lease.Site is not null &&
+            (lease.SubscriptionId is null || (lease.SubscriptionId!=Guid.Empty && lease.DiskQuotaMb is >=128 and <=10_485_760)) &&
             SiteValidator.Validate(lease.Site).Count == 0 &&
-            lease.Site.Hostname!.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase) &&
-            lease.Site.Port == 49377 && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(30);
+            (AgentExecutionPolicy.ProductionEnabled || (lease.Site.Hostname!.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase) && lease.Site.Port == 49377)) &&
+            lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(30);
+        var success = false;
+        var stage = "validate";
+        var failure = valid ? "provisioning-failed" : "invalid-lease";
+        LocalJobJournal? journal = null;
+        try
+        {
+            try
+            {
+                if (valid)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    stage = "journal";
+                    journal = LocalJobJournal.Create(privateRoot, lease.JobId);
+                    stage = "storage";
+                    var siteParent = ManagedStorageLayout.SiteParent(privateRoot, lease.SubscriptionId, lease.StorageLayoutVersion);
+                    if (lease.StorageLayoutVersion == 2 && lease.SubscriptionId is { } subscriptionId)
+                    {
+                        stage = "fsrm";
+                        if (!AgentExecutionPolicy.Allows("ESC_AGENT_LAB_FSRM"))
+                        {
+                            failure = "fsrm-execution-disabled";
+                            throw new InvalidOperationException("FSRM hard quota is required for subscription provisioning.");
+                        }
+                        await journal.RecordAsync(stage, "hard-quota-starting", cancellationToken);
+                        var quota = await FsrmQuotaAction.EnsureHardQuotaAsync(
+                            ManagedStorageLayout.SubscriptionRoot(privateRoot, subscriptionId), lease.DiskQuotaMb!.Value, cancellationToken);
+                        if (!quota.Success)
+                        {
+                            failure = quota.ErrorCode ?? "fsrm-verification-failed";
+                            throw new InvalidOperationException("FSRM hard quota could not be verified.");
+                        }
+                        await journal.RecordAsync(stage, "hard-quota-verified", cancellationToken);
+                    }
+                    stage = "iis";
+                    var name = IisPoolCreateStep.PoolName(lease.JobId);
+                    var directory = Path.Combine(Path.GetFullPath(siteParent), name);
+                    var steps = WindowsSitePlan.Create(lease.JobId, siteParent, lease.Site!.Hostname!, lease.Site.Port).ToList();
+                    steps.Add(new LabWelcomePageStep(directory));
+                    steps.Add(new LabSiteStartStep(lease.JobId, lease.Site.Hostname!, lease.Site.Port, directory, journal));
+                    var result = await ProvisioningWorkflow.ExecuteJournaledAsync(steps, journal, cancellationToken);
+                    success = result.Outcome == ProvisioningOutcome.Completed;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                failure = "agent-stopping";
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                Console.Error.WriteLine($"Job {lease.JobId:D}: {stage} failed ({failure}; {error.GetType().Name}).");
+            }
+
+            if (!success) await RecordCompletionStageAsync(journal, stage, failure);
+            await RecordCompletionStageAsync(journal, "report", "starting");
+            // A trusted claim must be completed even if local setup failed or the worker is stopping.
+            using var reportDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var report = await http.PostAsJsonAsync($"/agent/v1/jobs/{lease.JobId:D}/complete",
+                new { leaseToken = lease.LeaseToken, verifiedSuccess = success }, reportDeadline.Token);
+            report.EnsureSuccessStatusCode();
+            await RecordCompletionStageAsync(journal, "report", "accepted");
+            return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+        }
+        finally { journal?.Dispose(); }
+    }
+    private static async Task RecordCompletionStageAsync(LocalJobJournal? journal, string stage, string state)
+    {
+        if (journal is null) return;
+        try { await journal.RecordAsync(stage, state, CancellationToken.None); }
+        catch (IOException) { Console.Error.WriteLine($"Could not write provisioning journal for {stage}."); }
+        catch (UnauthorizedAccessException) { Console.Error.WriteLine($"Could not write provisioning journal for {stage}."); }
+    }
+
+    internal async Task<LabAgentResult> VerifyRetainedBackupOnceAsync(string privateRoot,CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if(Environment.GetEnvironmentVariable("ESC_AGENT_LAB_REACTIVATE")!="DISPOSABLE_VM_ONLY" ||
+           Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP")!="DISPOSABLE_VM_ONLY")
+            throw new InvalidOperationException("Disposable VM verification gates are required.");
+        using var response=await http.PostAsync("/agent/v1/retention-verifications/claim",null,cancellationToken);
+        if(response.StatusCode==HttpStatusCode.NoContent)return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease=await response.Content.ReadFromJsonAsync<LabRetentionVerificationLease>(cancellationToken)
+          ??throw new InvalidOperationException("Retention verification lease missing.");
+        if(lease.VerificationId==Guid.Empty||lease.LeaseToken==Guid.Empty||lease.SiteId==Guid.Empty||
+           lease.BackupId==Guid.Empty||lease.ExpiresUtc.ToUniversalTime()<=DateTime.UtcNow.AddSeconds(20)||
+           lease.Artifacts is null||lease.Artifacts.Count is <1 or >101)
+            throw new InvalidOperationException("Invalid retention verification lease.");
+        bool success=false;string? evidence=null;
+        using var work=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var stopHeartbeat=CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        int leaseLost=0;
+        var heartbeat=RenewLoopAsync();
+        async Task RenewLoopAsync()
+        {
+            try
+            {
+                while(true)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(25),stopHeartbeat.Token);
+                    using var renew=await http.PostAsJsonAsync(
+                        $"/agent/v1/retention-verifications/{lease.VerificationId:D}/renew",
+                        new {leaseToken=lease.LeaseToken},stopHeartbeat.Token);
+                    renew.EnsureSuccessStatusCode();
+                    var expiry=await renew.Content.ReadFromJsonAsync<RetentionRenewalResult>(stopHeartbeat.Token);
+                    if(expiry is null||expiry.ExpiresUtc.ToUniversalTime()<=DateTime.UtcNow.AddSeconds(20))
+                        throw new InvalidOperationException("Lease renewal rejected.");
+                }
+            }
+            catch(OperationCanceledException)when(stopHeartbeat.IsCancellationRequested){}
+            catch
+            {
+                Interlocked.Exchange(ref leaseLost,1);
+                work.Cancel();
+            }
+        }
+        try
+        {
+            var storage=new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,
+                lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix);
+            evidence=await RetentionBackupArtifactVerification.VerifyAsync(
+                lease.VerificationId,lease.SiteId,lease.BackupId,lease.BackupManifestSha256,
+                ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion),lease.DocumentRoot??throw new InvalidOperationException("Missing retained document root."),
+                storage,lease.Artifacts.Select(a=>new RetentionBackupArtifactVerification.Artifact(
+                    a.ItemId,a.Kind,a.SizeBytes,a.Sha256,a.StorageKey)).ToArray(),work.Token);
+            success=true;
+        }
+        catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+        catch{success=false;}
+        finally
+        {
+            await stopHeartbeat.CancelAsync();
+            await heartbeat;
+        }
+        if(Volatile.Read(ref leaseLost)!=0)return LabAgentResult.NeedsAttention;
+        using var completion=await http.PostAsJsonAsync(
+          $"/agent/v1/retention-verifications/{lease.VerificationId:D}/complete",
+          new {leaseToken=lease.LeaseToken,verified=success,evidenceSha256=evidence},cancellationToken);
+        completion.EnsureSuccessStatusCode();
+        return success?LabAgentResult.Succeeded:LabAgentResult.NeedsAttention;
+    }
+    internal async Task<LabAgentResult> RunWebsiteOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+        if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
+        using var response = await http.PostAsync("/agent/v1/website-operations/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabWebsiteOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing website operation.");
+        var valid = lease.OperationId != Guid.Empty && lease.LeaseToken != Guid.Empty && lease.SiteId != Guid.Empty &&
+            lease.Kind is "start" or "stop" or "restart" or "removeIis" or "applySettings" or "applyWebRules" or "syncTransfer" or "syncTasks" && lease.Hostnames is { Count: > 0 and <= 201 } &&
+            !string.IsNullOrWhiteSpace(lease.PrimaryHostname) && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(20);
         var success = false;
         LocalJobJournal? journal = null;
         try
         {
             if (valid)
             {
-                journal = LocalJobJournal.Create(privateRoot, lease.JobId);
-                var name = IisPoolCreateStep.PoolName(lease.JobId);
-                var directory = Path.Combine(Path.GetFullPath(privateRoot), name);
-                var steps = WindowsSitePlan.Create(lease.JobId, privateRoot, lease.Site!.Hostname!, lease.Site.Port).ToList();
-                steps.Add(new LabWelcomePageStep(directory));
-                steps.Add(new LabSiteStartStep(lease.JobId, lease.Site.Hostname!, lease.Site.Port, directory, journal));
-                var result = await ProvisioningWorkflow.ExecuteJournaledAsync(steps, journal, cancellationToken);
-                success = result.Outcome == ProvisioningOutcome.Completed;
+                journal = LocalJobJournal.Create(privateRoot, lease.OperationId);
+                var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion);
+                await journal.RecordAsync("website-operation", "starting-" + lease.Kind, cancellationToken);
+                if (lease.Kind == "removeIis")
+                    IisManagedSiteActions.Remove(lease.SiteId, lease.PrimaryHostname, lease.Hostnames, lease.Port, siteParent, lease.DocumentRoot);
+                else if (lease.Kind == "applySettings")
+                    IisHostingSettingsAction.Apply(lease.SiteId, siteParent, lease.Hostnames, lease.Port, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion, lease.CpuLimitPercent, lease.PrivateMemoryMb);
+                else if (lease.Kind == "applyWebRules")
+                    IisWebRulesAction.Apply(lease.SiteId, siteParent, lease.DocumentRoot,
+                        lease.HttpRules.Select(r => new IisWebRulesAction.Rule(r.RuleId, r.Kind, r.SourcePath, r.TargetValue, r.StatusCode)).ToArray());
+                else if (lease.Kind == "syncTransfer")
+                {
+                    if (lease.TransferAccess.Count is < 1 or > 2 ||
+                        lease.TransferAccess.Any(a => a.Protocol is not ("ftp" or "sftp")) ||
+                        lease.TransferAccess.Select(a => a.Protocol).Distinct().Count() != lease.TransferAccess.Count)
+                        throw new InvalidOperationException("Invalid transfer profiles.");
+                    var sftp = lease.TransferAccess.SingleOrDefault(a => a.Protocol == "sftp");
+                    if (sftp is not null)
+                        WindowsSftpAccessAction.Apply(lease.SiteId, siteParent, lease.DocumentRoot,
+                            [new WindowsSftpAccessAction.Profile(sftp.AccessId, sftp.Protocol, sftp.LoginName, sftp.SshPublicKey, sftp.Enabled)]);
+                    var ftp = lease.TransferAccess.SingleOrDefault(a => a.Protocol == "ftp");
+                    if (ftp is not null)
+                    {
+                        if (ftp.ListenPort is null) throw new InvalidOperationException("FTP profile is missing a listen port.");
+                        var ftpResult = WindowsFtpAccessAction.Apply(lease.SiteId, lease.PrimaryHostname, siteParent, lease.DocumentRoot,
+                            new WindowsFtpAccessAction.Profile(ftp.AccessId, ftp.LoginName, ftp.ListenPort.Value, ftp.Enabled));
+                        if (ftpResult is not null)
+                        {
+                            using var secret = await http.PostAsJsonAsync($"/agent/v1/transfer-access/{ftpResult.AccessId:D}/credential",
+                                new { operationId = lease.OperationId, leaseToken = lease.LeaseToken, password = ftpResult.Password }, cancellationToken);
+                            secret.EnsureSuccessStatusCode();
+                        }
+                    }
+                }
+                else if (lease.Kind == "syncTasks")
+                    WindowsScheduledTaskAction.Apply(lease.SiteId, lease.PrimaryHostname, lease.Port, siteParent, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion,
+                        lease.ScheduledTasks.Select(t => new WindowsScheduledTaskAction.TaskDefinition(t.TaskId, t.Name, t.ActionKind, t.ActionValue, t.ScheduleKind, t.ScheduleValue, t.Enabled)).ToArray());
+                else
+                    IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, siteParent, lease.DocumentRoot);
+                success = true;
+                await RecordCompletionStageAsync(journal, "website-operation", "verified");
             }
-            if (journal is not null) await journal.RecordAsync("report", "starting", CancellationToken.None);
-            using var report = await http.PostAsJsonAsync($"/agent/v1/jobs/{lease.JobId:D}/complete", new { leaseToken = lease.LeaseToken, verifiedSuccess = success }, cancellationToken);
+        }
+        catch (Exception error)
+        {
+            await RecordCompletionStageAsync(journal, "website-operation", "error-" + error.GetType().Name);
+        }
+
+        try
+        {
+            if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty)
+                return LabAgentResult.NeedsAttention;
+
+            await RecordCompletionStageAsync(journal, "report", "starting");
+            using var report = await http.PostAsJsonAsync($"/agent/v1/website-operations/{lease.OperationId:D}/complete",
+                new { leaseToken = lease.LeaseToken, verifiedSuccess = success }, CancellationToken.None);
+            if (!report.IsSuccessStatusCode)
+                await RecordCompletionStageAsync(journal, "report", "http-" + (int)report.StatusCode);
             report.EnsureSuccessStatusCode();
-            if (journal is not null) await journal.RecordAsync("report", "accepted", CancellationToken.None);
+            await RecordCompletionStageAsync(journal, "report", "accepted");
             return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
         }
         finally { journal?.Dispose(); }
     }
-    private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, SiteRequest? Site, DateTime ExpiresUtc);
+
+    internal async Task<LabAgentResult> RunRetentionCleanupOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var response = await http.PostAsync("/agent/v1/backup-retention/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabRetentionCleanupLease>(cancellationToken) ?? throw new InvalidOperationException("Missing retention cleanup lease.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.BackupId == Guid.Empty || lease.SiteId == Guid.Empty ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(30))
+            throw new InvalidOperationException("Invalid retention cleanup lease.");
+
+        var success = false;
+        string? error = null;
+        try
+        {
+            await BackupMaintenanceAction.CleanupExpiredAsync(
+                lease.BackupId, lease.SiteId,
+                new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
+                cancellationToken);
+            success = true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch { error = "retention-cleanup-failed"; }
+
+        using var complete = await http.PostAsJsonAsync($"/agent/v1/backup-retention/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, success, errorCode = error }, cancellationToken);
+        complete.EnsureSuccessStatusCode();
+        return success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
+    internal async Task<LabAgentResult> RunBackupExportOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var response = await http.PostAsync("/agent/v1/backup-exports/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabBackupExportLease>(cancellationToken) ?? throw new InvalidOperationException("Missing backup export lease.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.ExportId == Guid.Empty || lease.BackupId == Guid.Empty || lease.SiteId == Guid.Empty ||
+            lease.Items is null || lease.Items.Count is < 1 or > 101 || lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(2))
+            throw new InvalidOperationException("Invalid backup export lease.");
+
+        BackupMaintenanceAction.ExportResult? result = null;
+        try
+        {
+            result = await BackupMaintenanceAction.CreateExportAsync(
+                lease.ExportId, lease.BackupId, lease.SiteId, lease.ManifestSha256,
+                new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
+                lease.Items.Select(i => new BackupMaintenanceAction.ExportItem(i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.SizeBytes,i.Sha256,i.StorageKey)).ToArray(),
+                cancellationToken);
+            await using var input = new FileStream(result.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024*1024, FileOptions.Asynchronous|FileOptions.SequentialScan);
+            using var content = new StreamContent(input, 1024*1024);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/zip");
+            content.Headers.ContentLength = checked((long)result.SizeBytes);
+            var url = $"/agent/v1/backup-exports/{lease.ExportId:D}/upload?operationId={lease.OperationId:D}&leaseToken={lease.LeaseToken:D}";
+            using var request = new HttpRequestMessage(HttpMethod.Put, url) { Content = content };
+            using var upload = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            upload.EnsureSuccessStatusCode();
+            return LabAgentResult.Succeeded;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            try
+            {
+                using var fail = await http.PostAsJsonAsync($"/agent/v1/backup-exports/{lease.ExportId:D}/fail",
+                    new { operationId = lease.OperationId, leaseToken = lease.LeaseToken, errorCode = "export-build-or-upload-failed" }, CancellationToken.None);
+            }
+            catch { }
+            return LabAgentResult.NeedsAttention;
+        }
+        finally
+        {
+            if (result is not null) BackupMaintenanceAction.DeleteExportFile(result.Path);
+        }
+    }
+
+    internal async Task<LabAgentResult> RunRestoreOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+        if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
+
+        using var response = await http.PostAsync("/agent/v1/restore-operations/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabRestoreOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing restore operation.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.BackupId == Guid.Empty || lease.SiteId == Guid.Empty ||
+            string.IsNullOrWhiteSpace(lease.ManifestSha256) || lease.Items is null || lease.Items.Count is < 1 or > 101 ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(2))
+            throw new InvalidOperationException("Invalid restore operation lease.");
+
+        RestoreExecutionAction.Result result;
+        try
+        {
+            result = await RestoreExecutionAction.ExecuteAsync(
+                lease.OperationId, lease.BackupId, lease.SiteId, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion), lease.DocumentRoot, lease.ManifestSha256,
+                new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
+                lease.Items.Select(i => new RestoreExecutionAction.RestoreLeaseItem(
+                    i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.DatabaseName,i.LoginName,i.SizeBytes,i.Sha256,i.StorageKey)).ToArray(),
+                cancellationToken,lease.ArtifactSiteId,lease.ArtifactBackupId);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            result = new(false,"restore-execution-failed");
+        }
+
+        using var report = await http.PostAsJsonAsync($"/agent/v1/restore-operations/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, success = result.Success, errorCode = result.ErrorCode }, cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
+    internal async Task<LabAgentResult> RunBackupOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+        if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
+
+        using var response = await http.PostAsync("/agent/v1/backup-operations/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabBackupOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing backup operation.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.BackupId == Guid.Empty || lease.SiteId == Guid.Empty ||
+            lease.Scope is not ("files" or "databases" or "full") || lease.Items is null || lease.Items.Count > 101 ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(1))
+            throw new InvalidOperationException("Invalid backup operation lease.");
+
+        var result = await BackupExecutionAction.CreateAsync(
+            lease.BackupId, lease.SiteId, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion), lease.DocumentRoot,
+            new BackupStorageConfig(lease.StorageProvider,lease.StorageEndpoint,lease.StorageRegion,lease.StorageBucket,lease.StoragePrefix),
+            lease.Items.Select(i => new BackupExecutionAction.BackupLeaseItem(i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.DatabaseName)).ToArray(),
+            cancellationToken);
+
+        using var report = await http.PostAsJsonAsync($"/agent/v1/backup-operations/{lease.OperationId:D}/complete",
+            new {
+                leaseToken = lease.LeaseToken,
+                success = result.Success,
+                totalSizeBytes = result.TotalSizeBytes,
+                manifestSha256 = result.ManifestSha256,
+                errorCode = result.ErrorCode,
+                items = result.Items.Select(i => new {
+                    i.ItemId,i.Kind,i.DatabaseId,i.Engine,i.SizeBytes,i.Sha256,i.StorageKey,i.State,i.ErrorCode
+                }).ToArray()
+            }, cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
+    internal async Task<LabAgentResult> RunDatabaseOperationOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+
+        using var response = await http.PostAsync("/agent/v1/database-operations/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabDatabaseOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing database operation.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.DatabaseId == Guid.Empty ||
+            lease.Engine is not ("sqlserver" or "mysql" or "mariadb") ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(30))
+            throw new InvalidOperationException("Invalid database operation lease.");
+
+        var result = await DatabaseProvisioningAction.ExecuteAsync(
+            lease.DatabaseId, lease.Engine, lease.DatabaseName, lease.LoginName, lease.QuotaMb, cancellationToken);
+
+        if (result.Success && result.Password is not null)
+        {
+            using var secret = await http.PostAsJsonAsync($"/agent/v1/database-operations/{lease.OperationId:D}/credential",
+                new { leaseToken = lease.LeaseToken, databaseId = lease.DatabaseId, password = result.Password }, cancellationToken);
+            secret.EnsureSuccessStatusCode();
+        }
+
+        using var report = await http.PostAsJsonAsync($"/agent/v1/database-operations/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, verifiedSuccess = result.Success, errorCode = result.ErrorCode }, cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
+    internal async Task<LabAgentResult> RunGithubDeploymentOnceAsync(string privateRoot,CancellationToken cancellationToken=default)
+    {
+        if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if(!Path.IsPathFullyQualified(privateRoot))throw new ArgumentException("Absolute private root required.");
+        using var response=await http.PostAsync("/agent/v1/github-deployments/claim",null,cancellationToken);
+        if(response.StatusCode==HttpStatusCode.NoContent)return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease=await response.Content.ReadFromJsonAsync<LabGithubDeployLease>(cancellationToken)??throw new InvalidOperationException("Missing GitHub deployment.");
+        if(lease.JobId==Guid.Empty||lease.LeaseToken==Guid.Empty||lease.SiteId==Guid.Empty||
+           lease.ExpiresUtc.ToUniversalTime()<=DateTime.UtcNow.AddMinutes(1))
+            throw new InvalidOperationException("Invalid GitHub deployment lease.");
+        GithubDeploymentResult result;
+        try
+        {
+            var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion);
+            result=await GithubDeploymentAction.ExecuteAsync(lease.JobId,lease.SiteId,siteParent,lease.DocumentRoot,lease.RepoOwner,lease.RepoName,lease.BranchName,lease.RequestedCommit,cancellationToken);
+        }
+        catch(OperationCanceledException)when(cancellationToken.IsCancellationRequested){throw;}
+        catch{result=new(false,null,"github-deploy-failed");}
+        using var report=await http.PostAsJsonAsync($"/agent/v1/github-deployments/{lease.JobId:D}/complete",
+            new{leaseToken=lease.LeaseToken,success=result.Success,commitSha=result.Commit,errorCode=result.ErrorCode},cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success?LabAgentResult.Succeeded:LabAgentResult.NeedsAttention;
+    }
+
+    internal async Task<LabAgentResult> RunFileOperationOnceAsync(string privateRoot, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
+        using var claim = new HttpRequestMessage(HttpMethod.Post, "/agent/v1/file-operations/claim");
+        claim.Headers.Add("X-ESC-File-Operations", "2");
+        using var response = await http.SendAsync(claim, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabFileOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing file operation.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.SiteId == Guid.Empty ||
+            (lease.Kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") && !FileOperationLimits.IsExtended(lease.Kind)) ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(15))
+            throw new InvalidOperationException("Invalid file operation lease.");
+        byte[]? content = null;
+        if (lease.ContentBase64 is not null)
+        {
+            try { content = Convert.FromBase64String(lease.ContentBase64); }
+            catch (FormatException) { content = null; }
+        }
+        ManagedFileAction.Result result;
+        try
+        {
+            var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion);
+            result = await ManagedFileAction.ExecuteAsync(lease.SiteId, siteParent, lease.DocumentRoot, lease.Kind, lease.RelativePath, lease.DestinationPath, content, cancellationToken);
+        }
+        catch
+        {
+            result = new(false, null, "file-operation-failed");
+        }
+        var resultBase64 = result.Payload is null ? null : Convert.ToBase64String(result.Payload);
+        using var report = await http.PostAsJsonAsync($"/agent/v1/file-operations/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, success = result.Success, resultBase64, errorCode = result.ErrorCode }, cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
+    internal async Task<LabAgentResult> RunAcmeStagingOnceAsync(string privateRoot, string accountEmail, string protectedAccountKeyFile, CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+        if (!Path.IsPathFullyQualified(privateRoot) || !Path.IsPathFullyQualified(protectedAccountKeyFile))
+            throw new ArgumentException("Absolute lab paths required.");
+
+        using var response = await http.PostAsync("/agent/v1/ssl-orders/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabAcmeOrderLease>(cancellationToken) ?? throw new InvalidOperationException("Missing ACME order.");
+        if (lease.OrderId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.SiteId == Guid.Empty ||
+            lease.Provider != "acme-http01" || lease.Port != 80 ||
+            SiteValidator.Validate(new SiteRequest("ssl", lease.Hostname, 80)).Count != 0 ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(1))
+        {
+            using var bad = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/fail",
+                new { leaseToken = lease.LeaseToken, errorCode = "invalid-acme-lease" }, cancellationToken);
+            bad.EnsureSuccessStatusCode();
+            return LabAgentResult.NeedsAttention;
+        }
+
+        try
+        {
+            var issued = await AcmeStagingIssuer.IssueAsync(lease.SiteId, lease.Hostname, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion), lease.DocumentRoot, accountEmail, protectedAccountKeyFile, cancellationToken);
+            using var report = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/complete",
+                new { leaseToken = lease.LeaseToken, certificateSha256 = issued.Sha256, notAfterUtc = issued.NotAfterUtc }, cancellationToken);
+            report.EnsureSuccessStatusCode();
+            return LabAgentResult.Succeeded;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            try
+            {
+                using var fail = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/fail",
+                    new { leaseToken = lease.LeaseToken, errorCode = "acme-staging-failed" }, CancellationToken.None);
+            }
+            catch { }
+            return LabAgentResult.NeedsAttention;
+        }
+    }
+
+    private sealed record LabGithubDeployLease(Guid JobId,Guid LeaseToken,Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string RepoOwner,string RepoName,string BranchName,string? RequestedCommit,string DocumentRoot,DateTime ExpiresUtc);
+    private sealed record LabUsageSite(Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string DocumentRoot);
+    private sealed record LabFsrmQuota(Guid SubscriptionId,int DiskQuotaMb,string QuotaState);
+    private sealed record LabFsrmReport(Guid SubscriptionId,int ConfiguredQuotaMb,bool HardLimit,string Status,string? ErrorCode,DateTime ReportedUtc);
+    private sealed record RetentionRenewalResult(DateTime ExpiresUtc);
+    private sealed record LabRetentionVerificationArtifact(Guid ItemId,string Kind,ulong SizeBytes,string Sha256,string StorageKey);
+    private sealed record LabRetentionVerificationLease(Guid VerificationId,Guid LeaseToken,Guid SiteId,
+        Guid BackupId,string BackupManifestSha256,DateTime ExpiresUtc,string StorageProvider,
+        string? StorageEndpoint,string? StorageRegion,string? StorageBucket,string StoragePrefix,
+        IReadOnlyList<LabRetentionVerificationArtifact> Artifacts,Guid? SubscriptionId=null,int StorageLayoutVersion=0,string? DocumentRoot=null);
+    private sealed record LabRetentionCleanupLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, DateTime ExpiresUtc);
+    private sealed record LabBackupExportItem(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string Sha256, string StorageKey);
+    private sealed record LabBackupExportLease(Guid OperationId, Guid LeaseToken, Guid ExportId, Guid BackupId, Guid SiteId, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupExportItem> Items, DateTime ExpiresUtc);
+    private sealed record LabRestoreArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName, string? LoginName, ulong SizeBytes, string Sha256, string StorageKey);
+    private sealed record LabRestoreOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string DocumentRoot, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabRestoreArtifactLease> Items, DateTime ExpiresUtc, Guid? ArtifactSiteId=null, Guid? ArtifactBackupId=null);
+    private sealed record LabBackupArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName);
+    private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Scope, string DocumentRoot, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
+    private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
+    private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
+    private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
+    private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
+    private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
+    private sealed record LabWebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
+    private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules, IReadOnlyList<LabWebsiteTransferLease> TransferAccess, IReadOnlyList<LabWebsiteScheduledTaskLease> ScheduledTasks);
+    private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, Guid? SubscriptionId, int StorageLayoutVersion, int? DiskQuotaMb, SiteRequest? Site, DateTime ExpiresUtc);
+    private static bool PrivateIpv4(IPAddress ip)
+    {
+        if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+        var b = ip.GetAddressBytes();
+        return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+    }
     public void Dispose() => http.Dispose();
 }

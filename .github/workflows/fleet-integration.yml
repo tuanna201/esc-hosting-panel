@@ -1,0 +1,91 @@
+name: Multi-server database integration (Windows execution deferred)
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fleet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        database: ['10.11', '11.8']
+    services:
+      mariadb:
+        image: mariadb:${{ matrix.database }}
+        env:
+          MARIADB_ROOT_PASSWORD: disposable-ci-root
+          MARIADB_DATABASE: esc_panel_test
+          MARIADB_USER: esc_test
+          MARIADB_PASSWORD: disposable-ci-test
+        ports:
+          - 23316:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      ESC_PANEL_TEST_DATABASE: Server=127.0.0.1;Port=23316;Database=esc_panel_test;User ID=esc_test;Password=disposable-ci-test;SslMode=None
+      ESC_PANEL_DISPOSABLE_DB: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.x'
+      - name: Existing database integration regression
+        run: dotnet run --project tests/Data.Integration/Data.Integration.csproj --configuration Release
+      - name: Multi-server policy and identity integration
+        run: dotnet run --project tests/Fleet.Integration/Fleet.Integration.csproj --configuration Release
+      - name: Build API for HTTP and mTLS integration
+        run: dotnet build src/Api/Api.csproj --configuration Release
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: src/Web/package-lock.json
+      - name: Build web and install browser for MariaDB onboarding test
+        run: |
+          npm ci --prefix src/Web --no-audit --no-fund
+          npm run build --prefix src/Web
+          npm install --prefix "$RUNNER_TEMP/customer-browser" --no-save playwright@1.58.2
+          "$RUNNER_TEMP/customer-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: HTTP RBAC, agent lifecycle and customer onboarding with MariaDB
+        env:
+          ESC_PANEL_TEST_CUSTOMER_BROWSER: '1'
+          NODE_PATH: ${{ runner.temp }}/customer-browser/node_modules
+        run: dotnet run --project tests/Fleet.HttpIntegration/Fleet.HttpIntegration.csproj --configuration Release
+      - name: Build and check the local administrator bootstrap guard
+        run: |
+          dotnet build installer/Panel.AdminBootstrap/Panel.AdminBootstrap.csproj --configuration Release
+          result=0
+          dotnet installer/Panel.AdminBootstrap/bin/Release/net10.0/Panel.AdminBootstrap.dll </dev/null > /tmp/esc-admin-console-check 2>&1 || result=$?
+          test "$result" -eq 64
+          grep -q "interactive console" /tmp/esc-admin-console-check
+      - name: Bootstrap production-shaped database inside disposable MariaDB
+        env:
+          MARIADB_CONTAINER: ${{ job.services.mariadb.id }}
+        run: |
+          set -euo pipefail
+          output="$(mktemp -d)"
+          dotnet publish installer/Panel.DatabaseBootstrap/Panel.DatabaseBootstrap.csproj --configuration Release --runtime linux-x64 --self-contained true --output "$output"
+          docker exec "$MARIADB_CONTAINER" mkdir -m 700 /tmp/esc-bootstrap
+          docker cp "$output/." "$MARIADB_CONTAINER:/tmp/esc-bootstrap"
+          docker cp db/migrations "$MARIADB_CONTAINER:/tmp/esc-bootstrap/migrations"
+          if [ -d db/migrations.variants ]; then
+            docker cp db/migrations.variants "$MARIADB_CONTAINER:/tmp/esc-bootstrap/migrations.variants"
+          fi
+          docker exec "$MARIADB_CONTAINER" sh -ec '
+            umask 077
+            work=/tmp/esc-bootstrap
+            mkdir "$work/secrets"
+            printf "Server=127.0.0.1;Port=3306;User ID=root;Password=%s;SslMode=None" "$MARIADB_ROOT_PASSWORD" > "$work/admin.db"
+            DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 "$work/Panel.DatabaseBootstrap" "$work/admin.db" "$work/secrets" "$work/migrations"
+            test -s "$work/secrets/panel.db" && test -s "$work/secrets/jwt.key" && test -s "$work/secrets/mfa.key"
+            MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb --protocol=tcp --host=127.0.0.1 --user=root --batch --skip-column-names \
+              --execute="SELECT COUNT(*) FROM mysql.db WHERE User=0x6573635f70616e656c5f617070 AND Host=0x3132372e302e302e31 AND HEX(Db)=UPPER(HEX(CONCAT(0x657363,CHAR(92),0x5f70616e656c,CHAR(92),0x5f70726f64)))" | grep -qx 1
+          '
+

@@ -2,7 +2,10 @@ using Esc.Panel.Core;
 using Microsoft.AspNetCore.Identity;
 using MySqlConnector;
 namespace Esc.Panel.Data;
-public sealed record VerifiedAccount(Guid Id, string Username, PanelRole Role, bool PasswordNeedsRehash);
+public sealed record VerifiedAccount(Guid Id, string Username, PanelRole Role, bool PasswordNeedsRehash)
+{
+    internal string? VerifiedHash { get; init; }
+}
 // Local building block only. Caller must enforce authorization and abuse protection.
 public sealed class MariaDbAccountStore(string connectionString)
 {
@@ -13,7 +16,7 @@ public sealed class MariaDbAccountStore(string connectionString)
         if (!ValidUsername(username) || !Enum.IsDefined(role) || !ValidActor(actorId)) throw new ArgumentException("Invalid account parameters.");
         var hash = credentials.Hash(password);
         var id = Guid.NewGuid();
-        await using var conn = new MySqlConnection(connectionString);
+        await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         await using var command = conn.CreateCommand();
@@ -45,7 +48,7 @@ public sealed class MariaDbAccountStore(string connectionString)
         bool enabled = false;
         if (ValidUsername(username))
         {
-            await using var conn = new MySqlConnection(connectionString);
+            await using var conn = MariaDbConnections.Create(connectionString);
             await conn.OpenAsync(token);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT account_id,username,password_hash,role_name,enabled FROM panel_accounts WHERE username=@username";
@@ -55,8 +58,8 @@ public sealed class MariaDbAccountStore(string connectionString)
         }
         var result = credentials.Verify(hash, password);
         if (!enabled || accountUsername is null || !Enum.TryParse<PanelRole>(role, false, out var parsed) || !Enum.IsDefined(parsed) || !string.Equals(role, parsed.ToString(), StringComparison.Ordinal) || result == PasswordVerificationResult.Failed) return null;
-        return new(id, accountUsername, parsed, result == PasswordVerificationResult.SuccessRehashNeeded);
+        return new(id, accountUsername, parsed, result == PasswordVerificationResult.SuccessRehashNeeded) { VerifiedHash = hash };
     }
-    private static bool ValidUsername(string? value) => value is { Length: >= 3 and <= 64 } && value.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '_' or '-');
+    internal static bool ValidUsername(string? value) => value is { Length: >= 3 and <= 64 } && value.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '_' or '-');
     private static bool ValidActor(string? value) => value is { Length: >= 1 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
 }
