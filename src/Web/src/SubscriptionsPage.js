@@ -254,7 +254,7 @@ template:`<section class="customer-page subscriptions-page">
     <button :disabled="saving||optionsBusy||!target||!planId||(!name&&!domainName)">{{t('Thêm thuê bao','Add subscription')}}</button></div>
    </template>
   </form></div>
-  <label v-if="!admin">{{t('Khách hàng','Customer')}}<select :value="tenant" @change="$emit('tenant',$event.target.value)">
+  <label v-if="!admin&&principal.tenants.length>1">{{t('Khách hàng','Customer')}}<select :value="tenant" @change="$emit('tenant',$event.target.value)">
    <option value="">—</option><option v-for="id in principal.tenants" :key="id" :value="id">{{id}}</option>
   </select></label>
   <form class="subscription-filters" @submit.prevent="browse(true)">

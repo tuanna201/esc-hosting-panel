@@ -9,6 +9,9 @@ export function chooseServer(servers, selected) {
   return enabled.length===1?enabled[0].serverId:'';
 }
 const tenantPages=new Set(['websites','subscriptions','files','transfer','redirects','scheduled','databases','backup','github']);
+export function needsTenantList(page, loaded) {
+  return tenantPages.has(page)&&!loaded;
+}
 export function pageReads(page, role, hasTenant, signInOnly) {
   if(!role)return [];
   if(page==='account')return ['sessions'];
