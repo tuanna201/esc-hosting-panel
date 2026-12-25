@@ -15,6 +15,7 @@ public sealed record SubscriptionSummary(
 public sealed record AdminSubscriptionRow(Guid SubscriptionId, string TenantId, string CustomerName,
     string DisplayName, string PlanCode, string PlanName, string Status, string QuotaState,
     DateTime CreatedUtc, DateTime? EndsUtc, string? ServerId, string? RemovalState = null);
+public sealed record AdminSubscriptionFilter(string Name="",Guid? PlanId=null,string Usage="",string Removal="",string Provider="",string Subscriber="");
 public sealed record AdminSubscriptionPage(IReadOnlyList<AdminSubscriptionRow> Items, long Total);
 
 public sealed record SubscriptionUsageSummary(
@@ -74,8 +75,9 @@ public sealed class MariaDbServicePlanStore(string connectionString)
     }
 
     public async Task<AdminSubscriptionPage?> ListAdminSubscriptionsAsync(Guid actorId, Guid sessionId,
-        string search, string status, int offset, int size, CancellationToken token)
+        string search, string status, int offset, int size, CancellationToken token, AdminSubscriptionFilter? extra = null)
     {
+        extra ??= new();
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
@@ -93,11 +95,27 @@ public sealed class MariaDbServicePlanStore(string connectionString)
                 OR LOCATE(LOWER(@search),LOWER(CONVERT(p.plan_code USING utf8mb4)))>0)
             AND (@status='' OR @status =
             """;
-        var filter = from + " " + effectiveStatus + ")";
+        var filter = from + " " + effectiveStatus + ")" + """
+            AND (@name='' OR LOCATE(LOWER(@name),LOWER(s.display_name))>0)
+            AND (@plan='' OR s.plan_id=@plan)
+            AND (@usage='' OR (@usage='over' AND s.quota_state<>'normal') OR (@usage='within' AND s.quota_state='normal'))
+            AND (@removal='' OR (@removal='removing' AND s.removal_state IS NOT NULL) OR (@removal='none' AND s.removal_state IS NULL))
+            AND (@subscriber='' OR LOCATE(LOWER(@subscriber),LOWER(t.display_name))>0
+                OR LOCATE(LOWER(@subscriber),LOWER(CONVERT(t.tenant_id USING utf8mb4)))>0)
+            AND (@provider='' OR EXISTS(SELECT 1 FROM account_tenants rm JOIN panel_accounts ra ON ra.account_id=rm.account_id
+                WHERE rm.tenant_id=s.tenant_id AND ra.role_name='Reseller'
+                AND LOCATE(LOWER(@provider),LOWER(CONVERT(ra.username USING utf8mb4)))>0))
+            """;
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.Parameters.AddWithValue("@search", search);
         cmd.Parameters.AddWithValue("@status", status);
+        cmd.Parameters.AddWithValue("@name", extra.Name);
+        cmd.Parameters.AddWithValue("@plan", extra.PlanId?.ToString("D") ?? "");
+        cmd.Parameters.AddWithValue("@usage", extra.Usage);
+        cmd.Parameters.AddWithValue("@removal", extra.Removal);
+        cmd.Parameters.AddWithValue("@subscriber", extra.Subscriber);
+        cmd.Parameters.AddWithValue("@provider", extra.Provider);
         cmd.CommandText = "SELECT COUNT(*) " + filter;
         var total = Convert.ToInt64(await cmd.ExecuteScalarAsync(token));
 
