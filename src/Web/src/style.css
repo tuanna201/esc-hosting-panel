@@ -377,3 +377,5 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .plesk-tiles .tile-icon { display:inline-flex; width:44px; height:44px; border:1px solid #d3d9e0; border-radius:4px; align-items:center; justify-content:center; }
 .plesk-db-foot { display:flex; flex-wrap:wrap; gap:24px; color:#667085; border-top:1px solid #e4e7ec; margin:0 16px 12px; padding-top:10px; }
 .plesk-conn { margin:0 16px; display:grid; grid-template-columns:120px 1fr; gap:4px; }
+.subscription-filters .advanced-filters { flex-basis:100%; }
+.subscription-filters .advanced-filters label { display:inline-block; margin:6px 12px 6px 0; }

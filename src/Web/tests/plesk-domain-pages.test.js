@@ -45,3 +45,17 @@ test('unsupported database tiles are disabled and no tenant field is rendered',(
   assert.match(src,new RegExp('<button type="button" class="tile" disabled[^>]*><span class="tile-icon">[^<]*</span>\\{\\{t\\(\''+label));
  assert.ok(!/tenant/i.test(src)&&!/tenant/i.test(Ftp.template));
 });
+
+import AdminDomains from '../src/AdminDomainList.js';
+import Subscriptions from '../src/SubscriptionsPage.js';
+test('domains page: bulk status, DNS warning and disabled remove; subscriptions page: advanced filters',()=>{
+ assert.equal(typeof compile(AdminDomains.template),'function');
+ assert.equal(typeof compile(Subscriptions.template),'function');
+ assert.match(AdminDomains.template,/data-action="set-status"/);
+ assert.match(AdminDomains.template,/data-role="dns-warning"/);
+ assert.match(AdminDomains.template,/data-action="remove" disabled/);
+ assert.ok(!/type="radio" name="domain-site"/.test(AdminDomains.template));
+ for(const key of ['adv.name','adv.planId','adv.usage','adv.removal','adv.provider','adv.subscriber'])
+  assert.ok(Subscriptions.template.includes('v-model="'+key+'"'),key);
+ assert.ok(!/tenant-field|name="tenant"/i.test(AdminDomains.template));
+});

@@ -29,6 +29,10 @@ export default {
   const admin = computed(() => props.principal?.role === 'Admin');
   const rows = ref([]), tenantRows = ref([]), total = ref(0), page = ref(1), size = ref(25);
   const search = ref(''), appliedSearch = ref(''), filter = ref('');
+  const emptyFilters = () => ({name:'',planId:'',usage:'',removal:'',provider:'',subscriber:''});
+  const adv = ref(emptyFilters()), appliedAdv = ref(emptyFilters()), filterPlans = ref([]);
+  const advCount = computed(() => Object.values(appliedAdv.value).filter(Boolean).length);
+  const hasQuota = row => (row.quotaState ?? 'normal') !== 'normal';
   const listBusy = ref(false), saving = ref(false), optionsBusy = ref(false);
   const error = ref(''), formError = ref(''), notice = ref(''), statusError = ref('');
   const formOpen = ref(false), dialog = ref(null), usage = ref(null);
@@ -69,6 +73,10 @@ export default {
   function sliceTenant() {
    const query = appliedSearch.value.toLocaleLowerCase();
    const matched = tenantRows.value.filter(row => (!filter.value||effectiveStatus(row)===filter.value) &&
+    (!appliedAdv.value.name||String(row.displayName||'').toLocaleLowerCase().includes(appliedAdv.value.name.toLocaleLowerCase())) &&
+    (!appliedAdv.value.planId||row.planId===appliedAdv.value.planId) &&
+    (!appliedAdv.value.usage||(appliedAdv.value.usage==='over')===hasQuota(row)) &&
+    (!appliedAdv.value.removal||(appliedAdv.value.removal==='removing')===!!row.removalState) &&
     (!query||[row.displayName,row.planName,row.planCode].some(value=>String(value||'').toLocaleLowerCase().includes(query))));
    total.value = matched.length;
    page.value = Math.min(page.value,pagination.value);
@@ -85,6 +93,7 @@ export default {
     if (admin.value) {
      const params = new URLSearchParams({q:appliedSearch.value,status:filter.value,
       offset:String((page.value-1)*size.value),size:String(size.value)});
+     for (const [key,value] of Object.entries(appliedAdv.value)) if (value) params.set(key,value);
      const data = await request('/api/v1/admin/subscriptions?'+params,{signal:current.signal});
      if (current.signal.aborted) return;
      total.value = data.total;
@@ -103,7 +112,7 @@ export default {
    }
   }
   function browse(reset=false) {
-   if (reset) { appliedSearch.value=search.value.trim(); page.value=1; }
+   if (reset) { appliedSearch.value=search.value.trim(); appliedAdv.value={...adv.value}; page.value=1; }
    usage.value=null; selected.value=[];
    if (admin.value) load();
    else sliceTenant();
@@ -112,6 +121,7 @@ export default {
   onMounted(() => {
    if (!admin.value && !props.tenant && props.principal?.tenants?.length===1) emit('tenant',props.principal.tenants[0]);
    else load();
+   if (admin.value) request('/api/v1/admin/service-plans').then(list => { filterPlans.value=list; }).catch(() => {});
   });
   watch(() => props.tenant, () => {
    if (!admin.value) { page.value=1; rows.value=[]; tenantRows.value=[]; usage.value=null; load(); }
@@ -269,7 +279,7 @@ export default {
     });
     const created=name.value.trim();
     notice.value=t('Đã tạo thuê bao ','Created subscription ')+created;
-    formOpen.value=false; search.value=''; filter.value='';
+    formOpen.value=false; search.value=''; filter.value=''; adv.value=emptyFilters();
     await loadFirst();
     const row=rows.value.find(r=>r.displayName===created&&r.tenantId===target.value);
     if (customize.value&&row) await openDetail(row);
@@ -277,7 +287,8 @@ export default {
     if (!scope.signal.aborted) formError.value=explain(e,props.lang);
    } finally { saving.value=false; }
   }
-  async function loadFirst() { appliedSearch.value=search.value.trim(); page.value=1; await load(); }
+  async function loadFirst() { appliedSearch.value=search.value.trim(); appliedAdv.value={...adv.value}; page.value=1; await load(); }
+  function resetFilters() { search.value=''; filter.value=''; adv.value=emptyFilters(); browse(true); }
   const statusMenu = ref(false), statusResults = ref([]);
   function chooseStatus(next) {
    statusMenu.value=false;
@@ -323,7 +334,7 @@ export default {
   }
   function closeStatusDialog() { if (!saving.value) { dialog.value=null; statusResults.value=[]; } }
 
-  return {admin,rows,total,page,size,search,filter,pagination,listBusy,saving,optionsBusy,
+  return {admin,rows,total,page,size,search,filter,adv,advCount,filterPlans,resetFilters,pagination,listBusy,saving,optionsBusy,
    error,formError,notice,statusError,formOpen,dialog,usage,tenants,plans,target,planId,name,expiration,
    externalSource,externalId,method,customize,domainName,selected,detail,tab,sites,sitesBusy,sitesError,siteTools,pendingTabs,allSelected,selectedRows,toggleAll,openDetail,closeDetail,detailStatus,stateLabel,t,state,date,effectiveStatus,statuses,load,browse,move,openForm,create,chooseStatus,changeStatus,statusMenu,statusResults,closeStatusDialog,
    planOpen,planStep,planChoice,planBusy,planError,planResults,planList,newPlan,hasSelection,applicable,rowName,removalText,outcomeText,violationText,openPlanDialog,closePlanDialog,reviewPlan,applyPlan,
@@ -467,6 +478,17 @@ template:`<section class="customer-page subscriptions-page">
     <option value="">{{t('Tất cả','All')}}</option><option v-for="(labels,key) in statuses" :key="key" :value="key">{{t(...labels)}}</option>
    </select></label>
    <button type="submit" class="language" :disabled="listBusy">{{t('Tìm','Search')}}</button>
+   <button type="button" class="language" data-action="reset-filters" :disabled="listBusy" @click="resetFilters">{{t('Đặt lại','Reset')}}<span v-if="advCount"> ({{advCount}})</span></button>
+   <details class="advanced-filters" data-role="advanced-filters" :open="advCount>0">
+    <summary>{{t('Bộ lọc nâng cao','Advanced filters')}}</summary>
+    <label>{{t('Tên thuê bao','Subscription name')}}<input v-model="adv.name" type="search" maxlength="200"></label>
+    <label>{{t('Gói dịch vụ','Plan')}}<select v-model="adv.planId" :disabled="listBusy"><option value="">{{t('Tất cả','All')}}</option><option v-for="p in filterPlans" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option></select></label>
+    <label>{{t('Sử dụng tài nguyên','Resource usage')}}<select v-model="adv.usage" :disabled="listBusy"><option value="">{{t('Tất cả','All')}}</option><option value="within">{{t('Trong giới hạn','Within limits')}}</option><option value="over">{{t('Vượt định mức','Over limit')}}</option></select></label>
+    <label>{{t('Trạng thái thuê bao','Subscription state')}}<select v-model="adv.removal" :disabled="listBusy"><option value="">{{t('Tất cả','All')}}</option><option value="none">{{t('Bình thường','Normal')}}</option><option value="removing">{{t('Đang xóa','Being removed')}}</option></select></label>
+    <label v-if="admin">{{t('Nhà cung cấp (đại lý)','Provider (reseller)')}}<input v-model="adv.provider" type="search" maxlength="200"></label>
+    <label v-if="admin">{{t('Người đăng ký','Subscriber')}}<input v-model="adv.subscriber" type="search" maxlength="200"></label>
+    <button type="submit" class="language" :disabled="listBusy">{{t('Áp dụng bộ lọc','Apply filters')}}</button>
+   </details>
   </form>
   <p v-if="notice" class="notice" role="status">{{notice}}</p>
   <p v-if="error" role="alert">{{error}}</p>

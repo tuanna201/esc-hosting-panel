@@ -1623,18 +1623,21 @@ if (accountAuthentication)
         }
         catch(ArgumentException){return Results.BadRequest();}
     });
-    app.MapGet("/api/v1/admin/subscriptions", async (string? q, string? status, int? offset, int? size, HttpContext context, CancellationToken token) =>
+    app.MapGet("/api/v1/admin/subscriptions", async (string? q, string? status, string? name, Guid? planId, string? usage, string? removal, string? provider, string? subscriber, int? offset, int? size, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
         var search = q?.Trim() ?? "";
         var filter = status ?? "";
+        var extra = new AdminSubscriptionFilter(name?.Trim() ?? "", planId, usage ?? "", removal ?? "", provider?.Trim() ?? "", subscriber?.Trim() ?? "");
+        if (extra.Name.Length > 200 || extra.Provider.Length > 200 || extra.Subscriber.Length > 200 ||
+            extra.Usage is not ("" or "over" or "within") || extra.Removal is not ("" or "removing" or "none")) return Results.BadRequest();
         var skip = offset ?? 0;
         var take = size ?? 25;
         if (search.Length > 200 || filter is not ("" or "active" or "expired" or "suspended" or "cancelled") ||
             skip < 0 || take is < 1 or > 100) return Results.BadRequest();
         context.Response.Headers.CacheControl = "no-store";
-        var page = await servicePlans!.ListAdminSubscriptionsAsync(session.AccountId, session.SessionId, search, filter, skip, take, token);
+        var page = await servicePlans!.ListAdminSubscriptionsAsync(session.AccountId, session.SessionId, search, filter, skip, take, token, extra);
         return page is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(page);
     });
     app.MapPut("/api/v1/admin/subscriptions/{subscriptionId:guid}/status", async (Guid subscriptionId, SubscriptionStatusRequest request, HttpContext context, CancellationToken token) =>
