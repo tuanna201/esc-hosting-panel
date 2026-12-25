@@ -1326,6 +1326,57 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    // HTTPS redirect (one reserved rule in the web-rule pipeline). Enabling is OFF unless ESC_PANEL_HTTPS_REDIRECT=1 and the Agent has
+    // ESC_AGENT_HTTPS_REDIRECT=1. Disabling is always allowed. Enabling also needs an issued, unexpired certificate for the site.
+    var httpsRedirectEnabled = config["ESC_PANEL_HTTPS_REDIRECT"] == "1";
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/https-redirect", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var on = await siteServices!.GetHttpsRedirectAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return on is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(new { enabled = on, available = httpsRedirectEnabled });
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/https-redirect", async (string tenantId, Guid siteId, AutomaticSslRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        if (request.Enabled && !httpsRedirectEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            return await siteServices!.SetHttpsRedirectAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Enabled, token) switch
+            {
+                AccountStateResult.Success => Results.Ok(new { enabled = request.Enabled }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/ssl-overview", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var rows = await tenantAdmin!.ListSslOverviewAsync(session.AccountId, session.SessionId, token);
+        if (rows is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var now = DateTime.UtcNow;
+        var items = rows.Select(r =>
+        {
+            var status = SslHealth.Classify(r.NotAfterUtc, r.RenewBeforeDays, r.LastState, r.LastError, now);
+            return new { r.SiteId, r.TenantId, r.CustomerName, r.Hostname, r.ServerId, autoRenew = r.Mode == "automatic", r.RenewBeforeDays, r.NotAfterUtc,
+                daysLeft = SslHealth.DaysLeft(r.NotAfterUtc, now), status, r.LastError, r.HttpsRedirect };
+        }).OrderBy(i => SslHealth.Severity(i.status)).ThenBy(i => i.daysLeft ?? int.MaxValue).ThenBy(i => i.Hostname).ToList();
+        return Results.Ok(new { generatedUtc = now, items,
+            counts = items.GroupBy(i => i.status).ToDictionary(g => g.Key, g => g.Count()) });
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/runtimes", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
