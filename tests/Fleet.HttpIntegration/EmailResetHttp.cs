@@ -40,9 +40,9 @@ internal static class EmailResetHttp
             if (token is not null) request.Headers.Authorization = new("Bearer", token);
             return request;
         };
-        async Task<string> Login(string user, string pass, string? totp, bool expectPending)
+        async Task<string> Login(string user, string pass, Func<string?>? totp, bool expectPending)
         {
-            using var response = await Send(Post("/api/v1/auth/login", new { username = user, password = pass, totpCode = totp }));
+            using var response = await Send(() => Post("/api/v1/auth/login", new { username = user, password = pass, totpCode = totp?.Invoke() })());
             Check(response.IsSuccessStatusCode, "login failed " + response.StatusCode);
             using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             Check(json.RootElement.GetProperty("mustChangePassword").GetBoolean() == expectPending, "mustChangePassword flag wrong");
@@ -66,7 +66,7 @@ internal static class EmailResetHttp
         }
         Check(answers.Distinct().Count() == 1, "forgot-password answers differ");
 
-        var adminToken = await Login(adminName, password, Code(0), false);
+        var adminToken = await Login(adminName, password, () => Code(0), false);
         var userToken = await Login(userName, password, null, false);
         // Mail settings: administrators only, the stored password never comes back.
         using (var denied = await api.SendAsync(Post("/api/v1/admin/settings/email", null, userToken, HttpMethod.Get)())) Check(denied.StatusCode == HttpStatusCode.Forbidden, "customer read mail settings");
@@ -81,11 +81,11 @@ internal static class EmailResetHttp
             Check(bad.StatusCode == HttpStatusCode.BadRequest, "password over an unencrypted connection accepted");
 
         // Temporary password: wrong code refused, one valid code issues it.
-        async Task<HttpResponseMessage> Issue(string? token, string? code) => await Send(Post("/api/v1/admin/accounts/" + user.ToString("D") + "/temporary-password", new { totpCode = code, enableAccount = true }, token));
-        using (var wrong = await Issue(adminToken, "000000")) Check(wrong.StatusCode == HttpStatusCode.Forbidden, "temporary password issued without a valid code");
-        using (var byCustomer = await Issue(userToken, Code(1))) Check(byCustomer.StatusCode == HttpStatusCode.Forbidden || byCustomer.StatusCode == HttpStatusCode.Unauthorized, "customer issued a temporary password");
+        async Task<HttpResponseMessage> Issue(string? token, Func<string?> code) => await Send(() => Post("/api/v1/admin/accounts/" + user.ToString("D") + "/temporary-password", new { totpCode = code(), enableAccount = true }, token)());
+        using (var wrong = await Issue(adminToken, () => "000000")) Check(wrong.StatusCode == HttpStatusCode.Forbidden, "temporary password issued without a valid code");
+        using (var byCustomer = await Issue(userToken, () => Code(1))) Check(byCustomer.StatusCode == HttpStatusCode.Forbidden || byCustomer.StatusCode == HttpStatusCode.Unauthorized, "customer issued a temporary password");
         string temp;
-        using (var ok = await Issue(adminToken, Code(1)))
+        using (var ok = await Issue(adminToken, () => Code(1)))
         {
             Check(ok.IsSuccessStatusCode, "temporary password failed " + ok.StatusCode);
             using var json = JsonDocument.Parse(await ok.Content.ReadAsStringAsync());
