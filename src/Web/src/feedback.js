@@ -39,6 +39,8 @@ const messages={
  idempotency_conflict:['Yêu cầu trước có dữ liệu khác. Kiểm tra lịch sử trước khi tạo yêu cầu mới.','A previous request used different data. Check history first.'],
  restore_confirmation_required:['Cần xác nhận trước khi khôi phục.','Confirm the restore first.'],
  database_credential_key_missing:['Máy chủ chưa cấu hình khóa bảo vệ thông tin cơ sở dữ liệu. Liên hệ quản trị viên.','Ask your administrator to configure the database credential key.'],
+ ftp_account_conflict:['Không tạo được tài khoản FTP: tên đã tồn tại, vượt giới hạn gói, hoặc website đang có thao tác khác. Thử lại sau ít phút.','The FTP account could not be saved: the name is taken, the plan limit is reached, or the website has another operation running. Try again in a few minutes.'],
+ ftp_account_invalid:['Thông tin tài khoản FTP không hợp lệ. Kiểm tra tên người dùng và thư mục gốc.','Invalid FTP account data. Check the user name and the home directory.'],
  ftp_secret_key_missing:['Quản trị viên cần cấu hình khóa bảo vệ FTP.','Ask your administrator to configure the FTP key.'],
  ftp_port_unavailable:['Máy chủ đã hết cổng FTPS dành cho website mới. Chọn máy chủ khác hoặc liên hệ quản trị viên.','No FTPS port is available on this server. Choose another server or contact an administrator.'],
  server_in_use:['Chỉ xóa được server đang tắt, chưa kết nối Agent và chưa có tài nguyên.','Only a disabled, unenrolled server without resources can be deleted.'],

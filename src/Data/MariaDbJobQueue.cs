@@ -261,7 +261,7 @@ WHERE w.server_id=@server AND a.protocol='ftp' AND a.listen_port IS NOT NULL";
 VALUES (@id,@site,'ftp',@login,NULL,@port,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
             ftp.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("D"));
             ftp.Parameters.AddWithValue("@site", jobId.ToString("D"));
-            ftp.Parameters.AddWithValue("@login", "esc" + jobId.ToString("N")[..24]);
+            ftp.Parameters.AddWithValue("@login", Esc.Panel.Core.FtpAccountPolicy.DefaultLogin(jobId));
             ftp.Parameters.AddWithValue("@port", port);
             await ftp.ExecuteNonQueryAsync(token);
         }

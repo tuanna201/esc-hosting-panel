@@ -65,7 +65,7 @@ Requirements:
 - The Agent writes a managed `Match User` block, validates the full sshd
   configuration with `sshd -t`, then restarts sshd.
 - The public key file is administrator/SYSTEM controlled.
-- FTPS is separate from SFTP and requires its own one-time credential flow described below.
+- FTPS is separate from SFTP and requires its own one-time credential flow described below. Several FTPS accounts per website: see `docs/ftp-accounts.md`.
 
 QA must test account-name collision, disable/re-enable, invalid public keys,
 chroot escape attempts, sshd validation rollback, config restart failure and

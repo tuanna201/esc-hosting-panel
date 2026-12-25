@@ -333,6 +333,7 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  await BackupManagementIntegration.RunAsync(connectionString, conn);
  await SslOverviewIntegration.RunAsync(connectionString, conn);
  await SslUploadIntegration.RunAsync(connectionString, conn);
+ await FtpAccountsIntegration.RunAsync(connectionString, conn);
 }
 return 0;
 

@@ -56,6 +56,11 @@ ON DUPLICATE KEY UPDATE encrypted_secret=VALUES(encrypted_secret),key_version=VA
             upsert.Parameters.AddWithValue("@secret", encrypted);
             upsert.Parameters.AddWithValue("@version", protector.KeyVersion);
             await upsert.ExecuteNonQueryAsync(token);
+            await using var issued = conn.CreateCommand();
+            issued.Transaction = tx;
+            issued.CommandText = "UPDATE website_transfer_access SET password_pending=0,password_issued_utc=UTC_TIMESTAMP(6) WHERE access_id=@access";
+            issued.Parameters.AddWithValue("@access", accessId.ToString("D"));
+            await issued.ExecuteNonQueryAsync(token);
             await tx.CommitAsync(token);
             return true;
         }
