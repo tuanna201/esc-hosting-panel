@@ -47,7 +47,7 @@ async function run() {
     await form.getByLabel('Tên khách hàng').fill('Browser Customer Fixture');
     await form.getByLabel('Tên đăng nhập').fill(username);
     await form.getByRole('button', { name: 'Tạo mật khẩu' }).click();
-    const select = form.getByLabel('Gói dịch vụ');
+    const select = form.getByLabel('Gói dịch vụ', { exact: true });
     await select.getByRole('option', { name: 'Browser Hosting Fixture · ' + plan }).waitFor({ state: 'attached' });
     await select.selectOption({ label: 'Browser Hosting Fixture · ' + plan });
     await form.getByLabel('Tên miền đã đăng ký', { exact: false }).fill(domain);
@@ -115,9 +115,9 @@ async function run() {
     await subscriptions.getByRole('button', { name: '+ Thêm thuê bao' }).click();
     const subscriptionForm = subscriptions.locator('form').filter({ hasText: 'Thêm thuê bao của bạn' });
     await subscriptionForm.getByRole('button', { name: /Trang web trống/ }).click();
-    await subscriptionForm.getByLabel('Khách hàng').selectOption(username);
-    await subscriptionForm.getByLabel('Gói dịch vụ').selectOption({ label: 'Browser Hosting Fixture · ' + plan });
-    await subscriptionForm.getByLabel('Tên thuê bao').fill(subscriptionName);
+    await subscriptionForm.getByLabel('Khách hàng', { exact: true }).selectOption(username);
+    await subscriptionForm.getByLabel('Gói dịch vụ', { exact: true }).selectOption({ label: 'Browser Hosting Fixture · ' + plan });
+    await subscriptionForm.getByLabel('Tên thuê bao', { exact: true }).fill(subscriptionName);
     const [newSubscription] = await Promise.all([
       page.waitForResponse(r => r.request().method() === 'POST' &&
         new URL(r.url()).pathname === '/api/v1/admin/tenants/' + username + '/subscriptions'),
