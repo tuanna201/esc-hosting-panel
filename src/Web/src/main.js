@@ -9,6 +9,7 @@ const icons={home:House,processes:ListTree,alerts:Bell,websites:Monitor,domainLi
 import { computed, createApp, ref, watch } from 'vue';
 import './style.css';
 import './subscriptions.css';
+import './resellers.css';
 import './file-manager.css';
 import FileManager from './FileManager.js';
 import FleetPanel from './FleetPanel.js';
@@ -18,6 +19,7 @@ import CustomerOnboarding from './CustomerOnboarding.js';
 import CustomerWorkspace from './CustomerWorkspace.js';
 import AdminDomainList from './AdminDomainList.js';
 import SubscriptionsPage from './SubscriptionsPage.js';
+import ResellersPage from './ResellersPage.js';
 import { chooseServer, pageReads, visiblePages, helpText } from './panelNavigation.js';
 
 const messages = {
@@ -25,7 +27,7 @@ const messages = {
   en: { subtitle:'Alpha · Local use only', health:'API status', key:'Development key', metrics:'API host resources', load:'Read CPU, RAM, disks and services', memory:'Available / total RAM', disk:'Available / total disk', login:'Experimental sign in', username:'Username', password:'Password', signin:'Sign in', signout:'Sign out', session:'Current session', jobs:'Website jobs', tenant:'Tenant', server:'Server', platform:'Platform', name:'Site name', host:'Hostname', port:'Port', check:'Validate input', enqueue:'Queue job', refresh:'Load jobs', warning:'A queued job does not mean a website was created. IIS execution is not enabled.', failure:'Request failed', noJobs:'No jobs yet.',agentMetrics:'Agent resources',loadAgent:'Read agent resources',received:'Received at',expired:'Lease expired — review required' }
 };
 createApp({
- components: { ServicePlans, PasswordReset, SiteCards, UsagePanel, FleetPanel, WebsiteFirewallPanel, DashboardPanel, CustomerOnboarding, CustomerWorkspace, AdminDomainList, SubscriptionsPage, FileManager },
+ components: { ServicePlans, PasswordReset, SiteCards, UsagePanel, FleetPanel, WebsiteFirewallPanel, DashboardPanel, CustomerOnboarding, CustomerWorkspace, AdminDomainList, SubscriptionsPage, ResellersPage, FileManager },
  setup() {
   const browserMinutes=ref(0),remember=ref(false),rememberedUntil=ref(null);
   const lang=ref('vi'), status=ref('…'), devKey=ref(''), metrics=ref(null), services=ref([]), metricsError=ref('');
@@ -68,15 +70,6 @@ createApp({
   const customers=ref([]), customerBusy=ref(false), customerError=ref(''), customerSearch=ref(''), customerFormOpen=ref(false), activeCustomer=ref(null);
   const customerDomainDraft=ref(null);
   const filteredCustomers=computed(()=>{const q=customerSearch.value.trim().toLocaleLowerCase();return customers.value.filter(c=>!q||[c.customerName,c.username,c.tenantId,c.subscriptionNames,c.hostnames,c.serverIds].some(v=>String(v||'').toLocaleLowerCase().includes(q)));});
-  const resellerSearch=ref(''), resellerFormOpen=ref(false);
-  const resellerUsername=ref(''), resellerPassword=ref('');
-  const resellerList=computed(()=>{
-   const query=resellerSearch.value.trim().toLowerCase();
-   return adminAccounts.value.filter(account=>account.role==='Reseller'&&account.username.toLowerCase().includes(query));
-  });
-  watch(token,()=>{
-   resellerSearch.value='';resellerFormOpen.value=false;resellerUsername.value='';resellerPassword.value='';
-  },{flush:'sync'});
   const roles=['Admin','Reseller','Customer'];
   const agentStatusLabels={vi:{online:'Trực tuyến',offline:'Mất kết nối',neverSeen:'Chưa kết nối',unenrolled:'Chưa đăng ký',disabled:'Vô hiệu hóa'},en:{online:'Online',offline:'Offline',neverSeen:'Never seen',unenrolled:'Unenrolled',disabled:'Disabled'}};
   const page=ref('account'), menuOpen=ref(false);
@@ -258,26 +251,13 @@ createApp({
   function createAccount() {
    return adminRequest('','POST',{username:newUsername.value,password:newPassword.value,role:newRole.value});
   }
-  async function createReseller(){
-   const created=await adminRequest('','POST',{username:resellerUsername.value,password:resellerPassword.value,role:'Reseller'});
-   resellerPassword.value='';
-   if(created){resellerUsername.value='';resellerFormOpen.value=false;resellerSearch.value='';}
-  }
-  function manageReseller(account){
+  function assignResellerAccess(accountId){
    selectedTenant.value='';
    tenantMembers.value=[];
-   selectedMember.value=account.accountId;
+   selectedMember.value=accountId;
    navigate('tenants');
+   adminRequest();tenantRequest('list');
   }
-  function convertReseller(account){
-   if(!window.confirm(lang.value==='vi'
-    ?'Chuyển đại lý thành khách hàng? Các phiên đăng nhập sẽ bị thu hồi và phân quyền hiện tại sẽ bị xóa.'
-    :'Convert this reseller to a customer? Current sessions and tenant assignments will be revoked.'))return;
-   return adminRequest('/'+encodeURIComponent(account.accountId)+'/role','PUT',{role:'Customer'});
-  }
-  watch([page,token],([currentPage,currentToken])=>{
-   if(currentPage==='resellers'&&currentToken)adminRequest();
-  },{flush:'post'});
   function changeRole(account) {
    if(!window.confirm(lang.value==='vi'?'Đổi vai trò sẽ thu hồi phiên và xóa phân quyền tenant cũ. Tiếp tục?':'Changing role revokes sessions and clears tenant assignments. Continue?')) return;
    return adminRequest('/'+encodeURIComponent(account.accountId)+'/role','PUT',{role:selectedRoles.value[account.accountId]});
@@ -1008,7 +988,7 @@ createApp({
 
    openSite(tool,id);
   }
-  return {resetting,resetDone,usageAmount,browserMinutes,remember,rememberedUntil,receipt,stateLabel,explain,listing,fileNotice,readPath,siteAction,openSite,icons,Bell,Search,ChevronDown,folded,version,signInOnly,mfaRequired,useMfa,navSearch,navigationMatches,helpText,websiteFirewallEnabled,firewallServer,retentionSite,retentionView,retentionPreflight,retentionBusy,retentionError,retentionRequest,githubSite,githubView,githubBusy,githubError,githubOwner,githubRepo,githubBranch,githubEnabled,githubRotateTrigger,githubTriggerToken,githubCommit,githubRequest,migrations,migrationBusy,migrationError,migrationSourceTenant,migrationSourceSite,migrationSourceBackup,migrationSourceWebsites,migrationSourceBackups,migrationTargetTenant,migrationTargetSubscription,migrationTargetServer,migrationTargetSubscriptions,migrationTargetServers,migrationSiteName,migrationHostname,migrationPort,migrationLoadSource,migrationLoadTarget,migrationRequest,partnerClients,partnerBusy,partnerError,partnerTenant,partnerName,partnerRead,partnerWrite,partnerSecret,partnerClientRequest,memberMappings,memberMappingBusy,memberMappingError,memberProductId,memberPlanId,memberMappingEnabled,memberMappingRequest,servicePlans,planBusy,planError,planRequest,subscriptions,selectedSubscription,backupSite,backupList,backupItems,backupBusy,backupError,backupScope,backupRetentionDays,backupSelected,restoreConfirm,backupExports,backupScheduleEnabled,backupScheduleScope,backupCadence,backupDayOfWeek,backupTimeUtc,backupScheduleRetention,backupNextRunUtc,backupRequest,loadBackupItems,restoreBackup,backupScheduleRequest,backupExportRequest,loadBackupExports,downloadBackupExport,backupStorageServer,backupStorageBusy,backupStorageError,backupStorageProvider,backupStorageEndpoint,backupStorageRegion,backupStorageBucket,backupStoragePrefix,backupStorageEnabled,backupStorageAdmin,databaseSite,databaseList,databaseEngines,databaseBusy,databaseError,databaseEngine,databaseQuotaMb,databaseCredential,databaseRequest,revealDatabaseCredential,databaseServer,serverDatabaseEngines,databaseAdminBusy,databaseAdminError,newDatabaseEngine,newDatabaseVersion,databaseEngineAdmin,deleteDatabaseEngine,serviceSite,fileOps,fileBusy,fileError,fileResultText,loadFileOps,queueFileOp,loadFileResult,transferAccess,transferBusy,transferError,transferProtocol,transferLogin,transferKey,transferPort,transferEnabled,transferCredential,transferRequest,activateFtp,revealFtpCredential,httpRules,ruleBusy,ruleError,ruleKind,ruleSource,ruleTarget,ruleStatus,ruleRequest,scheduledTasks,taskBusy,taskError,taskName,taskActionKind,taskActionValue,taskScheduleKind,taskScheduleValue,taskEnabled,taskRequest,ensureServiceWebsites,sslSite,sslView,sslBusy,sslError,sslSettings,runtimeServer,serverRuntimes,runtimeBusy,runtimeError,newRuntimeKind,newRuntimeVersion,runtimeAdmin,settingsSite,runtimeOptions,settingsBusy,settingsError,documentRoot,runtimeKind,runtimeVersion,cpuLimitPercent,privateMemoryMb,hostingSettings,resetSettings,operationSite,operations,operationBusy,operationError,websiteOperation,resetOperations,domainSite,domains,domainHost,domainKind,domainBusy,domainError,domainRequest,resetDomains,websiteCatalog,websiteServers,websiteBusy,websiteError,loadWebsites,auditEvents,auditAction,auditOutcome,auditBusy,auditError,loadAudit,recoveryBusy,recoveryResult,recoveryError,recoverExpiredJobs,agentStatusLabels,certificateServer,certificateBase64,page,menuOpen,navGroups,navigate,adminServers,assignedServers,serverBusy,serverError,newServerId,serverTenant,selectedServer,serverRequest,adminTenants,tenantMembers,tenantBusy,tenantError,newTenantId,newTenantName,selectedTenant,selectedMember,tenantRequest,changeMembership,adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,resellerSearch,resellerFormOpen,resellerUsername,resellerPassword,resellerList,createReseller,manageReseller,convertReseller,customers,customerBusy,customerError,customerSearch,customerFormOpen,customerDomainDraft,filteredCustomers,loadCustomers,openCustomer,activeCustomer,closeCustomer,manageCustomerSite,manageCustomerAccess,manageSubscription,openDomainManagement,startCustomerFromDomains,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
+  return {resetting,resetDone,usageAmount,browserMinutes,remember,rememberedUntil,receipt,stateLabel,explain,listing,fileNotice,readPath,siteAction,openSite,icons,Bell,Search,ChevronDown,folded,version,signInOnly,mfaRequired,useMfa,navSearch,navigationMatches,helpText,websiteFirewallEnabled,firewallServer,retentionSite,retentionView,retentionPreflight,retentionBusy,retentionError,retentionRequest,githubSite,githubView,githubBusy,githubError,githubOwner,githubRepo,githubBranch,githubEnabled,githubRotateTrigger,githubTriggerToken,githubCommit,githubRequest,migrations,migrationBusy,migrationError,migrationSourceTenant,migrationSourceSite,migrationSourceBackup,migrationSourceWebsites,migrationSourceBackups,migrationTargetTenant,migrationTargetSubscription,migrationTargetServer,migrationTargetSubscriptions,migrationTargetServers,migrationSiteName,migrationHostname,migrationPort,migrationLoadSource,migrationLoadTarget,migrationRequest,partnerClients,partnerBusy,partnerError,partnerTenant,partnerName,partnerRead,partnerWrite,partnerSecret,partnerClientRequest,memberMappings,memberMappingBusy,memberMappingError,memberProductId,memberPlanId,memberMappingEnabled,memberMappingRequest,servicePlans,planBusy,planError,planRequest,subscriptions,selectedSubscription,backupSite,backupList,backupItems,backupBusy,backupError,backupScope,backupRetentionDays,backupSelected,restoreConfirm,backupExports,backupScheduleEnabled,backupScheduleScope,backupCadence,backupDayOfWeek,backupTimeUtc,backupScheduleRetention,backupNextRunUtc,backupRequest,loadBackupItems,restoreBackup,backupScheduleRequest,backupExportRequest,loadBackupExports,downloadBackupExport,backupStorageServer,backupStorageBusy,backupStorageError,backupStorageProvider,backupStorageEndpoint,backupStorageRegion,backupStorageBucket,backupStoragePrefix,backupStorageEnabled,backupStorageAdmin,databaseSite,databaseList,databaseEngines,databaseBusy,databaseError,databaseEngine,databaseQuotaMb,databaseCredential,databaseRequest,revealDatabaseCredential,databaseServer,serverDatabaseEngines,databaseAdminBusy,databaseAdminError,newDatabaseEngine,newDatabaseVersion,databaseEngineAdmin,deleteDatabaseEngine,serviceSite,fileOps,fileBusy,fileError,fileResultText,loadFileOps,queueFileOp,loadFileResult,transferAccess,transferBusy,transferError,transferProtocol,transferLogin,transferKey,transferPort,transferEnabled,transferCredential,transferRequest,activateFtp,revealFtpCredential,httpRules,ruleBusy,ruleError,ruleKind,ruleSource,ruleTarget,ruleStatus,ruleRequest,scheduledTasks,taskBusy,taskError,taskName,taskActionKind,taskActionValue,taskScheduleKind,taskScheduleValue,taskEnabled,taskRequest,ensureServiceWebsites,sslSite,sslView,sslBusy,sslError,sslSettings,runtimeServer,serverRuntimes,runtimeBusy,runtimeError,newRuntimeKind,newRuntimeVersion,runtimeAdmin,settingsSite,runtimeOptions,settingsBusy,settingsError,documentRoot,runtimeKind,runtimeVersion,cpuLimitPercent,privateMemoryMb,hostingSettings,resetSettings,operationSite,operations,operationBusy,operationError,websiteOperation,resetOperations,domainSite,domains,domainHost,domainKind,domainBusy,domainError,domainRequest,resetDomains,websiteCatalog,websiteServers,websiteBusy,websiteError,loadWebsites,auditEvents,auditAction,auditOutcome,auditBusy,auditError,loadAudit,recoveryBusy,recoveryResult,recoveryError,recoverExpiredJobs,agentStatusLabels,certificateServer,certificateBase64,page,menuOpen,navGroups,navigate,adminServers,assignedServers,serverBusy,serverError,newServerId,serverTenant,selectedServer,serverRequest,adminTenants,tenantMembers,tenantBusy,tenantError,newTenantId,newTenantName,selectedTenant,selectedMember,tenantRequest,changeMembership,adminAccounts,adminBusy,adminError,newUsername,newPassword,newRole,selectedRoles,roles,adminRequest,createAccount,changeRole,toggleAccount,assignResellerAccess,customers,customerBusy,customerError,customerSearch,customerFormOpen,customerDomainDraft,filteredCustomers,loadCustomers,openCustomer,activeCustomer,closeCustomer,manageCustomerSite,manageCustomerAccess,manageSubscription,openDomainManagement,startCustomerFromDomains,lang,status,devKey,metrics,services,metricsError,username,password,token,principal,authError,signingIn,tenant,server,platform,name,hostname,port,jobs,result,messages,gib,loadMetrics,signIn,signOut,recoveryCode,recoveryMode,recoveryCodes,totpCode,mfaPassword,mfaCode,mfaSecret,mfaBusy,mfaNotice,configureMfa,activeSessions,loadSessions,revokeSession,validate,loadJobs,enqueue,loadServerMetrics,serverMetrics};
  },
  template:`<main class="panel-shell"><aside class="panel-sidebar" :class="{open:menuOpen}"><div class="brand"><span class="brand-mark" aria-hidden="true">ESC</span><div><strong>Hosting Panel</strong><small>Windows Edition</small></div></div>
  <nav aria-label="Main navigation"><div v-for="group in navGroups" :key="group.en" class="nav-group"><template v-if="(principal && !signInOnly && group.items.some(i=>!i.admin||principal.role==='Admin')) || group.en==='Personal'"><div v-if="group.en!=='Overview'" class="nav-label" role="button" tabindex="0" :aria-expanded="!folded[group.en]" @click="folded[group.en]=!folded[group.en]" @keydown.enter.prevent="$event.target.click()" @keydown.space.prevent="$event.target.click()">{{group[lang]}}<component :is="ChevronDown" :size="15"/></div><div v-show="!folded[group.en]"><template v-for="item in group.items" :key="item.id"><button v-if="(!item.admin || principal?.role==='Admin') && (principal || item.id==='account')" type="button" :class="{active:page===item.id}" :aria-current="page===item.id?'page':undefined" @click="navigate(item.id)"><component :is="icons[item.id]" class="nav-icon" :size="18" aria-hidden="true"/>{{item[lang]}}<small v-if="item.planned" class="planned-tag">{{lang==='vi'?'Sắp có':'Planned'}}</small></button></template></div></template></div></nav><div class="sidebar-foot">ESC · V.1.1</div></aside>
@@ -1046,49 +1026,7 @@ createApp({
  <form @submit.prevent="createAccount"><div class="fields"><label>{{messages[lang].username}}<input v-model="newUsername" autocomplete="off" minlength="3" maxlength="64" pattern="[a-z0-9._-]+" required></label><label>{{messages[lang].password}}<input type="password" v-model="newPassword" autocomplete="new-password" minlength="12" maxlength="1024" required></label><label>{{lang==='vi'?'Vai trò':'Role'}}<select v-model="newRole"><option v-for="role in roles" :key="role">{{role}}</option></select></label></div><button :disabled="adminBusy">{{lang==='vi'?'Tạo tài khoản':'Create account'}}</button></form>
  <button type="button" :disabled="adminBusy" @click="adminRequest()">{{lang==='vi'?'Tải danh sách tài khoản':'Load accounts'}}</button><p v-if="adminError" role="alert">{{adminError}}</p>
  <ul><li v-for="a in adminAccounts" :key="a.accountId"><strong>{{a.username}}</strong> · {{a.role}} · {{a.enabled?(lang==='vi'?'Hoạt động':'Enabled'):(lang==='vi'?'Đã khóa':'Disabled')}} <select v-model="selectedRoles[a.accountId]" :disabled="adminBusy || a.accountId===principal.id" :aria-label="lang==='vi'?'Vai trò':'Role'"><option v-for="role in roles" :key="role">{{role}}</option></select><button type="button" :disabled="adminBusy || a.accountId===principal.id || selectedRoles[a.accountId]===a.role" @click="changeRole(a)">{{lang==='vi'?'Đổi vai trò':'Change role'}}</button><button type="button" :disabled="adminBusy || a.accountId===principal.id" @click="toggleAccount(a)">{{a.enabled?(lang==='vi'?'Khóa':'Disable'):(lang==='vi'?'Mở khóa':'Enable')}}</button></li></ul></details></section>
- <section v-if="page==='resellers' && principal?.role==='Admin'" class="customer-page">
-  <div class="customer-heading">
-   <div><h2>{{lang==='vi'?'Đại lý':'Resellers'}}</h2><p>{{lang==='vi'?'Quản lý tài khoản đại lý và cấp quyền theo khách hàng.':'Manage reseller accounts and grant access to customer tenants.'}}</p></div>
-   <div class="actions">
-    <button type="button" :disabled="adminBusy" @click="resellerFormOpen=!resellerFormOpen;resellerPassword=''">{{resellerFormOpen?(lang==='vi'?'Đóng biểu mẫu':'Close form'):(lang==='vi'?'+ Thêm đại lý':'+ Add reseller')}}</button>
-    <button type="button" class="language" :disabled="adminBusy" @click="adminRequest()">{{lang==='vi'?'Làm mới':'Refresh'}}</button>
-   </div>
-  </div>
-  <form v-if="resellerFormOpen" class="onboarding-step" @submit.prevent="createReseller">
-   <fieldset :disabled="adminBusy">
-    <legend>{{lang==='vi'?'Tài khoản đại lý mới':'New reseller account'}}</legend>
-    <div class="fields">
-     <label>{{lang==='vi'?'Tên đăng nhập':'Username'}}<input v-model.trim="resellerUsername" required minlength="3" maxlength="64" pattern="[a-z0-9._\\-]+" autocomplete="off"></label>
-     <label>{{lang==='vi'?'Mật khẩu':'Password'}}<input v-model="resellerPassword" type="password" required minlength="12" maxlength="1024" autocomplete="new-password"></label>
-    </div>
-    <button>{{lang==='vi'?'Tạo đại lý':'Create reseller'}}</button>
-   </fieldset>
-  </form>
-  <div class="customer-list-toolbar">
-   <label>{{lang==='vi'?'Tìm đại lý':'Search resellers'}}<input v-model.trim="resellerSearch" type="search"></label>
-   <span>{{resellerList.length}} {{lang==='vi'?'đại lý':'resellers'}}</span>
-  </div>
-  <p v-if="adminError" role="alert">{{adminError}}</p>
-  <p v-if="adminBusy" role="status">{{lang==='vi'?'Đang xử lý…':'Working…'}}</p>
-  <div v-if="resellerList.length" class="table-wrap customer-table">
-   <table><thead><tr>
-    <th>{{lang==='vi'?'Tên đại lý':'Reseller'}}</th><th>{{lang==='vi'?'Ngày tạo':'Created'}}</th>
-    <th>{{lang==='vi'?'Trạng thái':'Status'}}</th><th>{{lang==='vi'?'Thao tác':'Actions'}}</th>
-   </tr></thead><tbody>
-    <tr v-for="account in resellerList" :key="account.accountId">
-     <td><strong>{{account.username}}</strong></td>
-     <td>{{new Date(account.createdUtc).toLocaleDateString(lang==='vi'?'vi-VN':'en-US')}}</td>
-     <td><span class="status" :class="account.enabled?'status-ok':'status-offline'"><span class="status-dot" aria-hidden="true"></span>{{account.enabled?(lang==='vi'?'Hoạt động':'Active'):(lang==='vi'?'Đã khóa':'Disabled')}}</span></td>
-     <td><div class="actions">
-      <button type="button" class="language" :disabled="adminBusy" @click="manageReseller(account)">{{lang==='vi'?'Cấp quyền khách hàng':'Assign customer access'}}</button>
-      <button type="button" class="language" :disabled="adminBusy" @click="toggleAccount(account)">{{account.enabled?(lang==='vi'?'Khóa':'Disable'):(lang==='vi'?'Mở khóa':'Enable')}}</button>
-      <button type="button" class="language" :disabled="adminBusy" @click="convertReseller(account)">{{lang==='vi'?'Chuyển thành khách hàng':'Convert to customer'}}</button>
-     </div></td>
-    </tr>
-   </tbody></table>
-  </div>
-  <p v-else-if="!adminBusy&&!adminError">{{lang==='vi'?'Chưa có đại lý phù hợp.':'No matching resellers.'}}</p>
- </section>
+ <ResellersPage v-if="page==='resellers' && principal?.role==='Admin'" :key="token" :token="token" :lang="lang" :principal="principal" @assign-access="assignResellerAccess"/>
  <section v-if="page==='tenants' && principal?.role==='Admin'"><h2>{{lang==='vi'?'Quản lý Tenant':'Tenant management'}}</h2>
  <form @submit.prevent="tenantRequest('create')"><div class="fields"><label>{{lang==='vi'?'Mã Tenant':'Tenant ID'}}<input v-model="newTenantId" maxlength="128" required></label><label>{{lang==='vi'?'Tên hiển thị':'Display name'}}<input v-model="newTenantName" maxlength="200" required></label></div><button :disabled="tenantBusy">{{lang==='vi'?'Tạo Tenant':'Create tenant'}}</button></form>
  <button type="button" :disabled="tenantBusy" @click="tenantRequest('list')">{{lang==='vi'?'Tải danh sách Tenant':'Load tenants'}}</button>

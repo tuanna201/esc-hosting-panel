@@ -6,6 +6,11 @@ public sealed record TenantSummary(string TenantId, string DisplayName, DateTime
 public sealed record TenantMembership(Guid AccountId, string Username, string Role);
 public sealed record AdminCustomerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, string? TenantId, string? CustomerName, string? SubscriptionNames, string? Hostnames, int WebsiteCount, string? ServerIds);
 
+public sealed record AdminResellerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, int CustomerCount, int SubscriptionCount, int WebsiteCount);
+public sealed record AdminResellerCustomer(string TenantId, string DisplayName, DateTime CreatedUtc, int SubscriptionCount, int WebsiteCount);
+public sealed record AdminResellerSubscription(string TenantId, string CustomerName, string DisplayName, string Status, DateTime? EndsUtc);
+public sealed record AdminResellerDomain(string TenantId, string CustomerName, string Hostname, string Kind);
+public sealed record AdminResellerDetail(AdminResellerSummary Reseller, IReadOnlyList<AdminResellerCustomer> Customers, IReadOnlyList<AdminResellerSubscription> Subscriptions, IReadOnlyList<AdminResellerDomain> Domains);
 public sealed record AdminDomainRow(Guid DomainId, Guid SiteId, string Hostname, string Kind, string TenantId,
     string CustomerName, string ServerId, string JobState, bool Removed, ulong? DiskBytes, ulong? BandwidthBytes);
 public sealed record AdminDomainPage(IReadOnlyList<AdminDomainRow> Items, long Total);
@@ -115,6 +120,106 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         await tx.CommitAsync(token);
         return result;
     }
+
+    // Read-only reseller views. A reseller's "customers" are the tenants assigned to the
+    // reseller account through account_tenants; no ownership or permission is changed here.
+    public async Task<IReadOnlyList<AdminResellerSummary>?> ListResellersAsync(Guid actorId, Guid sessionId, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = ResellerSummarySql + " GROUP BY a.account_id,a.username,a.enabled,a.created_utc ORDER BY a.username LIMIT 500";
+        var result = new List<AdminResellerSummary>();
+        await using (var rows = await cmd.ExecuteReaderAsync(token))
+            while (await rows.ReadAsync(token)) result.Add(ReadResellerSummary(rows));
+        await tx.CommitAsync(token);
+        return result;
+    }
+
+    public async Task<(bool Authorized, AdminResellerDetail? Detail)> GetResellerAsync(Guid actorId, Guid sessionId, Guid resellerId, CancellationToken token = default)
+    {
+        if (resellerId == Guid.Empty) throw new ArgumentException("Invalid reseller.");
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return (false, null);
+        AdminResellerSummary? summary = null;
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = ResellerSummarySql + " AND a.account_id=@id GROUP BY a.account_id,a.username,a.enabled,a.created_utc";
+            cmd.Parameters.AddWithValue("@id", resellerId.ToString("D"));
+            await using var rows = await cmd.ExecuteReaderAsync(token);
+            if (await rows.ReadAsync(token)) summary = ReadResellerSummary(rows);
+        }
+        if (summary is null) { await tx.CommitAsync(token); return (true, null); }
+        var customers = new List<AdminResellerCustomer>();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                SELECT t.tenant_id,t.display_name,t.created_utc,
+                       (SELECT COUNT(*) FROM hosting_subscriptions hs WHERE hs.tenant_id=t.tenant_id),
+                       (SELECT COUNT(*) FROM hosting_websites w WHERE w.tenant_id=t.tenant_id)
+                FROM account_tenants m JOIN panel_tenants t ON t.tenant_id=m.tenant_id
+                WHERE m.account_id=@id ORDER BY t.display_name,t.tenant_id LIMIT 500
+                """;
+            cmd.Parameters.AddWithValue("@id", resellerId.ToString("D"));
+            await using var rows = await cmd.ExecuteReaderAsync(token);
+            while (await rows.ReadAsync(token))
+                customers.Add(new(rows.GetString(0), rows.GetString(1), DateTime.SpecifyKind(rows.GetDateTime(2), DateTimeKind.Utc), checked((int)rows.GetInt64(3)), checked((int)rows.GetInt64(4))));
+        }
+        var subscriptions = new List<AdminResellerSubscription>();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                SELECT hs.tenant_id,t.display_name,hs.display_name,hs.status,hs.ends_utc
+                FROM account_tenants m JOIN panel_tenants t ON t.tenant_id=m.tenant_id
+                JOIN hosting_subscriptions hs ON hs.tenant_id=t.tenant_id
+                WHERE m.account_id=@id ORDER BY t.display_name,hs.display_name LIMIT 1000
+                """;
+            cmd.Parameters.AddWithValue("@id", resellerId.ToString("D"));
+            await using var rows = await cmd.ExecuteReaderAsync(token);
+            while (await rows.ReadAsync(token))
+                subscriptions.Add(new(rows.GetString(0), rows.GetString(1), rows.GetString(2), rows.GetString(3), rows.IsDBNull(4) ? null : DateTime.SpecifyKind(rows.GetDateTime(4), DateTimeKind.Utc)));
+        }
+        var domains = new List<AdminResellerDomain>();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                SELECT w.tenant_id,t.display_name,d.hostname,d.domain_kind
+                FROM account_tenants m JOIN panel_tenants t ON t.tenant_id=m.tenant_id
+                JOIN hosting_websites w ON w.tenant_id=t.tenant_id
+                JOIN hosting_domains d ON d.site_id=w.site_id
+                WHERE m.account_id=@id ORDER BY d.hostname LIMIT 2000
+                """;
+            cmd.Parameters.AddWithValue("@id", resellerId.ToString("D"));
+            await using var rows = await cmd.ExecuteReaderAsync(token);
+            while (await rows.ReadAsync(token)) domains.Add(new(rows.GetString(0), rows.GetString(1), rows.GetString(2), rows.GetString(3)));
+        }
+        await tx.CommitAsync(token);
+        return (true, new(summary, customers, subscriptions, domains));
+    }
+
+    private const string ResellerSummarySql = """
+        SELECT a.account_id,a.username,a.enabled,a.created_utc,
+               COUNT(DISTINCT m.tenant_id),COUNT(DISTINCT hs.subscription_id),COUNT(DISTINCT w.site_id)
+        FROM panel_accounts a
+        LEFT JOIN account_tenants m ON m.account_id=a.account_id
+        LEFT JOIN hosting_subscriptions hs ON hs.tenant_id=m.tenant_id
+        LEFT JOIN hosting_websites w ON w.tenant_id=m.tenant_id
+        WHERE a.role_name='Reseller'
+        """;
+
+    private static AdminResellerSummary ReadResellerSummary(System.Data.Common.DbDataReader rows) => new(
+        Guid.Parse(rows.GetString(0)), rows.GetString(1), rows.GetBoolean(2),
+        DateTime.SpecifyKind(rows.GetDateTime(3), DateTimeKind.Utc),
+        checked((int)rows.GetInt64(4)), checked((int)rows.GetInt64(5)), checked((int)rows.GetInt64(6)));
 
     public async Task<AccountStateResult> CreateAsync(Guid actorId, Guid sessionId, string? tenantId, string? displayName, CancellationToken token = default)
     {

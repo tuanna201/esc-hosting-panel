@@ -1,0 +1,40 @@
+/* Plesk-style reseller pages. Class names match the shared Plesk-style customer list
+   (crumb, plesk-toolbar, plesk-listbar, linklike, plesk-state, plesk-link) but are scoped
+   here so they do not depend on the order in which the other UI branches merge. */
+.resellers-page .crumb { margin:0 0 4px; color:#1565c0; font-size:14px; }
+.resellers-page .plesk-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:14px 0; }
+.resellers-page .plesk-toolbar button { min-height:38px; border-radius:2px; box-shadow:0 2px 0 #d3d9e0; }
+.resellers-page .plesk-search { margin:0 0 0 auto; width:min(320px,100%); }
+.resellers-page .plesk-listbar { display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px 24px; margin:8px 0; color:var(--muted); font-size:14px; }
+.resellers-page .linklike { min-height:0; padding:0 4px; border:0; background:transparent; color:#1565c0; font:inherit; box-shadow:none; cursor:pointer; }
+.resellers-page .linklike[aria-current] { color:inherit; font-weight:700; cursor:default; }
+.resellers-page .linklike:disabled { color:var(--muted); cursor:not-allowed; }
+.resellers-page .customer-table th.chk, .resellers-page .customer-table td.chk { width:34px; }
+.resellers-page .customer-table input[type=checkbox] { width:18px; min-height:0; margin:0; }
+.resellers-page .customer-table table { min-width:720px; }
+.resellers-page .plesk-state { display:inline-grid; place-items:center; width:18px; height:18px; margin-right:6px; border-radius:50%; color:#fff; font-size:11px; }
+.resellers-page .plesk-state.on { background:#3cae4c; } .resellers-page .plesk-state.off { background:#d9822b; }
+.resellers-page .plesk-link { color:#1565c0; text-decoration:none; } .resellers-page .plesk-link:hover { text-decoration:underline; }
+.resellers-page .plesk-link.disabled { color:var(--muted); cursor:not-allowed; }
+.resellers-page .menu-wrap { position:relative; display:inline-block; }
+.resellers-page .plesk-menu { position:absolute; z-index:5; top:100%; left:0; min-width:180px; margin:2px 0 0; padding:4px 0; list-style:none; background:#fff; border:1px solid var(--border); box-shadow:0 4px 14px #0003; }
+.resellers-page .plesk-menu button { display:block; width:100%; text-align:left; border:0; background:transparent; box-shadow:none; }
+.resellers-page .plesk-menu button:hover:not(:disabled) { background:#eef3f8; }
+.resellers-page .plesk-tabs { display:flex; gap:20px; margin:12px 0; border-bottom:2px solid var(--border); }
+.resellers-page .plesk-tabs button { min-height:0; padding:6px 2px; border:0; border-bottom:2px solid transparent; margin-bottom:-2px; background:transparent; box-shadow:none; color:inherit; font-size:16px; }
+.resellers-page .plesk-tabs button.active { border-bottom-color:#1c1c1c; font-weight:600; }
+.resellers-page .reseller-detail { display:grid; grid-template-columns:minmax(0,1fr) minmax(240px,320px); gap:24px; align-items:start; }
+.resellers-page .reseller-main { min-width:0; }
+.resellers-page .plesk-panel { margin-bottom:16px; border:1px solid var(--border); border-radius:4px; background:#fff; }
+.resellers-page .plesk-panel h3 { margin:0; padding:10px 14px; background:#f1f3f5; font-weight:500; }
+.resellers-page .plesk-panel dl { margin:0; padding:10px 14px; }
+.resellers-page .plesk-panel dt { margin-top:8px; color:var(--muted); }
+.resellers-page .plesk-panel dd { margin:0; word-break:break-word; }
+.resellers-page .plesk-panel > button { margin:0 14px 12px; }
+.resellers-page .plesk-form fieldset { margin:0 0 18px; padding:0; border:0; min-width:0; }
+.resellers-page .plesk-form legend { font-weight:600; margin-bottom:8px; }
+.resellers-page .plesk-form label { display:block; max-width:480px; margin-bottom:10px; }
+.resellers-page .plesk-form label.check { display:flex; gap:8px; align-items:center; }
+.resellers-page .plesk-locked { opacity:.6; }
+.resellers-page .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+@media (max-width:860px) { .resellers-page .reseller-detail { grid-template-columns:1fr; } .resellers-page .plesk-search { margin-left:0; } }
