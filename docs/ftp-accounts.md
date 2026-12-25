@@ -11,7 +11,7 @@ Menu *Tên miền → FTP* (khách hàng: *FTP / SFTP*) hiển thị như trang 
 - Thao tác hàng loạt và từng dòng: Xóa, Kích hoạt, Tạm ngừng, Đổi mật khẩu — đều có hộp xác nhận.
 - Mật khẩu: **do Agent tự sinh (40 ký tự) và chỉ hiển thị một lần** (ẩn/hiện, sao chép, thang độ mạnh). Panel không nhận, không lưu, không ghi log mật khẩu do người dùng nhập; đây là chính sách bảo mật có từ trước (đồng bộ với mật khẩu CSDL) và được giữ nguyên.
 
-## Mô hình dữ liệu (migration 057)
+## Mô hình dữ liệu (migration 060)
 `website_transfer_access` nay cho phép nhiều dòng `ftp` mỗi website (mọi tài khoản chung một cổng FTPS của website). SFTP vẫn một hồ sơ mỗi website (khóa duy nhất sinh tự động). Cột mới: `home_dir`, `permission`, `password_pending`, `password_issued_utc`, `removal_requested_utc`, `removal_operation_id`. Tài khoản cũ giữ nguyên (thư mục gốc = document root, đọc/ghi). Hạn mức *Số tài khoản FTP/SFTP mỗi website* của gói dịch vụ và giới hạn gói đại lý áp dụng cho mọi tài khoản.
 
 ## API (đều cần phiên đăng nhập, kiểm tra thành viên tenant và website trong cùng transaction)
@@ -33,5 +33,5 @@ Mỗi lần đồng bộ, Agent áp dụng toàn bộ trạng thái mong muốn:
 ## Giới hạn đã biết
 - Người dùng FTPS vào thư mục gốc IIS của website (chế độ cách ly *None*) và chỉ có quyền NTFS trên thư mục riêng của họ; chưa "nhốt" (chroot) như Plesk. Cách ly bằng thư mục ảo `LocalUser` sẽ lộ thư mục qua HTTP nên chưa dùng.
 - Chưa có hạn mức dung lượng riêng cho từng tài khoản FTP (chưa có cơ chế thực thi; không hiển thị cột giả).
-- Tên đăng nhập tài khoản Windows tối đa 20 ký tự: tài khoản FTPS mặc định của website mới nay là `esc` + 17 ký tự hex (20 ký tự). Migration 057 rút gọn các tên mặc định cũ (27 ký tự) chưa từng kích hoạt; tên đã kích hoạt giữ nguyên.
+- Tên đăng nhập tài khoản Windows tối đa 20 ký tự: tài khoản FTPS mặc định của website mới nay là `esc` + 17 ký tự hex (20 ký tự). Migration 060 rút gọn các tên mặc định cũ (27 ký tự) chưa từng kích hoạt; tên đã kích hoạt giữ nguyên.
 - Không thử trên máy chủ thật trong phiên này; phần Agent chỉ biên dịch và chạy test logic, cần QA trên VM Windows dùng một lần.

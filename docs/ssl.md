@@ -38,7 +38,6 @@ Not tested: the IIS rewrite rule on a real Windows Server (the code compiles for
 * Admins see the notices in the Alert Center page ("SSL certificates about to expire") and can acknowledge them. A renewal (newer issued certificate) retires the old certificate's notices. Existing server-level alerts (`ssl-expiry-record`) are unchanged.
 * Customers see a warning in the website SSL tool using the same thresholds, computed from the orders they can already read.
 * No email: notices are in-panel only. Migration `058_ssl_expiry_notices.sql`.
-* No email: notices are in-panel only. Migration `057_ssl_expiry_notices.sql` (renumber at merge: PR 60 also uses 057).
 
 ## Customer certificate upload (default OFF)
 

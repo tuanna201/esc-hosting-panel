@@ -8,7 +8,7 @@ Approved by the owner (2026-12-25). Implemented behind its own switch; **default
 | `ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1` + `ESC_AGENT_SUBSCRIPTION_DATA_DELETION=1` | existing switches (docs/subscription-removal.md). Without both, only database records and access are removed; files, databases and backups are kept and wait. |
 | `ESC_PANEL_REMOVAL_STEP_DELAY_SECONDS`, `ESC_PANEL_REMOVAL_GRACE_MINUTES` | existing pacing and optional grace before the first step (reused). |
 
-Migration `058_reseller_removal.sql` (renumber at merge if another migration lands first; the runner needs sequential numbers).
+Migration `062_reseller_removal.sql` (numbers are sequential: 058 SSL notices, 059 SSL upload, 060 FTP accounts, 061 password email).
 
 ## Flow
 

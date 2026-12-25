@@ -26,6 +26,6 @@ Menu **Cài đặt → Cài đặt email (SMTP)** (chỉ admin): máy chủ, c�
 Trang Khách hàng (nút **Mật khẩu**) hoặc danh sách tài khoản (**Mật khẩu tạm / email**): xác nhận bằng mã xác thực 6 số của admin; khi MFA đang tắt thì bằng mật khẩu admin. Panel tạo mật khẩu ngẫu nhiên 20 ký tự, hiển thị đúng một lần. Chủ tài khoản đăng nhập bằng mật khẩu tạm sẽ chỉ thấy màn hình đặt mật khẩu mới; mọi API khác bị từ chối cho đến khi đổi xong. Hộp thoại cũng có nút **Gửi email đặt mật khẩu** và tùy chọn bật tài khoản đang tắt.
 
 ## Lưu ý vận hành
-- Migration `058_temp_password_email_reset.sql` thêm cột `panel_accounts.must_change_password` và các bảng `mail_settings`, `password_reset_tokens`. Trình chạy migration yêu cầu số liên tục: PR khác cũng dùng 058 thì phải đổi số một trong hai.
+- Migration `061_temp_password_email_reset.sql` thêm cột `panel_accounts.must_change_password` và các bảng `mail_settings`, `password_reset_tokens`.
 - Khi có proxy phía trước, mọi yêu cầu có thể cùng một địa chỉ IP nguồn; giới hạn theo tài khoản (3 liên kết/giờ) vẫn có tác dụng.
 - Đăng nhập production yêu cầu tài khoản đã bật MFA (trừ khi `ESC_PANEL_MFA_DISABLED=1`); điều này không thay đổi.
