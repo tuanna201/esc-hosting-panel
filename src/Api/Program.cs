@@ -1922,6 +1922,43 @@ if (accountAuthentication)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    // Customer ownership changes. Admin-only; each call is one database transaction. Only the "custom" plan exists.
+    app.MapPost("/api/v1/admin/customers/move", async (CustomerMoveRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.AccountIds is null || !TryCustomerOwner(request.OwnerId, out var owner) || !(request.Plan is null or "custom")) return Results.BadRequest();
+        try
+        {
+            var result = await tenantAdmin!.MoveCustomersAsync(session.AccountId, session.SessionId, request.AccountIds, owner, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/admin/customers/convert-to-reseller", async (CustomerConvertRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (request.AccountIds is null || !(request.Plan is null or "custom")) return Results.BadRequest();
+        try
+        {
+            var result = await tenantAdmin!.ConvertCustomersToResellersAsync(session.AccountId, session.SessionId, request.AccountIds, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/admin/resellers", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2551,6 +2588,14 @@ static bool PrivateIpv4(IPAddress ip)
 }
 static bool TryAccountRole(string? value, out PanelRole role) =>
     Enum.TryParse(value, false, out role) && Enum.IsDefined(role) && string.Equals(value, role.ToString(), StringComparison.Ordinal);
+static bool TryCustomerOwner(string? value, out Guid? owner)
+{
+    owner = null;
+    if (value == "admin") return true;
+    if (!Guid.TryParseExact(value, "D", out var id) || id == Guid.Empty) return false;
+    owner = id;
+    return true;
+}
 static bool KeyMatches(string expected, string actual) => CryptographicOperations.FixedTimeEquals(SHA256.HashData(Encoding.UTF8.GetBytes(expected)), SHA256.HashData(Encoding.UTF8.GetBytes(actual)));
 public sealed class LabCertificates(X509Certificate2 root, X509Certificate2 server) : IDisposable
 {
@@ -2563,6 +2608,8 @@ public record ServerCertificateRequest(string? CertificateBase64);
 public record WindowsServerCreateRequest(string? ServerId);
 public record TenantCreateRequest(string? TenantId, string? DisplayName);
 public record TenantMembershipRequest(bool? Assigned);
+public record CustomerMoveRequest(List<Guid>? AccountIds, string? OwnerId, string? Plan);
+public record CustomerConvertRequest(List<Guid>? AccountIds, string? Plan);
 public record AccountStateRequest(bool? Enabled);
 public record AccountCreateRequest(string? Username, string? Password, string? Role);
 public record AccountRoleRequest(string? Role);

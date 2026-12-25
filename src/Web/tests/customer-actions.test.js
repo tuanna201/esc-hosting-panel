@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { planCustomerStatus, applyCustomerStatus, customerStatusOf, customerProvider, customerRemoveSupported, customerMoveSupported, customerConvertSupported, customerImpersonateSupported } from '../src/customerActions.js';
+import { moveRequest, convertRequest, ownershipError, planCustomerStatus, applyCustomerStatus, customerStatusOf, customerProvider, customerRemoveSupported, customerMoveSupported, customerConvertSupported, customerImpersonateSupported } from '../src/customerActions.js';
 
 const rows=[{accountId:'a',enabled:true},{accountId:'b',enabled:false},{accountId:'c',enabled:true}];
 
@@ -31,10 +31,10 @@ test('provider shows the reseller names or the fallback label',()=>{
  assert.equal(customerProvider({resellerNames:'dai-ly-1'},'Quản trị viên'),'dai-ly-1');
  assert.equal(customerProvider({resellerNames:null},'Quản trị viên'),'Quản trị viên');
 });
-test('unsafe actions stay disabled',()=>{
+test('remove and impersonation stay disabled; move and convert use the transactional endpoints',()=>{
  assert.equal(customerRemoveSupported,false);
- assert.equal(customerMoveSupported,false);
- assert.equal(customerConvertSupported,false);
+ assert.equal(customerMoveSupported,true);
+ assert.equal(customerConvertSupported,true);
  assert.equal(customerImpersonateSupported,false);
 });
 test('customers list template: Plesk toolbar, columns, disabled actions, no Tenant wording',()=>{
@@ -44,14 +44,25 @@ test('customers list template: Plesk toolbar, columns, disabled actions, no Tena
  for(const s of ['Thêm khách hàng','Chuyển đổi sang Đại lý','Di chuyển đến','Trạng Thái Thay Đổi','Gỡ bỏ','Thuê bao','Ngày thiết đặt','Nhà cung cấp','Đăng nhập là khách hàng'])assert.ok(tpl.includes(s),s);
  for(const act of ['login-as'])assert.match(tpl,new RegExp('data-action="'+act+'" disabled'));
  assert.match(tpl,/data-dialog="customer-move"/);
- assert.match(tpl,/data-action="confirm-move" :disabled="!customerMoveSupported"/);
+ assert.match(tpl,/data-action="confirm-move" :disabled="!customerMoveSupported\|\|custOwnBusy\|\|!custMoveOwner" @click="confirmCustomerMove"/);
  for(const s of ['Chuyển các khách hàng sang một chủ sở hữu khác','Lựa chọn một chủ sở hữu'])assert.ok(tpl.includes(s),s);
  assert.match(tpl,/data-dialog="customer-convert"/);
- assert.match(tpl,/data-action="confirm-convert" :disabled="!customerConvertSupported"/);
+ assert.match(tpl,/data-action="confirm-convert" :disabled="!customerConvertSupported\|\|custOwnBusy" @click="confirmCustomerConvert"/);
  for(const s of ['Đang chuyển đổi Khách hàng sang Đại lý','Tùy biến','Đồng ý','Hủy bỏ'])assert.ok(tpl.includes(s),s);
  assert.match(tpl,/data-dialog="customer-status"/);
  assert.match(tpl,/data-dialog="customer-remove"/);
  assert.match(tpl,/:disabled="!custCanRemove"/);
  assert.ok(!/window\.confirm/.test(src.slice(src.indexOf('function chooseCustomerStatus'),src.indexOf('const roles='))));
  assert.ok(!/tenant/i.test(tpl.replace(/tenant=data\.tenantId|tenantId|\.tenant\b/g,'')),'no visible Tenant label in customers list');
+});
+
+test('ownership requests carry ids, owner and the only plan',()=>{
+ const m=moveRequest([{accountId:'a'},{accountId:'b'}],'admin');
+ assert.equal(m.url,'/api/v1/admin/customers/move');
+ assert.deepEqual(m.body,{accountIds:['a','b'],ownerId:'admin',plan:'custom'});
+ const c=convertRequest([{accountId:'a'}]);
+ assert.equal(c.url,'/api/v1/admin/customers/convert-to-reseller');
+ assert.deepEqual(c.body,{accountIds:['a'],plan:'custom'});
+ assert.match(ownershipError(409,true),/Không có thay đổi nào/);
+ assert.match(ownershipError(409,false),/Nothing was changed/);
 });

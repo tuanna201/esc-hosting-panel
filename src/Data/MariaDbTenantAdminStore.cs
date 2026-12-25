@@ -301,6 +301,114 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         return AccountStateResult.Success;
     }
 
+    // Moves customers to another owner: the administrator (ownerId null) or one reseller. Ownership is the
+    // reseller membership of the customer's tenant; the customer's own membership, subscriptions and data
+    // are untouched. All customers are changed in one transaction or none are.
+    public Task<AccountStateResult> MoveCustomersAsync(Guid actorId, Guid sessionId, IReadOnlyList<Guid> customerIds, Guid? ownerId, CancellationToken token = default)
+        => ChangeCustomersAsync(actorId, sessionId, customerIds, ownerId, convert: false, token);
+
+    // Converts customer accounts to reseller accounts. The account keeps its own tenant membership (so its
+    // subscriptions stay reachable), becomes administrator-owned and loses any previous reseller owner.
+    public Task<AccountStateResult> ConvertCustomersToResellersAsync(Guid actorId, Guid sessionId, IReadOnlyList<Guid> customerIds, CancellationToken token = default)
+        => ChangeCustomersAsync(actorId, sessionId, customerIds, null, convert: true, token);
+
+    private async Task<AccountStateResult> ChangeCustomersAsync(Guid actorId, Guid sessionId, IReadOnlyList<Guid> customerIds, Guid? ownerId, bool convert, CancellationToken token)
+    {
+        var ids = customerIds.Distinct().OrderBy(id => id).ToList();
+        if (ids.Count is < 1 or > 50 || ids.Count != customerIds.Count || ids.Contains(Guid.Empty) || ownerId == Guid.Empty) throw new ArgumentException("Invalid customer selection.");
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return AccountStateResult.Forbidden;
+        if (ownerId is { } owner)
+        {
+            var row = await ReadRowAsync(conn, tx, "SELECT role_name,enabled FROM panel_accounts WHERE account_id=@a FOR UPDATE", token, ("@a", owner.ToString("D")));
+            if (row is null) return AccountStateResult.NotFound;
+            if ((string?)row[0] != "Reseller" || !Convert.ToBoolean(row[1])) return AccountStateResult.Conflict;
+        }
+        foreach (var id in ids)
+        {
+            var row = await ReadRowAsync(conn, tx, "SELECT role_name FROM panel_accounts WHERE account_id=@a FOR UPDATE", token, ("@a", id.ToString("D")));
+            if (row is null) return AccountStateResult.NotFound;
+            if ((string?)row[0] != "Customer") return AccountStateResult.Conflict;
+        }
+        var selected = ids.Select(id => id.ToString("D")).ToHashSet();
+        var touched = new HashSet<Guid>();
+        foreach (var id in ids)
+        {
+            var tenants = await ColumnAsync(conn, tx, "SELECT tenant_id FROM account_tenants WHERE account_id=@a ORDER BY tenant_id", token, ("@a", id.ToString("D")));
+            if (tenants.Count == 0 && !convert) return AccountStateResult.Conflict;
+            foreach (var tenantId in tenants)
+            {
+                if (await ReadRowAsync(conn, tx, "SELECT tenant_id FROM panel_tenants WHERE tenant_id=@t FOR UPDATE", token, ("@t", tenantId)) is null) return AccountStateResult.NotFound;
+                // A tenant shared with a customer outside the selection would leak data to the new owner.
+                var customers = await ColumnAsync(conn, tx, "SELECT a.account_id FROM account_tenants m JOIN panel_accounts a ON a.account_id=m.account_id WHERE m.tenant_id=@t AND a.role_name='Customer'", token, ("@t", tenantId));
+                if (customers.Any(c => !selected.Contains(c))) return AccountStateResult.Conflict;
+                var resellers = await ColumnAsync(conn, tx, "SELECT a.account_id FROM account_tenants m JOIN panel_accounts a ON a.account_id=m.account_id WHERE m.tenant_id=@t AND a.role_name='Reseller' ORDER BY a.account_id", token, ("@t", tenantId));
+                foreach (var old in resellers.Where(r => ownerId is null || r != ownerId.Value.ToString("D")))
+                {
+                    await ExecAsync(conn, tx, "DELETE FROM account_tenants WHERE account_id=@a AND tenant_id=@t", token, ("@a", old), ("@t", tenantId));
+                    touched.Add(Guid.Parse(old));
+                }
+                if (ownerId is { } newOwner && !resellers.Contains(newOwner.ToString("D")))
+                {
+                    await ExecAsync(conn, tx, "INSERT INTO account_tenants (account_id,tenant_id) VALUES (@a,@t) ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id)", token, ("@a", newOwner.ToString("D")), ("@t", tenantId));
+                    touched.Add(newOwner);
+                }
+                await AuditAsync(conn, tx, actorId, tenantId, convert ? "customer.convert.tenant" : "customer.owner.move", token);
+            }
+            if (convert)
+            {
+                await ExecAsync(conn, tx, "UPDATE panel_accounts SET role_name='Reseller' WHERE account_id=@a AND role_name='Customer'", token, ("@a", id.ToString("D")));
+                touched.Add(id);
+                await AuditAsync(conn, tx, actorId, id.ToString("D"), "account.role.reseller", token);
+            }
+            else await AuditAsync(conn, tx, actorId, id.ToString("D"), ownerId is null ? "customer.owner.admin" : "customer.owner.reseller", token);
+        }
+        // Old sessions of every affected account are revoked explicitly; permissions changed under them.
+        foreach (var account in touched.OrderBy(a => a))
+        {
+            await ExecAsync(conn, tx, "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@a AND revoked_utc IS NULL", token, ("@a", account.ToString("D")));
+            await MariaDbTrustedDeviceStore.RevokeAllAsync(conn, tx, account, token);
+        }
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
+    }
+
+    private static async Task<object?[]?> ReadRowAsync(MySqlConnection conn, MySqlTransaction tx, string sql, CancellationToken token, params (string Key, object Value)[] args)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        foreach (var (key, value) in args) cmd.Parameters.AddWithValue(key, value);
+        await using var rows = await cmd.ExecuteReaderAsync(token);
+        if (!await rows.ReadAsync(token)) return null;
+        var values = new object?[rows.FieldCount];
+        for (var i = 0; i < values.Length; i++) values[i] = rows.IsDBNull(i) ? null : rows.GetValue(i);
+        return values;
+    }
+
+    private static async Task<List<string>> ColumnAsync(MySqlConnection conn, MySqlTransaction tx, string sql, CancellationToken token, params (string Key, object Value)[] args)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        foreach (var (key, value) in args) cmd.Parameters.AddWithValue(key, value);
+        var result = new List<string>();
+        await using var rows = await cmd.ExecuteReaderAsync(token);
+        while (await rows.ReadAsync(token)) result.Add(rows.GetString(0));
+        return result;
+    }
+
+    private static async Task ExecAsync(MySqlConnection conn, MySqlTransaction tx, string sql, CancellationToken token, params (string Key, object Value)[] args)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        foreach (var (key, value) in args) cmd.Parameters.AddWithValue(key, value);
+        await cmd.ExecuteNonQueryAsync(token);
+    }
+
     private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 
     private static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid actorId, Guid sessionId, CancellationToken token)
