@@ -23,6 +23,7 @@ builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddFixedWindowLimiter("password-reset", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("local-login", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
+    options.AddFixedWindowLimiter("device-resume", limiter => { limiter.PermitLimit = 30; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("partner-api", limiter => { limiter.PermitLimit = 120; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
 });
 var config = builder.Configuration;
@@ -68,6 +69,8 @@ MariaDbAutomaticSslStore? automaticSsl = null;
 MariaDbJobRecoveryStore? recovery = null;
 SessionTokenService? tokens = null;
 MariaDbSessionStore? sessions = null;
+MariaDbTrustedDeviceStore? devices = null;
+var sessionPolicy = SessionPolicy.FromConfiguration(name => builder.Configuration[name]);
 MariaDbTotpStore? totp = null;
 TotpSecretProtector? totpProtector = null;
 TransferSecretProtector? transferProtector = null;
@@ -241,6 +244,7 @@ if (accountAuthentication)
     windowsServers = new MariaDbWindowsServerStore(db);
     loginLimiter = new MariaDbLoginLimiter(db);
     sessions = new MariaDbSessionStore(db);
+    devices = new MariaDbTrustedDeviceStore(db);
     principals = new MariaDbPrincipalStore(db);
     audit = new MariaDbAuditStore(db);
     telemetry = new MariaDbTelemetryStore(db);
@@ -364,7 +368,6 @@ if (agentMtls)
     });
 }
 var app = builder.Build();
-var browserMfa = new BrowserMfa(TimeProvider.System);
 // The public IIS deployment serves the compiled Panel SPA from wwwroot.  API
 // routes remain explicit below; this only handles static assets and client-side
 // navigation after a successful production sign-in deployment.
@@ -394,7 +397,7 @@ app.Use(async (context, next) =>
             context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
         {
             context.Response.Headers.CacheControl = "no-store";
-            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin, browserMfaMinutes = 10 }, context.RequestAborted);
+            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin, deviceTrustDays = (int)sessionPolicy.DeviceTrust.TotalDays }, context.RequestAborted);
             return;
         }
         // Include early denials and responses from endpoints without a cache policy.
@@ -424,7 +427,7 @@ app.Use(async (context, next) =>
         {
             var session = await ActiveSession(context, context.RequestAborted);
             if (session is null)
-            { context.Response.StatusCode = StatusCodes.Status403Forbidden; return; }
+            { context.Response.StatusCode = StatusCodes.Status401Unauthorized; return; }
             if (adminRoute || adminUtilityRoute)
             {
                 var principal = await principals!.LoadAsync(session.AccountId, context.RequestAborted);
@@ -505,9 +508,7 @@ if (accountAuthentication)
             await LogDecision("anonymous", "auth.password.reset", "denied", token);
             return Results.Unauthorized();
         }
-        browserMfa.Forget(id.Value);
-        if (productionSignIn)
-            context.Response.Cookies.Delete(BrowserMfa.Cookie, new CookieOptions { Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict });
+        if (productionSignIn) context.Response.Cookies.Delete(MariaDbTrustedDeviceStore.Cookie, DeviceCookieOptions(null));
         return Results.NoContent();
     }).RequireRateLimiting("password-reset");
     app.MapPost("/api/v1/auth/login", async (LoginRequest request, HttpContext context, CancellationToken token) =>
@@ -524,33 +525,81 @@ if (accountAuthentication)
             await LogDecision("anonymous", "auth.login", "denied", token);
             return Results.Unauthorized();
         }
-        var issued = tokens!.IssueSession(account.Id, TimeSpan.FromMinutes(10));
+        var issued = tokens!.IssueSession(account.Id, sessionPolicy.MaxLifetime, sessionPolicy.Idle);
         var trustedHost = productionSignIn && context.Request.IsHttps;
-        var proof = trustedHost ? context.Request.Cookies[BrowserMfa.Cookie] : null;
         long? counter = null;
-        DateTime enrollment = default;
         if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode, requireMfa: productionSignIn,
-            browser: trustedHost ? browserMfa : null, proof: proof, login: account,
-            verified: (step, created) => { counter = step; enrollment = created; }))
+            login: account, verified: (step, _) => counter = step))
         {
             await LogDecision(account.Id.ToString("D"), "auth.login", "denied", token);
             return Results.Unauthorized();
         }
         await LogDecision(account.Id.ToString("D"), "auth.login", "success", token);
-        DateTimeOffset? rememberedUntil = null;
-        if (trustedHost && request.RememberBrowser && counter.HasValue &&
-            string.Equals(context.Request.Headers.Origin.ToString(), "https://" + signInHost, StringComparison.OrdinalIgnoreCase))
+        // Only a full password + authenticator-code login (not a recovery code) can start the MFA window of a trusted device.
+        DateTimeOffset? deviceUntil = null;
+        if (trustedHost && request.RememberBrowser && counter.HasValue && SameOrigin(context))
         {
-            await LogDecision(account.Id.ToString("D"), "auth.browser.remember", "success", token);
-            var grant = browserMfa.Remember(account.Id, counter.Value, enrollment);
-            rememberedUntil = grant.End;
-            context.Response.Cookies.Append(BrowserMfa.Cookie, grant.Value, new CookieOptions {
-                Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict, MaxAge = BrowserMfa.Lifetime });
+            var principal = await principals!.LoadAsync(account.Id, token);
+            var window = sessionPolicy.DeviceWindow(principal?.Role == PanelRole.Admin);
+            var grant = window > TimeSpan.Zero
+                ? await devices!.CreateAsync(account.Id, issued.SessionId, window, DeviceLabel.From(context.Request.Headers.UserAgent.ToString()), context.Request.Cookies[MariaDbTrustedDeviceStore.Cookie], token)
+                : null;
+            if (grant is not null)
+            {
+                await LogDecision(account.Id.ToString("D"), "auth.device.remember", "success", token);
+                context.Response.Cookies.Append(MariaDbTrustedDeviceStore.Cookie, grant.Cookie, DeviceCookieOptions(window));
+                deviceUntil = grant.ExpiresUtc;
+            }
         }
-        else if (trustedHost && proof is not null && string.IsNullOrEmpty(request.TotpCode) && string.IsNullOrEmpty(request.RecoveryCode))
-            await LogDecision(account.Id.ToString("D"), "auth.browser.use", "success", token);
-        return Results.Ok(new { accessToken = issued.AccessToken, expiresIn = 600, rememberedUntil });
+        return Results.Ok(SessionResponse(issued, account.Id, deviceUntil));
     }).RequireRateLimiting("local-login");
+    // Silent sign-in from a remembered device: no password, no authenticator code, but only inside the
+    // device's MFA window. The cookie is HttpOnly + SameSite=Strict and the request must come from the panel origin.
+    app.MapPost("/api/v1/auth/device/resume", async (HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var cookie = context.Request.Cookies[MariaDbTrustedDeviceStore.Cookie];
+        if (!productionSignIn || !context.Request.IsHttps || cookie is null || !SameOrigin(context) || sessionPolicy.DeviceTrust <= TimeSpan.Zero)
+            return Results.Unauthorized();
+        var resumed = await devices!.ResumeAsync(cookie, tokens!, sessionPolicy, requireMfa: true, token);
+        if (resumed is null)
+        {
+            // An expired or revoked device is dropped so the browser stops sending it.
+            context.Response.Cookies.Delete(MariaDbTrustedDeviceStore.Cookie, DeviceCookieOptions(null));
+            return Results.Unauthorized();
+        }
+        await LogDecision(resumed.AccountId.ToString("D"), "auth.device.resume", "success", token);
+        return Results.Ok(SessionResponse(resumed.Session, resumed.AccountId, new DateTimeOffset(resumed.DeviceExpiresUtc, TimeSpan.Zero)));
+    }).RequireRateLimiting("device-resume");
+    // Sliding extension: while the user is active the web app calls this; a session never outlives the hard cap.
+    app.MapPost("/api/v1/auth/session/extend", async (HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var extended = await sessions!.ExtendAsync(session.AccountId, session.SessionId, sessionPolicy, token);
+        if (extended is null) return Results.Unauthorized();
+        return Results.Ok(new { expiresIn = (int)Math.Max(0, (extended.ExpiresUtc - DateTime.UtcNow).TotalSeconds), expiresUtc = extended.ExpiresUtc, maxExpiresUtc = extended.MaxUtc, canExtend = extended.ExpiresUtc < extended.MaxUtc });
+    });
+    app.MapGet("/api/v1/auth/devices", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        MariaDbTrustedDeviceStore.TryParse(context.Request.Cookies[MariaDbTrustedDeviceStore.Cookie], out var currentDevice, out _);
+        var list = await devices!.ListAsync(session.AccountId, token);
+        return Results.Ok(list.Select(d => new { d.DeviceId, d.Label, d.CreatedUtc, d.LastUsedUtc, d.ExpiresUtc, current = d.DeviceId == currentDevice }));
+    });
+    app.MapDelete("/api/v1/auth/devices/{deviceId:guid}", async (Guid deviceId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!await devices!.RevokeAsync(session.AccountId, deviceId, token)) return Results.NotFound();
+        if (MariaDbTrustedDeviceStore.TryParse(context.Request.Cookies[MariaDbTrustedDeviceStore.Cookie], out var currentDevice, out _) && currentDevice == deviceId)
+            context.Response.Cookies.Delete(MariaDbTrustedDeviceStore.Cookie, DeviceCookieOptions(null));
+        await LogDecision(session.AccountId.ToString("D"), "auth.device.revoke", "success", token);
+        return Results.NoContent();
+    });
     // Enrollment is explicitly opt-in and restricted to the existing local lab boundary.
     if (totpProtector is not null)
     {
@@ -1779,11 +1828,12 @@ if (accountAuthentication)
     {
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
-        if (productionSignIn && context.Request.Headers["X-ESC-Forget-Browser"] == "1")
+        // Signing out on purpose also forgets this browser, otherwise the next page load would sign in again.
+        if (productionSignIn && context.Request.Cookies[MariaDbTrustedDeviceStore.Cookie] is { } deviceCookie)
         {
-            browserMfa.Forget(session.AccountId);
-            context.Response.Cookies.Delete(BrowserMfa.Cookie, new CookieOptions { Path="/", Secure=true, HttpOnly=true, SameSite=SameSiteMode.Strict });
-            await LogDecision(session.AccountId.ToString("D"), "auth.browser.forget", "success", token);
+            await devices!.RevokeByCookieAsync(session.AccountId, deviceCookie, token);
+            context.Response.Cookies.Delete(MariaDbTrustedDeviceStore.Cookie, DeviceCookieOptions(null));
+            await LogDecision(session.AccountId.ToString("D"), "auth.device.forget", "success", token);
         }
         await sessions!.RevokeAsync(session.AccountId, session.SessionId, token);
         await LogDecision(session.AccountId.ToString("D"), "auth.logout", "success", token);
@@ -2238,6 +2288,18 @@ if (labFirewallEnabled)
     WebsiteFirewallEndpoints.Map(app, new MariaDbWebsiteFirewallStore(firewallDb), ActiveSession, FindAgent);
 }
 app.Run();
+bool SameOrigin(HttpContext context) =>
+    signInHost is not null && string.Equals(context.Request.Headers.Origin.ToString(), "https://" + signInHost, StringComparison.OrdinalIgnoreCase);
+CookieOptions DeviceCookieOptions(TimeSpan? maxAge) =>
+    new() { Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict, MaxAge = maxAge };
+object SessionResponse(IssuedSession issued, Guid accountId, DateTimeOffset? deviceUntil) => new
+{
+    accessToken = issued.AccessToken,
+    expiresIn = (int)Math.Max(0, (issued.ExpiresUtc - DateTime.UtcNow).TotalSeconds),
+    expiresUtc = issued.ExpiresUtc,
+    maxExpiresUtc = issued.TokenExpiresUtc,
+    deviceUntil
+};
 async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token)
 {
     var authorization = context.Request.Headers.Authorization.ToString();

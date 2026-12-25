@@ -64,6 +64,7 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
             revoke.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@target AND revoked_utc IS NULL";
             revoke.Parameters.AddWithValue("@target", targetId.ToString("D"));
             await revoke.ExecuteNonQueryAsync(token);
+            await MariaDbTrustedDeviceStore.RevokeAllAsync(conn, tx, targetId, token);
         }
         else
         {
@@ -150,6 +151,7 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
         revoke.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@target AND revoked_utc IS NULL";
         revoke.Parameters.AddWithValue("@target", targetId.ToString("D"));
         await revoke.ExecuteNonQueryAsync(token);
+        await MariaDbTrustedDeviceStore.RevokeAllAsync(conn, tx, targetId, token);
         await WriteAuditAsync(conn, tx, actorId, targetId, "account.role." + role.ToString().ToLowerInvariant(), token);
         await tx.CommitAsync(token);
         return AccountStateResult.Success;

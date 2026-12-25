@@ -3,7 +3,7 @@ using System.Security.Claims;
 using Microsoft.IdentityModel.Tokens;
 namespace Esc.Panel.Data;
 public sealed record ValidatedSession(Guid AccountId, Guid SessionId);
-public sealed record IssuedSession(string AccessToken, Guid SessionId, DateTime ExpiresUtc);
+public sealed record IssuedSession(string AccessToken, Guid SessionId, DateTime ExpiresUtc, DateTime TokenExpiresUtc);
 // JWT verification is cryptographic only; API access also requires an active database session.
 public sealed class SessionTokenService
 {
@@ -15,19 +15,22 @@ public sealed class SessionTokenService
         if (signingKey.Length < 32 || string.IsNullOrWhiteSpace(issuer) || string.IsNullOrWhiteSpace(audience)) throw new ArgumentException("Token configuration is invalid.");
         key = (byte[])signingKey.Clone(); this.issuer = issuer; this.audience = audience;
     }
+    public static readonly TimeSpan MaxDuration = TimeSpan.FromHours(24);
     public string Issue(Guid accountId, TimeSpan duration) => IssueSession(accountId, duration).AccessToken;
-    public IssuedSession IssueSession(Guid accountId, TimeSpan duration)
+    // The signed token lives for `duration` (the session's hard cap). `idle` is the session row's
+    // sliding expiry, which the server extends and enforces; the token itself never changes.
+    public IssuedSession IssueSession(Guid accountId, TimeSpan duration, TimeSpan? idle = null)
     {
-        if (accountId == Guid.Empty || duration <= TimeSpan.Zero || duration > TimeSpan.FromMinutes(15)) throw new ArgumentException("Invalid session parameters.");
+        var window = idle ?? duration;
+        if (accountId == Guid.Empty || duration <= TimeSpan.Zero || duration > MaxDuration || window <= TimeSpan.Zero || window > duration) throw new ArgumentException("Invalid session parameters.");
         var now = DateTime.UtcNow;
         var sessionId = Guid.NewGuid();
-        var expires = now.Add(duration);
         var descriptor = new SecurityTokenDescriptor {
             Issuer = issuer, Audience = audience, Subject = new ClaimsIdentity([new Claim(JwtRegisteredClaimNames.Sub, accountId.ToString("D")), new Claim(JwtRegisteredClaimNames.Jti, sessionId.ToString("D"))]),
-            IssuedAt = now, NotBefore = now, Expires = expires,
+            IssuedAt = now, NotBefore = now, Expires = now.Add(duration),
             SigningCredentials = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256)
         };
-        return new(new JwtSecurityTokenHandler().CreateEncodedJwt(descriptor), sessionId, expires);
+        return new(new JwtSecurityTokenHandler().CreateEncodedJwt(descriptor), sessionId, now.Add(window), now.Add(duration));
     }
     public Guid? Validate(string? token) => ValidateSession(token)?.AccountId;
     public ValidatedSession? ValidateSession(string? token)

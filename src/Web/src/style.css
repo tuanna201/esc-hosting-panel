@@ -319,3 +319,7 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .service-plans td small {display:block;color:#54697c}
 .service-plans .fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:16px}
 .service-plans [role=status] {color:#14714d}
+
+.session-warning { position:sticky; top:0; z-index:50; display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:10px 16px; color:#5c3b00; background:#fff3cd; border:1px solid #f0c36d; border-radius:3px; margin-bottom:12px; }
+.session-warning span { flex:1 1 280px; font-weight:600; }
+@media (prefers-color-scheme: dark) { .session-warning { background:#473a1d; color:#ffe6a6; border-color:#846b36; } }
