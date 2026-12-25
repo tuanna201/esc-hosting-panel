@@ -64,7 +64,7 @@ async function run() {
     await row.getByText('Browser Customer Fixture', { exact: true }).waitFor();
     assert.equal(await row.count(), 1);
     assert.match(await row.innerText(), /Browser Customer Fixture Hosting/);
-    assert.match(await row.innerText(), /Hoạt động/);
+    await row.getByRole('img', { name: 'Hoạt động' }).waitFor();
     await page.reload();
     // A fresh admin session must read the same MariaDB records.
     if (await page.locator('input[autocomplete=current-password]').count()) {
@@ -75,7 +75,7 @@ async function run() {
     await page.locator('nav').getByRole('button', { name: 'Khách hàng', exact: true }).click();
     await page.locator('.customer-list-toolbar input').fill(domain);
     await row.getByText(username, { exact: true }).waitFor();
-    await row.getByRole('button', { name: 'Quản lý', exact: true }).click();
+    await row.locator('a.plesk-link').click();
     const profile = page.locator('.customer-profile');
     await profile.getByRole('button', { name: '+ Thêm miền' }).click();
     const extraForm = profile.locator('form');
