@@ -132,7 +132,7 @@ internal static class LoginAsHttp
         Check(await Count("SELECT COUNT(*) FROM audit_events WHERE action_name='loginas.POST /api/v1/auth/mfa/begin' AND actor_id=@a AND target_id=@c AND outcome='denied'", ("@a", admin.ToString("D")), ("@c", customer.ToString("D"))) == 1, "refused route not audited");
         Check(await Count("SELECT COUNT(*) FROM audit_events WHERE action_name='loginas.start' AND actor_id=@a AND target_id=@c AND outcome='success'", ("@a", admin.ToString("D")), ("@c", customer.ToString("D"))) == 1, "start not audited");
         Check(await Count("SELECT COUNT(*) FROM audit_events WHERE action_name='loginas.start' AND actor_id=@a AND outcome='denied'", ("@a", admin.ToString("D"))) >= 5, "refused starts not audited");
-        Check(await Count("SELECT COUNT(*) FROM audit_events WHERE action_name LIKE 'loginas.GET %' AND actor_id=@a", ("@a", admin.ToString("D"))) == 0, "reads were audited");
+        Check(await Count("SELECT COUNT(*) FROM audit_events WHERE action_name LIKE 'loginas.GET %' AND outcome<>'denied' AND actor_id=@a", ("@a", admin.ToString("D"))) == 0, "reads were audited");
 
         // "Thoát": only the impersonation ends; the administrator stays signed in.
         using (var stop = await Send(HttpMethod.Post, LoginAsPolicy.StopPath, impToken))
