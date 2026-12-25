@@ -1,5 +1,6 @@
 import {computed,ref,watch} from 'vue';
 import ResellerPlans from './ResellerPlans.js';
+import Addons from './Addons.js';
 
 const fields=[
  ['maxWebsites','Website','Websites',1,1000,1],
@@ -22,7 +23,7 @@ export function draftOf(source={},copy=false){
  return draft;
 }
 export default {
- components:{ResellerPlans},
+ components:{ResellerPlans,Addons},
  props:['lang','plans','busy','error','request','token'],emits:['clear','subscriptions'],
  setup(props,{emit}){
   const t=(vi,en)=>props.lang==='vi'?vi:en;
@@ -102,13 +103,7 @@ export default {
    </tr><tr v-if="!rows.length"><td colspan="7">{{busy?t('Đang tải…','Loading…'):t('Không tìm thấy gói','No plans found')}}</td></tr></tbody></table></div>
   </template>
   <template v-else-if="mainTab==='reseller'"><ResellerPlans :token="token" :lang="lang"/></template>
-  <template v-else>
-   <p>{{t('Dịch vụ bổ sung mở rộng gói dịch vụ lưu trữ bằng tài nguyên hoặc tính năng phụ.','Additional services extend hosting plans with extra resources or features.')}}</p>
-   <p class="notice" role="note">{{t('Máy chủ chưa hỗ trợ dịch vụ bổ sung nên các thao tác bên dưới tạm khóa.','The server does not support additional services yet, so the actions below are disabled.')}}</p>
-   <div class="plesk-toolbar"><button type="button" disabled>＋ {{t('Thêm dịch vụ','Add service')}}</button><button type="button" disabled>{{t('Làm cho có hiệu lực','Enable')}}</button><button type="button" disabled>{{t('Làm cho không có hiệu lực','Disable')}}</button><button type="button" disabled>{{t('Gỡ bỏ dịch vụ','Remove service')}}</button></div>
-   <div class="table-wrap"><table><thead><tr><th><input type="checkbox" disabled :aria-label="t('Chọn tất cả','Select all')"></th><th>{{t('Tên dịch vụ và mô tả','Name and description')}}</th><th>{{t('Số lượng thuê bao','Subscriptions')}}</th></tr></thead>
-    <tbody><tr><td colspan="3">{{t('Chưa có dữ liệu dịch vụ bổ sung.','No additional service data available.')}}</td></tr></tbody></table></div>
-  </template>
+  <template v-else><Addons :token="token" :lang="lang"/></template>
  </template>
  <form v-else @submit.prevent="save">
   <h2>{{original?.displayName||t('Thêm gói dịch vụ','Add plan')}}</h2>
