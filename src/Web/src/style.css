@@ -481,3 +481,4 @@ button:disabled { opacity:1; color:var(--disabled-text); background:var(--disabl
 }
 
 input::placeholder,textarea::placeholder { color:var(--muted); opacity:1; }
+@media (prefers-color-scheme: dark) { .panel-shell .web-log-text { background:#14243a; color:var(--text); border-color:#4a6075; } }
