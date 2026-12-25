@@ -115,8 +115,8 @@ async function run() {
     await subscriptions.getByRole('button', { name: '+ Thêm thuê bao' }).click();
     const subscriptionForm = subscriptions.locator('form').filter({ hasText: 'Thêm thuê bao của bạn' });
     await subscriptionForm.getByRole('button', { name: /Trang web trống/ }).click();
-    await subscriptionForm.getByLabel('Khách hàng', { exact: true }).selectOption(username);
-    await subscriptionForm.getByLabel('Gói dịch vụ', { exact: true }).selectOption({ label: 'Browser Hosting Fixture · ' + plan });
+    await subscriptionForm.getByLabel('Khách hàng').selectOption(username);
+    await subscriptionForm.getByLabel('Gói dịch vụ').selectOption({ label: 'Browser Hosting Fixture · ' + plan });
     await subscriptionForm.getByLabel('Tên thuê bao', { exact: true }).fill(subscriptionName);
     const [newSubscription] = await Promise.all([
       page.waitForResponse(r => r.request().method() === 'POST' &&
