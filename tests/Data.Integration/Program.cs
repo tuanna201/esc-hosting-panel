@@ -331,6 +331,7 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  await SubscriptionPurgeIntegration.RunAsync(connectionString, conn);
  await PleskImportIntegration.RunAsync(connectionString, conn);
  await BackupManagementIntegration.RunAsync(connectionString, conn);
+ await SslOverviewIntegration.RunAsync(connectionString, conn);
 }
 return 0;
 
