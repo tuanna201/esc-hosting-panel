@@ -167,6 +167,26 @@ Console.WriteLine("PASS service plans, subscriptions, usage, member mappings and
     Assert((await websiteStore.ListDomainsAsync(admin,session,tenant,site))!.All(d=>d.DomainId!=alias.DomainId),"Removed alias still listed.");
     Console.WriteLine("PASS single-domain removal: alias/subdomain only, primary kept, tenant isolated, audited");
 }
+{
+    var resellerTenant="fleet-reseller-"+Guid.NewGuid().ToString("N");
+    await Sql("INSERT INTO panel_tenants(tenant_id,display_name,created_utc) VALUES(@t,'Reseller cap tenant',UTC_TIMESTAMP(6))",("@t",resellerTenant));
+    Assert(await servers.SetAssignmentAsync(admin,session,resellerTenant,ids[1],true)==AccountStateResult.Success,"Reseller tenant assignment failed.");
+    var reseller=await accounts.CreateAsync("fleet-reseller-"+Guid.NewGuid().ToString("N"),"disposable-fleet-password-12345",PanelRole.Reseller,"fleet-tests");
+    await Sql("INSERT INTO account_tenants(account_id,tenant_id) VALUES(@a,@t)",("@a",reseller.ToString("D")),("@t",resellerTenant));
+    var capPlan=Guid.NewGuid();
+    await Sql(@"INSERT INTO hosting_service_plans(plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,created_utc,updated_utc)
+VALUES(@p,@code,'Reseller cap',1,10,10,10,10,10,1000,1000,1000,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@p",capPlan.ToString("D")),("@code","cap-"+Guid.NewGuid().ToString("N")[..12]));
+    // Without an assigned plan the reseller is unlimited, as before.
+    var cappedRequest=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant,ServerId=ids[1]};
+    var firstCapped=await queue.EnqueueWebsiteAsync(cappedRequest,admin,session);
+    Assert(await new MariaDbTenantAdminStore(db).SetResellerPlanAsync(admin,session,reseller,capPlan)==AccountStateResult.Success,"Reseller plan assignment failed.");
+    var secondCapped=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant,ServerId=ids[1]};
+    try{await queue.EnqueueWebsiteAsync(secondCapped,admin,session);throw new Exception("Reseller plan website limit was not enforced.");}catch(ResellerPlanQuotaExceededException){}
+    Assert((await queue.EnqueueWebsiteAsync(cappedRequest,admin,session)).JobId==firstCapped.JobId,"Idempotent retry blocked by the reseller plan.");
+    await Sql("UPDATE hosting_websites SET deprovisioned_utc=UTC_TIMESTAMP(6) WHERE site_id=@s",("@s",firstCapped.JobId.ToString("D")));
+    Assert((await queue.EnqueueWebsiteAsync(secondCapped,admin,session)).JobId!=firstCapped.JobId,"Removed website still counted against the reseller plan.");
+    Console.WriteLine("PASS reseller plan caps live websites across its customers, retries stay idempotent");
+}
 var automation=new MariaDbBackupAutomationStore(db);
 Assert((await automation.GetStorageAsync(admin,session,ids[1]))?.Provider=="local","Default storage read failed.");
 Assert(await automation.SetStorageAsync(admin,session,ids[1],"s3","https://s3.example.invalid","test-region","fleet-bucket","fleet",true)==AccountStateResult.Success,"Storage configuration failed.");

@@ -37,6 +37,9 @@ export default {
   const allChosen = computed(() => view_.value.rows.length > 0 && view_.value.rows.every(row => selected.value.includes(row.accountId)));
   const date = value => !value || !Number.isFinite(Date.parse(value)) ? '—'
    : new Intl.DateTimeFormat(props.lang === 'vi' ? 'vi-VN' : 'en-US', { dateStyle: 'long' }).format(new Date(value));
+  // The reseller's plan caps live websites across all of its customers (enforced when a website is created).
+  const websiteOver = row => row.planMaxWebsites != null && row.liveWebsiteCount >= row.planMaxWebsites;
+  const websiteUsage = row => row.planMaxWebsites == null ? '' : t('Website: ', 'Websites: ') + row.liveWebsiteCount + '/' + row.planMaxWebsites;
   const statusText = enabled => enabled ? t('Hoạt động', 'Active') : t('Đã tắt', 'Disabled');
 
   async function request(path, { method = 'GET', body } = {}) {
@@ -222,7 +225,7 @@ export default {
   function loginAs(row, role) { if (row?.accountId) emit('login-as', { accountId: row.accountId, username: row.username, role }); }
 
   return { t, admin, view, rows, detail, tab, busy, error, notice, search, size, sizes, page, sortKey, sortDesc, selected, selectedRows, menu,
-   draft, contact, contactErrors, showPassword, fieldErrors, FIELD_ERRORS, filtered, pageView: view_, allChosen, date, statusText, loadList, sortBy, chooseAll, setSize,
+   draft, contact, contactErrors, showPassword, fieldErrors, FIELD_ERRORS, filtered, pageView: view_, allChosen, date, statusText, websiteOver, websiteUsage, loadList, sortBy, chooseAll, setSize,
    openDetail, backToList, openCreate, generate, create, assignAccess, loginAs,
    accounts, tenantSel, cSearch, cSize, cPage, sSearch, customerRows, cFiltered, cView, selectedTenants, cAllChosen, subRows, chooseAllTenants, setCSize, label,
    dialog, dialogBusy, dialogError, results, moveOwner, owners, closeDialog, openResellerStatus, openCustomerStatus, confirmStatus, openToCustomer, confirmToCustomer,
@@ -266,7 +269,7 @@ export default {
     <td class="chk"><input type="checkbox" v-model="selected" :value="row.accountId" :aria-label="row.username"></td>
     <td><span class="plesk-state" :class="row.enabled?'on':'off'" :title="statusText(row.enabled)" role="img" :aria-label="statusText(row.enabled)">{{row.enabled?'✓':'!'}}</span>
      <button type="button" class="linklike plesk-link" @click="openDetail(row)">{{row.username}}</button></td>
-    <td data-col="plan">{{row.planName||'—'}}</td><td>{{date(row.createdUtc)}}</td>
+    <td data-col="plan">{{row.planName||'—'}}<br v-if="row.planName"><small v-if="row.planName" data-role="plan-usage" :class="{overuse:websiteOver(row)}">{{websiteUsage(row)}}</small></td><td>{{date(row.createdUtc)}}</td>
     <td><button type="button" class="linklike plesk-link" @click="openDetail(row)">{{row.customerCount}}</button></td>
     <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="!row.enabled" :title="row.enabled?'':t('Tài khoản đang bị đình chỉ.','This account is suspended.')" @click="loginAs(row,'Reseller')">{{t('Đăng nhập là đại lý','Log in as reseller')}}</button></td>
    </tr></tbody></table></div>
@@ -356,6 +359,7 @@ export default {
     <section class="plesk-panel"><h3>{{t('Tài nguyên','Resources')}}</h3>
      <dl><dt>{{t('Gói dịch vụ','Service plan')}}</dt><dd data-panel="plan">{{detail.reseller.planName||t('Chưa có','None')}}
        <span class="plan-links"><button type="button" class="linklike plesk-link" data-action="change-plan" @click="openPlan(detail.reseller)">{{t('Thay đổi gói dịch vụ','Change service plan')}}</button> | <span class="plesk-link disabled" :title="planHint">{{t('Tùy biến','Customize')}}</span> | <span class="plesk-link disabled" :title="planHint">{{t('Mở khóa và Đồng bộ','Unlock and sync')}}</span></span></dd>
+      <dt v-if="detail.reseller.planName">{{t('Website theo gói','Websites vs plan')}}</dt><dd v-if="detail.reseller.planName" data-panel="plan-usage" :class="{overuse:websiteOver(detail.reseller)}">{{websiteUsage(detail.reseller)}}</dd>
       <dt>{{t('Khách hàng của đại lý','Reseller customers')}}</dt><dd>{{detail.reseller.customerCount}}</dd>
       <dt>{{t('Các thuê bao của đại lý','Reseller subscriptions')}}</dt><dd>{{detail.reseller.subscriptionCount}}</dd>
       <dt>{{t('Website','Websites')}}</dt><dd>{{detail.reseller.websiteCount}}</dd></dl>

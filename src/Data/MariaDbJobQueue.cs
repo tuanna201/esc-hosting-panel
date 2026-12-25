@@ -12,7 +12,8 @@ public sealed class ServerNotAssignedException() : Exception("Server is unavaila
 public sealed class WebsiteConflictException() : Exception("Website name or hostname already reserved.");
 public sealed class IdempotencyConflictException() : Exception("Idempotency key is already used for a different request.");
 public sealed class SubscriptionUnavailableException() : Exception("Hosting subscription is unavailable.");
-public sealed class SubscriptionQuotaExceededException() : Exception("Hosting subscription quota is exceeded.");
+public class SubscriptionQuotaExceededException() : Exception("Hosting subscription quota is exceeded.");
+public sealed class ResellerPlanQuotaExceededException : SubscriptionQuotaExceededException { }
 public sealed class SubscriptionServerConflictException() : Exception("Hosting subscription is already bound to another Windows server.");
 public sealed class SubscriptionStorageMigrationRequiredException() : Exception("Hosting subscription contains legacy storage that must be migrated before new allocations.");
 public sealed class FtpPortUnavailableException() : Exception("No FTPS port is available on the selected server.");
@@ -90,6 +91,7 @@ WHERE j.tenant_id=@tenant AND j.idempotency_key=@key FOR UPDATE";
                 quota = await MariaDbHostingQuota.LockSubscriptionAsync(connection, transaction, request.TenantId, request.SubscriptionId.Value, cancellationToken);
                 if (quota is null) throw new SubscriptionUnavailableException();
                 if (!await MariaDbHostingQuota.CanAddWebsiteAsync(connection, transaction, quota, cancellationToken)) throw new SubscriptionQuotaExceededException();
+                if (!await MariaDbHostingQuota.ResellerPlansAllowWebsiteAsync(connection, transaction, request.TenantId, cancellationToken)) throw new ResellerPlanQuotaExceededException();
                 if(autoSelect)
                 {
                     var selected=await MariaDbServerPlacement.SelectAsync(connection,transaction,request.TenantId,quota.SubscriptionId,cancellationToken);

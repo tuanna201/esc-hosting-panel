@@ -6,7 +6,7 @@ public sealed record TenantSummary(string TenantId, string DisplayName, DateTime
 public sealed record TenantMembership(Guid AccountId, string Username, string Role);
 public sealed record AdminCustomerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, string? TenantId, string? CustomerName, string? SubscriptionNames, string? Hostnames, int WebsiteCount, string? ServerIds, string? ResellerNames = null);
 
-public sealed record AdminResellerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, int CustomerCount, int SubscriptionCount, int WebsiteCount, Guid? PlanId = null, string? PlanName = null);
+public sealed record AdminResellerSummary(Guid AccountId, string Username, bool Enabled, DateTime CreatedUtc, int CustomerCount, int SubscriptionCount, int WebsiteCount, Guid? PlanId = null, string? PlanName = null, int? PlanMaxWebsites = null, int LiveWebsiteCount = 0);
 public sealed record AdminResellerCustomer(string TenantId, string DisplayName, DateTime CreatedUtc, int SubscriptionCount, int WebsiteCount);
 public sealed record AdminResellerSubscription(string TenantId, string CustomerName, string DisplayName, string Status, DateTime? EndsUtc);
 public sealed record AdminResellerDomain(string TenantId, string CustomerName, string Hostname, string Kind);
@@ -135,7 +135,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = ResellerSummarySql + " GROUP BY a.account_id,a.username,a.enabled,a.created_utc,rp.plan_id,sp.display_name ORDER BY a.username LIMIT 500";
+        cmd.CommandText = ResellerSummarySql + " GROUP BY a.account_id,a.username,a.enabled,a.created_utc,rp.plan_id,sp.display_name,sp.max_websites ORDER BY a.username LIMIT 500";
         var result = new List<AdminResellerSummary>();
         await using (var rows = await cmd.ExecuteReaderAsync(token))
             while (await rows.ReadAsync(token)) result.Add(ReadResellerSummary(rows));
@@ -154,7 +154,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         await using (var cmd = conn.CreateCommand())
         {
             cmd.Transaction = tx;
-            cmd.CommandText = ResellerSummarySql + " AND a.account_id=@id GROUP BY a.account_id,a.username,a.enabled,a.created_utc,rp.plan_id,sp.display_name";
+            cmd.CommandText = ResellerSummarySql + " AND a.account_id=@id GROUP BY a.account_id,a.username,a.enabled,a.created_utc,rp.plan_id,sp.display_name,sp.max_websites";
             cmd.Parameters.AddWithValue("@id", resellerId.ToString("D"));
             await using var rows = await cmd.ExecuteReaderAsync(token);
             if (await rows.ReadAsync(token)) summary = ReadResellerSummary(rows);
@@ -213,7 +213,8 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
     private const string ResellerSummarySql = """
         SELECT a.account_id,a.username,a.enabled,a.created_utc,
                COUNT(DISTINCT m.tenant_id),COUNT(DISTINCT hs.subscription_id),COUNT(DISTINCT w.site_id),
-               rp.plan_id,sp.display_name
+               rp.plan_id,sp.display_name,sp.max_websites,
+               COUNT(DISTINCT CASE WHEN w.deprovisioned_utc IS NULL THEN w.site_id END)
         FROM panel_accounts a
         LEFT JOIN reseller_plan_assignments rp ON rp.account_id=a.account_id
         LEFT JOIN hosting_service_plans sp ON sp.plan_id=rp.plan_id
@@ -227,7 +228,8 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
         Guid.Parse(rows.GetString(0)), rows.GetString(1), rows.GetBoolean(2),
         DateTime.SpecifyKind(rows.GetDateTime(3), DateTimeKind.Utc),
         checked((int)rows.GetInt64(4)), checked((int)rows.GetInt64(5)), checked((int)rows.GetInt64(6)),
-        rows.IsDBNull(7) ? null : Guid.Parse(rows.GetString(7)), rows.IsDBNull(8) ? null : rows.GetString(8));
+        rows.IsDBNull(7) ? null : Guid.Parse(rows.GetString(7)), rows.IsDBNull(8) ? null : rows.GetString(8),
+        rows.IsDBNull(9) ? null : checked((int)rows.GetInt64(9)), checked((int)rows.GetInt64(10)));
 
     // Assign (or clear, planId null) the shared hosting plan of a reseller account. Admin-only, one transaction, audited.
     public async Task<AccountStateResult> SetResellerPlanAsync(Guid actorId, Guid sessionId, Guid resellerId, Guid? planId, CancellationToken token = default)

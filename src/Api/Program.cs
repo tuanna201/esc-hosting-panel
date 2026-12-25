@@ -516,6 +516,12 @@ app.Use(async (context,next) =>
         context.Response.StatusCode=StatusCodes.Status409Conflict;
         await context.Response.WriteAsJsonAsync(new { code="subscription_unavailable" });
     }
+    catch (ResellerPlanQuotaExceededException)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode=StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code="reseller_plan_quota_exceeded" });
+    }
     catch (SubscriptionQuotaExceededException)
     {
         if (context.Response.HasStarted) throw;
@@ -1466,6 +1472,7 @@ if (accountAuthentication)
         catch (IdempotencyConflictException) { return Results.Conflict(new { code = "idempotency_conflict" }); }
         catch (WebsiteConflictException) { return Results.Conflict(new { code = "website_conflict" }); }
         catch (SubscriptionUnavailableException) { return Results.Conflict(new { code = "subscription_unavailable" }); }
+        catch (ResellerPlanQuotaExceededException) { return Results.Conflict(new { code = "reseller_plan_quota_exceeded" }); }
         catch (SubscriptionQuotaExceededException) { return Results.Conflict(new { code = "website_quota_exceeded" }); }
         catch (SubscriptionServerConflictException) { return Results.Conflict(new { code = "subscription_server_conflict" }); }
         catch (FtpPortUnavailableException) { return Results.Conflict(new { code = "ftp_port_unavailable" }); }

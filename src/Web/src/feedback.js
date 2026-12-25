@@ -23,6 +23,7 @@ const messages={
  server:['Máy chủ gặp lỗi. Kiểm tra lịch sử tác vụ trước khi thử lại. Nếu lỗi tiếp diễn, hãy liên hệ quản trị viên.','Server error. Check task history before retrying. Contact your administrator if it persists.'],
  unknown:['Chưa xác nhận được kết quả. Làm mới dữ liệu và kiểm tra lịch sử tác vụ.','Result not confirmed. Refresh and check task history.'],
  website_conflict:['Website hoặc tên miền bị trùng. Kiểm tra danh mục website.','Website conflict. Check existing sites and domains.'],
+ reseller_plan_quota_exceeded:['Đại lý đã dùng hết số website của gói dịch vụ. Gán gói lớn hơn cho đại lý hoặc gỡ website không dùng.','The reseller has used all websites allowed by its service plan. Assign a larger plan or remove unused websites.'],
  website_quota_exceeded:['Đã hết số website được phép. Chọn gói khác hoặc tăng hạn mức.','Website limit reached. Choose another plan or increase its limit.'],
  subscription_server_conflict:['Gói đăng ký thuộc máy chủ khác. Chọn đúng máy chủ của gói.','Select the server assigned to this subscription.'],
  subscription_unavailable:['Gói đăng ký chưa khả dụng. Kiểm tra trạng thái và thời hạn của gói.','Check subscription status and expiry.'],
