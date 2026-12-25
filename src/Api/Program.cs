@@ -21,7 +21,9 @@ builder.Logging.AddConsole();
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 65536);
 builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    options.AddFixedWindowLimiter("password-reset", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
+    // Per client address, so one caller cannot lock everyone else out of the reset pages.
+    options.AddPolicy("password-reset", context => RateLimitPartition.GetFixedWindowLimiter(context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+    options.AddPolicy("forgot-password", context => RateLimitPartition.GetFixedWindowLimiter(context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(10), QueueLimit = 0 }));
     options.AddFixedWindowLimiter("local-login", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("dns-check", limiter => { limiter.PermitLimit = 30; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("login-as", limiter => { limiter.PermitLimit = 20; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
@@ -58,6 +60,10 @@ if (productionSignIn &&
 var accountAuthentication = experimentalAuth || productionSignIn || productionAgentMtls;
 MariaDbAccountStore? accounts = null;
 MariaDbAccountAdminStore? accountAdmin = null;
+MariaDbMailSettingsStore? mailSettings = null;
+MariaDbPasswordResetStore? passwordResets = null;
+SecretBox? settingsBox = null;
+IMailSender mailSender = new SmtpMailSender();
 MariaDbTenantAdminStore? tenantAdmin = null;
 MariaDbContactProfileStore? contactProfiles = null;
 MariaDbWindowsServerStore? windowsServers = null;
@@ -147,10 +153,22 @@ if (accountAuthentication)
                 if (CryptographicOperations.FixedTimeEquals(key, mfaKey))
                     throw new InvalidOperationException("MFA key must be distinct from JWT key.");
                 totpProtector = new TotpSecretProtector(mfaKey, 1);
+                settingsBox = SecretBox.FromMasterKey(mfaKey);
             }
             finally { CryptographicOperations.ZeroMemory(mfaKey); }
         }
         totp = new MariaDbTotpStore(db, totpProtector);
+        var settingsKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_SETTINGS_KEY");
+        if (!string.IsNullOrWhiteSpace(settingsKeyConfig))
+        {
+            byte[] settingsKey;
+            try { settingsKey = Convert.FromBase64String(settingsKeyConfig); }
+            catch (FormatException) { throw new InvalidOperationException("Invalid settings key encoding."); }
+            try { settingsBox = new SecretBox(settingsKey); }
+            finally { CryptographicOperations.ZeroMemory(settingsKey); }
+        }
+        mailSettings = new MariaDbMailSettingsStore(db, settingsBox);
+        passwordResets = new MariaDbPasswordResetStore(db);
 
         var transferKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_TRANSFER_KEY");
         if (!string.IsNullOrWhiteSpace(transferKeyConfig))
@@ -598,6 +616,34 @@ if (accountAuthentication)
         if (productionSignIn) context.Response.Cookies.Delete(MariaDbTrustedDeviceStore.Cookie, DeviceCookieOptions(null));
         return Results.NoContent();
     }).RequireRateLimiting("password-reset");
+    // ---- Forgot password by e-mail -------------------------------------------------------------------------------
+    // The answer is always identical. Lookup, token creation and mail delivery run after the response, so neither
+    // content nor timing says whether the account exists, has an e-mail address or is enabled.
+    app.MapPost("/api/v1/auth/forgot-password", (ForgotPasswordRequest request, HttpContext context) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var identifier = request.Identifier;
+        _ = Task.Run(() => SendResetLinksAsync(identifier, false, null));
+        return Results.Accepted(value: new { status = "accepted" });
+    }).RequireRateLimiting("forgot-password");
+    app.MapPost("/api/v1/auth/reset-password/check", async (ResetTokenRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var info = await passwordResets!.InspectAsync(request.Token, token);
+        return Results.Ok(new { valid = info.Valid, needsMfa = info.Valid && info.NeedsMfa && !mfaDisabled });
+    }).RequireRateLimiting("password-reset");
+    app.MapPost("/api/v1/auth/reset-password/confirm", async (ResetConfirmRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var id = await totp!.ResetPasswordWithTokenAsync(request.Token, request.TotpCode, request.NewPassword, mfaDisabled, token);
+        if (id is null)
+        {
+            await LogDecision("anonymous", "auth.password.reset_email", "denied", token);
+            return Results.Unauthorized();
+        }
+        if (productionSignIn) context.Response.Cookies.Delete(MariaDbTrustedDeviceStore.Cookie, DeviceCookieOptions(null));
+        return Results.NoContent();
+    }).RequireRateLimiting("password-reset");
     app.MapPost("/api/v1/auth/login", async (LoginRequest request, HttpContext context, CancellationToken token) =>
     {
         context.Response.Headers.CacheControl = "no-store";
@@ -644,7 +690,7 @@ if (accountAuthentication)
                 deviceUntil = grant.ExpiresUtc;
             }
         }
-        return Results.Ok(SessionResponse(issued, account.Id, deviceUntil));
+        return Results.Ok(SessionResponse(issued, account.Id, deviceUntil, account.MustChangePassword));
     }).RequireRateLimiting("local-login");
     // Silent sign-in from a remembered device: no password, no authenticator code, but only inside the
     // device's MFA window. The cookie is HttpOnly + SameSite=Strict and the request must come from the panel origin.
@@ -668,7 +714,7 @@ if (accountAuthentication)
     app.MapPost("/api/v1/auth/session/extend", async (HttpContext context, CancellationToken token) =>
     {
         context.Response.Headers.CacheControl = "no-store";
-        var session = await ActiveSession(context, token);
+        var session = await ActiveSessionCore(context, token, true);
         if (session is null) return Results.Unauthorized();
         var extended = await sessions!.ExtendAsync(session.AccountId, session.SessionId, sessionPolicy, token);
         if (extended is null) return Results.Unauthorized();
@@ -2561,6 +2607,105 @@ if (accountAuthentication)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    // Administrator issues a temporary password for another account (customer, reseller or admin). Step-up: a fresh
+    // authenticator code, or the administrator's own password while ESC_PANEL_MFA_DISABLED=1 (no code exists then).
+    app.MapPost("/api/v1/admin/accounts/{accountId:guid}/temporary-password", async (Guid accountId, TemporaryPasswordRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var adminId = session.AccountId.ToString("D");
+        var target = accountId.ToString("D");
+        if (session.ImpersonatorId is not null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var adminName = await impersonation!.UsernameAsync(session.AccountId, token);
+        if (adminName is null || !await loginLimiter!.TryReserveAsync(adminName, token))
+        {
+            await LogDecision(adminId, "account.password.temporary", "denied", token, target);
+            return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+        }
+        var confirmed = mfaDisabled
+            ? await accounts!.VerifyPasswordAsync(session.AccountId, request.AdminPassword, token)
+            : totp is not null && await totp.ConsumeStepUpAsync(session.AccountId, request.TotpCode, token);
+        if (!confirmed)
+        {
+            await LogDecision(adminId, "account.password.temporary", "denied", token, target);
+            return Results.Json(new { code = mfaDisabled ? "password_required" : "mfa_required" }, statusCode: StatusCodes.Status403Forbidden);
+        }
+        var (result, issued) = await accountAdmin!.IssueTemporaryPasswordAsync(session.AccountId, session.SessionId, accountId, request.EnableAccount == true, token);
+        return result switch
+        {
+            AccountStateResult.Success => Results.Json(new { username = issued!.Username, temporaryPassword = issued.Password }),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    }).RequireRateLimiting("local-login");
+    // ---- Outgoing mail settings (administrators only) --------------------------------------------------------------
+    app.MapGet("/api/v1/admin/settings/email", async (HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!await accountAdmin!.IsAdminAsync(session.AccountId, session.SessionId, token)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var (effective, source) = await EffectiveMailAsync(token);
+        return Results.Ok(new
+        {
+            configured = effective is not null, source, canStorePassword = mailSettings!.CanStorePassword, linkHost = signInHost,
+            settings = await mailSettings.GetAsync(token),
+            effective = effective is null ? null : new { effective.Host, effective.Port, effective.TlsMode, effective.Username, effective.FromAddress, effective.FromName }
+        });
+    });
+    app.MapPut("/api/v1/admin/settings/email", async (MailSettingsRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!await accountAdmin!.IsAdminAsync(session.AccountId, session.SessionId, token)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var next = new MailSettings(request.Host?.Trim() ?? "", request.Port ?? 587, request.TlsMode ?? "starttls", string.IsNullOrWhiteSpace(request.Username) ? null : request.Username.Trim(), null, request.FromAddress?.Trim() ?? "", request.FromName?.Trim());
+        if (next.Validate() is { } bad) return Results.Json(new { code = "invalid_" + bad }, statusCode: StatusCodes.Status400BadRequest);
+        if (!string.IsNullOrEmpty(request.Password) && !mailSettings!.CanStorePassword) return Results.Json(new { code = "no_settings_key" }, statusCode: StatusCodes.Status409Conflict);
+        if (!await mailSettings!.SaveAsync(session.AccountId, next, request.Password, token)) return Results.Json(new { code = "invalid_password" }, statusCode: StatusCodes.Status400BadRequest);
+        return Results.NoContent();
+    }).RequireRateLimiting("local-login");
+    app.MapPost("/api/v1/admin/settings/email/test", async (MailTestRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!await accountAdmin!.IsAdminAsync(session.AccountId, session.SessionId, token)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (!MailSettings.ValidAddress(request.To)) return Results.Json(new { code = "invalid_to" }, statusCode: StatusCodes.Status400BadRequest);
+        var (effective, _) = await EffectiveMailAsync(token);
+        if (effective is null) return Results.Json(new { code = "not_configured" }, statusCode: StatusCodes.Status409Conflict);
+        var message = PasswordResetEmail.BuildTest();
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            await mailSender.SendAsync(effective, request.To!, message.Subject, message.Text, message.Html, timeout.Token);
+            await LogDecision(session.AccountId.ToString("D"), "settings.mail.test", "success", token);
+            return Results.Ok(new { sent = true });
+        }
+        catch (Exception ex) when (ex is System.Net.Mail.SmtpException or IOException or OperationCanceledException or ArgumentException or System.Net.Sockets.SocketException)
+        {
+            // Only the exception type is reported; the message can echo server banners or credentials hints.
+            await LogDecision(session.AccountId.ToString("D"), "settings.mail.test", "failure", token);
+            return Results.Json(new { code = "send_failed", error = ex.GetType().Name }, statusCode: StatusCodes.Status502BadGateway);
+        }
+    }).RequireRateLimiting("local-login");
+    // Administrator sends the "set your password" mail to an enabled account that has a contact e-mail (invite after
+    // a Plesk import, or help for a locked-out customer). The link is never shown to the administrator.
+    app.MapPost("/api/v1/admin/accounts/{accountId:guid}/reset-email", async (Guid accountId, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!await accountAdmin!.IsAdminAsync(session.AccountId, session.SessionId, token)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var (effective, _) = await EffectiveMailAsync(token);
+        if (effective is null || PasswordResetEmail.Link(signInHost, new string('a', 43)) is null) return Results.Json(new { code = "not_configured" }, statusCode: StatusCodes.Status409Conflict);
+        var name = await impersonation!.UsernameAsync(accountId, token);
+        if (name is null) return Results.NotFound();
+        var sent = await SendResetLinksAsync(name, true, session.AccountId);
+        return sent ? Results.NoContent() : Results.Json(new { code = "no_email_or_disabled" }, statusCode: StatusCodes.Status409Conflict);
+    }).RequireRateLimiting("local-login");
     app.MapPut("/api/v1/admin/accounts/{accountId:guid}/enabled", async (Guid accountId, AccountStateRequest request, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2591,9 +2736,35 @@ if (accountAuthentication)
         await LogDecision(session.AccountId.ToString("D"), "auth.session.revoke", "success", token);
         return Results.NoContent();
     });
+    // Owner picks a new password: finishes an administrator-issued temporary password, or a voluntary change.
+    app.MapPost("/api/v1/auth/change-password", async (ChangePasswordRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSessionCore(context, token, true);
+        if (session is null) return Results.Unauthorized();
+        var id = session.AccountId.ToString("D");
+        if (session.ImpersonatorId is not null)
+        {
+            await LogDecision(id, "auth.password.change", "denied", token);
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+        var name = await impersonation!.UsernameAsync(session.AccountId, token);
+        if (name is null || !await loginLimiter!.TryReserveAsync(name, token))
+        {
+            await LogDecision(id, "auth.password.change", "denied", token);
+            return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+        }
+        if (!await accounts!.ChangePasswordAsync(session.AccountId, session.SessionId, request.CurrentPassword, request.NewPassword, token))
+        {
+            await LogDecision(id, "auth.password.change", "denied", token);
+            return Results.Unauthorized();
+        }
+        if (productionSignIn) context.Response.Cookies.Delete(MariaDbTrustedDeviceStore.Cookie, DeviceCookieOptions(null));
+        return Results.NoContent();
+    }).RequireRateLimiting("local-login");
     app.MapPost("/api/v1/auth/logout", async (HttpContext context, CancellationToken token) =>
     {
-        var session = await ActiveSession(context, token);
+        var session = await ActiveSessionCore(context, token, true);
         if (session is null) return Results.Unauthorized();
         // Signing out on purpose also forgets this browser, otherwise the next page load would sign in again.
         if (productionSignIn && context.Request.Cookies[MariaDbTrustedDeviceStore.Cookie] is { } deviceCookie)
@@ -2610,10 +2781,10 @@ if (accountAuthentication)
     });
     app.MapGet("/api/v1/auth/me", async (HttpContext context, CancellationToken token) =>
     {
-        var id = (await ActiveSession(context, token))?.AccountId;
+        var id = (await ActiveSessionCore(context, token, true))?.AccountId;
         if (id is null) return Results.Unauthorized();
         var principal = await principals!.LoadAsync(id.Value, token);
-        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds, signInOnly = productionSignIn && !productionAdmin, mfaDisabled });
+        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds, signInOnly = productionSignIn && !productionAdmin, mfaDisabled, mustChangePassword = await accounts!.MustChangePasswordAsync(id.Value, token) });
     });
 }
 if (agentMtls)
@@ -3141,19 +3312,71 @@ bool SameOrigin(HttpContext context) =>
     signInHost is not null && string.Equals(context.Request.Headers.Origin.ToString(), "https://" + signInHost, StringComparison.OrdinalIgnoreCase);
 CookieOptions DeviceCookieOptions(TimeSpan? maxAge) =>
     new() { Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict, MaxAge = maxAge };
-object SessionResponse(IssuedSession issued, Guid accountId, DateTimeOffset? deviceUntil) => new
+// Environment override, then the admin-edited row, then the alert SMTP variables (reuse of the existing sender setup).
+async Task<(MailSettings? Settings, string Source)> EffectiveMailAsync(CancellationToken token)
 {
+    var host = config["ESC_PANEL_SMTP_HOST"];
+    if (!string.IsNullOrWhiteSpace(host))
+    {
+        var env = new MailSettings(host.Trim(), int.TryParse(config["ESC_PANEL_SMTP_PORT"], out var p) ? p : 587, (config["ESC_PANEL_SMTP_TLS"] ?? "starttls").Trim().ToLowerInvariant(),
+            config["ESC_PANEL_SMTP_USER"], PanelSecretSource.Read(config, "ESC_PANEL_SMTP_PASSWORD"), config["ESC_PANEL_SMTP_FROM"] ?? "", config["ESC_PANEL_SMTP_FROM_NAME"]);
+        return env.Validate() is null ? (env, "env") : (null, "env_invalid");
+    }
+    if (mailSettings is not null && await mailSettings.LoadForSendAsync(token) is { } stored) return (stored, "db");
+    var alertHost = config["ESC_PANEL_ALERT_SMTP_HOST"];
+    if (!string.IsNullOrWhiteSpace(alertHost) && !string.IsNullOrWhiteSpace(config["ESC_PANEL_ALERT_FROM"]))
+    {
+        var alert = new MailSettings(alertHost.Trim(), int.TryParse(config["ESC_PANEL_ALERT_SMTP_PORT"], out var ap) ? ap : 587, "starttls", config["ESC_PANEL_ALERT_SMTP_USER"], PanelSecretSource.Read(config, "ESC_PANEL_ALERT_SMTP_PASSWORD"), config["ESC_PANEL_ALERT_FROM"]!, null);
+        if (alert.Validate() is null) return (alert, "alert");
+    }
+    return (null, "none");
+}
+// Returns true when at least one mail was handed to the SMTP server. Never throws; failures are logged without addresses.
+async Task<bool> SendResetLinksAsync(string? identifier, bool ignoreHourlyCap, Guid? requestedBy)
+{
+    try
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var (effective, _) = await EffectiveMailAsync(cts.Token);
+        if (effective is null || signInHost is null)
+        {
+            app.Logger.LogWarning("Password reset requested but no mail settings or {Setting} are configured.", "ESC_PANEL_SIGNIN_HTTPS_HOST");
+            return false;
+        }
+        var links = await passwordResets!.IssueAsync(identifier, ignoreHourlyCap, cts.Token);
+        var delivered = false;
+        foreach (var link in links)
+        {
+            var url = PasswordResetEmail.Link(signInHost, link.Token);
+            if (url is null) continue;
+            var message = PasswordResetEmail.Build(url, link.Username, (int)MariaDbPasswordResetStore.Lifetime.TotalMinutes);
+            await mailSender.SendAsync(effective, link.Email, message.Subject, message.Text, message.Html, cts.Token);
+            delivered = true;
+            await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, (requestedBy ?? link.AccountId).ToString("D"), "auth.password.reset_mail", link.AccountId.ToString("D"), "success", Guid.NewGuid()), cts.Token);
+        }
+        return delivered;
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogWarning("Password reset mail failed ({Type}).", ex.GetType().Name);
+        return false;
+    }
+}
+object SessionResponse(IssuedSession issued, Guid accountId, DateTimeOffset? deviceUntil, bool mustChangePassword = false) => new
+{
+    mustChangePassword,
     accessToken = issued.AccessToken,
     expiresIn = (int)Math.Max(0, (issued.ExpiresUtc - DateTime.UtcNow).TotalSeconds),
     expiresUtc = issued.ExpiresUtc,
     maxExpiresUtc = issued.TokenExpiresUtc,
     deviceUntil
 };
-async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token)
+Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationToken token) => ActiveSessionCore(context, token, false);
+async Task<ValidatedSession?> ActiveSessionCore(HttpContext context, CancellationToken token, bool allowPasswordChange)
 {
     var authorization = context.Request.Headers.Authorization.ToString();
     var session = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.ValidateSession(authorization[7..]) : null;
-    return session is not null && await sessions!.IsActiveAsync(session.AccountId, session.SessionId, session.ImpersonatorId is not null, token) ? session : null;
+    return session is not null && await sessions!.IsActiveAsync(session.AccountId, session.SessionId, session.ImpersonatorId is not null, allowPasswordChange, token) ? session : null;
 }
 async Task<PartnerApiPrincipal?> PartnerPrincipal(HttpContext context,CancellationToken token)
 {
@@ -3241,6 +3464,13 @@ public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateT
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record AgentSubscriptionPurgeCompletion(Guid LeaseToken, bool Success, IReadOnlyList<Esc.Panel.Core.PurgeItemReport>? Items);
+public record ForgotPasswordRequest(string? Identifier);
+public record ResetTokenRequest(string? Token);
+public record ResetConfirmRequest(string? Token, string? TotpCode, string? NewPassword);
+public record MailSettingsRequest(string? Host, int? Port, string? TlsMode, string? Username, string? Password, string? FromAddress, string? FromName);
+public record MailTestRequest(string? To);
+public record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
+public record TemporaryPasswordRequest(string? TotpCode, string? AdminPassword, bool? EnableAccount);
 public record PasswordResetRequest(string? Username, string? RecoveryCode, string? TotpCode, string? NewPassword);
 public record LoginAsRequest(Guid? TargetAccountId, string? TotpCode = null);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null, bool RememberBrowser = false);

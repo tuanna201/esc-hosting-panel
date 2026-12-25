@@ -245,6 +245,11 @@ if (!PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "GET", "/assets/index-ab_c.js") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/login") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/reset-password") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/change-password") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/forgot-password") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/reset-password/confirm") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/admin/settings/email") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/admin/accounts/00000000-0000-0000-0000-000000000001/temporary-password") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/session/extend") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/device/resume") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/api/v1/auth/devices") ||

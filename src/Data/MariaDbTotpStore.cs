@@ -206,6 +206,53 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
         return id;
     }
 
+
+    // Email reset link: the token proves control of the mailbox; an enrolled authenticator is still required unless
+    // MFA is switched off (ESC_PANEL_MFA_DISABLED). Same effects as the recovery-code reset, plus every other link dies.
+    public async Task<Guid?> ResetPasswordWithTokenAsync(string? resetToken, string? code, string? newPassword, bool mfaDisabled, CancellationToken token = default)
+    {
+        if (!MariaDbPasswordResetStore.WellFormed(resetToken) || newPassword is not { Length: >= 12 and <= 1024 } || string.IsNullOrWhiteSpace(newPassword)) return null;
+        var hash = new PasswordCredentials().Hash(newPassword);
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.Parameters.AddWithValue("@d", MariaDbPasswordResetStore.Digest(resetToken));
+        cmd.CommandText = "SELECT p.account_id FROM password_reset_tokens p JOIN panel_accounts a ON a.account_id=p.account_id AND a.enabled=1 WHERE p.token_digest=@d AND p.used_utc IS NULL AND p.expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";
+        Guid id;
+        await using (var reader = await cmd.ExecuteReaderAsync(token))
+        {
+            if (!await reader.ReadAsync(token)) return null;
+            id = Guid.Parse(reader.GetString(0));
+        }
+        var row = await ReadAsync(conn, tx, id, token);
+        if (row?.Enabled == true && !mfaDisabled)
+        {
+            if (code is not { Length: 6 } || !code.All(char.IsAsciiDigit) || Match(id, row, code) is not long counter) return null;
+            cmd.Parameters.AddWithValue("@counter", counter);
+            cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+            cmd.CommandText = "UPDATE account_totp SET last_counter=@counter WHERE account_id=@id AND enabled=1 AND last_counter<@counter";
+            if (await cmd.ExecuteNonQueryAsync(token) != 1) return null;
+        }
+        else cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+        cmd.Parameters.AddWithValue("@hash", hash);
+        cmd.CommandText = "UPDATE panel_accounts SET password_hash=@hash,must_change_password=0 WHERE account_id=@id AND enabled=1";
+        if (await cmd.ExecuteNonQueryAsync(token) != 1) return null;
+        cmd.CommandText = "UPDATE password_reset_tokens SET used_utc=UTC_TIMESTAMP(6) WHERE account_id=@id AND used_utc IS NULL";
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@id AND revoked_utc IS NULL";
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.CommandText = "UPDATE panel_trusted_devices SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@id AND revoked_utc IS NULL";
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.CommandText = "DELETE FROM account_login_limits WHERE account_id=@id";
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.CommandText = "INSERT INTO audit_events(event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES(UUID(),UTC_TIMESTAMP(6),@id,'auth.password.reset_email',@id,'success',UUID())";
+        await cmd.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return id;
+    }
+
     private static async Task<bool> ConsumeRecoveryCodeAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, string code, CancellationToken token)
     {
         if (code.Length != 32 || !code.All(char.IsAsciiHexDigit)) return false;

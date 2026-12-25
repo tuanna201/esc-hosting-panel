@@ -25,16 +25,20 @@ public sealed class MariaDbSessionStore(string connectionString)
     // that started it is, and the token's "impersonator" claim must agree with the session row.
     public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, CancellationToken token = default) => await IsActiveAsync(accountId, sessionId, false, token);
 
-    public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, bool impersonation, CancellationToken token = default)
+    public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, bool impersonation, CancellationToken token = default) => await IsActiveAsync(accountId, sessionId, impersonation, false, token);
+
+    // allowPasswordChange: true only for the few routes an account with a temporary password may call.
+    public async Task<bool> IsActiveAsync(Guid accountId, Guid sessionId, bool impersonation, bool allowPasswordChange, CancellationToken token = default)
     {
         if (accountId == Guid.Empty || sessionId == Guid.Empty) return false;
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) AND (s.impersonator_session_id IS NOT NULL)=@imp AND (s.impersonator_session_id IS NULL OR EXISTS (SELECT 1 FROM panel_sessions p JOIN panel_accounts pa ON pa.account_id=p.account_id AND pa.enabled=1 AND pa.role_name='Admin' WHERE p.session_id=s.impersonator_session_id AND p.account_id=s.impersonator_account_id AND p.impersonator_session_id IS NULL AND p.revoked_utc IS NULL AND p.expires_utc>UTC_TIMESTAMP(6)))";
+        cmd.CommandText = "SELECT 1 FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 AND (a.must_change_password=0 OR @pending=1) WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) AND (s.impersonator_session_id IS NOT NULL)=@imp AND (s.impersonator_session_id IS NULL OR EXISTS (SELECT 1 FROM panel_sessions p JOIN panel_accounts pa ON pa.account_id=p.account_id AND pa.enabled=1 AND pa.role_name='Admin' WHERE p.session_id=s.impersonator_session_id AND p.account_id=s.impersonator_account_id AND p.impersonator_session_id IS NULL AND p.revoked_utc IS NULL AND p.expires_utc>UTC_TIMESTAMP(6)))";
         cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
         cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
         cmd.Parameters.AddWithValue("@imp", impersonation);
+        cmd.Parameters.AddWithValue("@pending", allowPasswordChange ? 1 : 0);
         return await cmd.ExecuteScalarAsync(token) is not null;
     }
 
