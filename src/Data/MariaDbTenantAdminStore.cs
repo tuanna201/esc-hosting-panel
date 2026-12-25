@@ -104,7 +104,7 @@ public sealed class MariaDbTenantAdminStore(string connectionString)
             LEFT JOIN hosting_domains d ON d.site_id=w.site_id
             LEFT JOIN tenant_servers ts ON ts.tenant_id=t.tenant_id
             WHERE a.role_name='Customer'
-            GROUP BY a.account_id,a.username,a.enabled,a.created_utc,rp.plan_id,sp.display_name,t.tenant_id,t.display_name
+            GROUP BY a.account_id,a.username,a.enabled,a.created_utc,t.tenant_id,t.display_name
             ORDER BY MAX(COALESCE(t.created_utc,a.created_utc)) DESC,a.username
             LIMIT 500
             """;
