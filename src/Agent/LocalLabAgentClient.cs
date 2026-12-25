@@ -313,21 +313,21 @@ public sealed partial class LocalLabAgentClient : IDisposable
                         lease.HttpRules.Select(r => new IisWebRulesAction.Rule(r.RuleId, r.Kind, r.SourcePath, r.TargetValue, r.StatusCode)).ToArray());
                 else if (lease.Kind == "syncTransfer")
                 {
-                    if (lease.TransferAccess.Count is < 1 or > 2 ||
-                        lease.TransferAccess.Any(a => a.Protocol is not ("ftp" or "sftp")) ||
-                        lease.TransferAccess.Select(a => a.Protocol).Distinct().Count() != lease.TransferAccess.Count)
+                    var sftpRows = lease.TransferAccess.Where(a => a.Protocol == "sftp").ToArray();
+                    var ftpRows = lease.TransferAccess.Where(a => a.Protocol == "ftp").ToArray();
+                    if (lease.TransferAccess.Count is < 1 or > 52 || sftpRows.Length > 1 || sftpRows.Length + ftpRows.Length != lease.TransferAccess.Count)
                         throw new InvalidOperationException("Invalid transfer profiles.");
-                    var sftp = lease.TransferAccess.SingleOrDefault(a => a.Protocol == "sftp");
+                    var sftp = sftpRows.SingleOrDefault();
                     if (sftp is not null)
                         WindowsSftpAccessAction.Apply(lease.SiteId, siteParent, lease.DocumentRoot,
                             [new WindowsSftpAccessAction.Profile(sftp.AccessId, sftp.Protocol, sftp.LoginName, sftp.SshPublicKey, sftp.Enabled)]);
-                    var ftp = lease.TransferAccess.SingleOrDefault(a => a.Protocol == "ftp");
-                    if (ftp is not null)
+                    if (ftpRows.Length > 0)
                     {
-                        if (ftp.ListenPort is null) throw new InvalidOperationException("FTP profile is missing a listen port.");
-                        var ftpResult = WindowsFtpAccessAction.Apply(lease.SiteId, lease.PrimaryHostname, siteParent, lease.DocumentRoot,
-                            new WindowsFtpAccessAction.Profile(ftp.AccessId, ftp.LoginName, ftp.ListenPort.Value, ftp.Enabled));
-                        if (ftpResult is not null)
+                        var port = ftpRows.Select(a => a.ListenPort).Distinct().ToArray();
+                        if (port.Length != 1 || port[0] is null) throw new InvalidOperationException("FTP accounts must share one listen port.");
+                        var issued = WindowsFtpAccessAction.Apply(lease.SiteId, lease.PrimaryHostname, siteParent, lease.DocumentRoot, port[0]!.Value,
+                            ftpRows.Select(a => new WindowsFtpAccessAction.Account(a.AccessId, a.LoginName, a.HomeDir, a.Permission, a.Enabled, a.IssuePassword, a.Remove)).ToArray());
+                        foreach (var ftpResult in issued)
                         {
                             using var secret = await http.PostAsJsonAsync($"/agent/v1/transfer-access/{ftpResult.AccessId:D}/credential",
                                 new { operationId = lease.OperationId, leaseToken = lease.LeaseToken, password = ftpResult.Password }, cancellationToken);
@@ -750,9 +750,22 @@ public sealed partial class LocalLabAgentClient : IDisposable
             return LabAgentResult.NeedsAttention;
         }
 
+        // The panel names the Let's Encrypt environment; the Agent must opt in separately before it will touch production.
+        string directoryName;
+        try { directoryName = Esc.Panel.Core.AcmeDirectory.Parse(lease.AcmeDirectory); } catch (ArgumentException) { directoryName = "invalid"; }
+        if (directoryName == "invalid" ||
+            (directoryName == Esc.Panel.Core.AcmeDirectory.Production &&
+             (!Esc.Panel.Core.AcmeDirectory.AgentAllowsProduction(Environment.GetEnvironmentVariable("ESC_AGENT_ACME_PRODUCTION")) ||
+              !Esc.Panel.Core.AcmeDirectory.ProductionKeyFileName(protectedAccountKeyFile))))
+        {
+            using var refused = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/fail",
+                new { leaseToken = lease.LeaseToken, errorCode = "acme-production-not-allowed" }, cancellationToken);
+            refused.EnsureSuccessStatusCode();
+            return LabAgentResult.NeedsAttention;
+        }
         try
         {
-            var issued = await AcmeStagingIssuer.IssueAsync(lease.SiteId, lease.Hostname, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion), lease.DocumentRoot, accountEmail, protectedAccountKeyFile, cancellationToken);
+            var issued = await AcmeStagingIssuer.IssueAsync(lease.SiteId, lease.Hostname, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion), lease.DocumentRoot, accountEmail, protectedAccountKeyFile, Esc.Panel.Core.AcmeDirectory.UriFor(directoryName), cancellationToken);
             using var report = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/complete",
                 new { leaseToken = lease.LeaseToken, certificateSha256 = issued.Sha256, notAfterUtc = issued.NotAfterUtc }, cancellationToken);
             report.EnsureSuccessStatusCode();
@@ -769,6 +782,49 @@ public sealed partial class LocalLabAgentClient : IDisposable
             catch { }
             return LabAgentResult.NeedsAttention;
         }
+    }
+
+    private sealed record LabSslUploadLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string PfxBase64, string PfxPassword, DateTime ExpiresUtc);
+
+    // Customer-uploaded certificate: claim (the panel deletes its sealed copy on claim), install through the SNI binding action, report.
+    // Gated by ESC_AGENT_SSL_UPLOAD=1 in the loop and again inside Install. The PFX bytes and password are never logged or written to disk here.
+    internal async Task<LabAgentResult> RunSslUploadOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var response = await http.PostAsync("/agent/v1/ssl-uploads/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent || response.StatusCode == HttpStatusCode.NotFound) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabSslUploadLease>(cancellationToken) ?? throw new InvalidOperationException("Missing upload order.");
+        byte[]? pfx = null;
+        try
+        {
+            if (lease.OrderId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.SiteId == Guid.Empty ||
+                SiteValidator.Validate(new SiteRequest("ssl", lease.Hostname, 80)).Count != 0 ||
+                lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(1))
+            {
+                await ReportSslFailureAsync(lease.OrderId, lease.LeaseToken, "invalid-upload-lease", cancellationToken);
+                return LabAgentResult.NeedsAttention;
+            }
+            pfx = Convert.FromBase64String(lease.PfxBase64);
+            var installed = IisSslBindingAction.Install(lease.SiteId, lease.Hostname, pfx, lease.PfxPassword, uploaded: true);
+            using var report = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/complete",
+                new { leaseToken = lease.LeaseToken, certificateSha256 = installed.Sha256, notAfterUtc = installed.NotAfterUtc }, cancellationToken);
+            report.EnsureSuccessStatusCode();
+            return LabAgentResult.Succeeded;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            try { await ReportSslFailureAsync(lease.OrderId, lease.LeaseToken, "upload-install-failed", CancellationToken.None); } catch { }
+            return LabAgentResult.NeedsAttention;
+        }
+        finally { if (pfx is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(pfx); }
+    }
+
+    private async Task ReportSslFailureAsync(Guid orderId, Guid leaseToken, string code, CancellationToken cancellationToken)
+    {
+        using var fail = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{orderId:D}/fail", new { leaseToken, errorCode = code }, cancellationToken);
+        fail.EnsureSuccessStatusCode();
     }
 
     private sealed record LabServiceCommandLease(Guid CommandId,Guid LeaseToken,string Service,string Action,DateTime ExpiresUtc);
@@ -791,9 +847,9 @@ public sealed partial class LocalLabAgentClient : IDisposable
     private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Scope, string DocumentRoot, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
     private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc, long? UploadSizeBytes = null, string? UploadSha256 = null);
-    private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
+    private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc, string? AcmeDirectory = null);
     private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
-    private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
+    private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled, string HomeDir = "", string Permission = "readwrite", bool IssuePassword = false, bool Remove = false);
     private sealed record LabWebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
     private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules, IReadOnlyList<LabWebsiteTransferLease> TransferAccess, IReadOnlyList<LabWebsiteScheduledTaskLease> ScheduledTasks);
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, Guid? SubscriptionId, int StorageLayoutVersion, int? DiskQuotaMb, SiteRequest? Site, DateTime ExpiresUtc);

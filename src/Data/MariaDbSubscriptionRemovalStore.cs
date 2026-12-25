@@ -29,10 +29,15 @@ public sealed class MariaDbSubscriptionRemovalStore(string connectionString,bool
         return results;
     }
 
+    /// <summary>Queues the same paced removal for one subscription on behalf of a confirmed reseller removal (no new admin session).</summary>
+    public Task<SubscriptionRemovalResult?> RequestForResellerRemovalAsync(Guid requestedBy,Guid subscriptionId,TimeSpan grace,Guid correlation,CancellationToken token=default)
+        =>RequestOneAsync(requestedBy,Guid.Empty,subscriptionId,grace,correlation,token);
+
     private async Task<SubscriptionRemovalResult?> RequestOneAsync(Guid accountId,Guid sessionId,Guid subscriptionId,TimeSpan grace,Guid correlation,CancellationToken token)
     {
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
-        if(!await IsActiveAdminAsync(conn,tx,accountId,sessionId,token))return null;
+        // sessionId==Guid.Empty is only used by the reseller removal worker, which acts for an administrator who already confirmed the request.
+        if(sessionId!=Guid.Empty&&!await IsActiveAdminAsync(conn,tx,accountId,sessionId,token))return null;
         SubscriptionRemovalResult R(string outcome,Guid? removal=null)=>new(subscriptionId,outcome,removal);
         await using(var sub=conn.CreateCommand())
         {

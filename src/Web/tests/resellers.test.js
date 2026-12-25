@@ -100,18 +100,39 @@ test('cancelling a dialog changes nothing',async()=>{
  assert.equal(calls.length,0);
 });
 
-test('removing a reseller shows the confirmation but never calls the API',async()=>{
- const calls=stubFetch(()=>({body:rows}));
+test('removing a reseller needs the server flag, the typed username and (with MFA) a code before the API is called',async()=>{
+ const info={enabled:true,mfaRequired:true,preview:{username:'bob',tenants:[{tenantId:'t1',displayName:'Acme',mode:'remove',subscriptionCount:2},{tenantId:'t2',displayName:'Shared',mode:'keep',subscriptionCount:1}],subscriptionCount:2,websiteCount:1,accountsDeleted:1,accountsUnlinked:0},status:null};
+ const calls=stubFetch((url,init)=>url.endsWith('/removal')&&(init?.method??'GET')==='GET'?{body:info}:{body:{outcome:'requested'}});
  const ui=page();
- assert.equal(ui.resellerRemoveSupported,false);
+ assert.equal(ui.resellerRemoveSupported,true);
  ui.openRemove([rows[1]]);
  assert.equal(ui.dialog.value.kind,'remove');
- assert.equal(await ui.confirmRemove(),false);
- assert.equal(calls.length,0);
+ await new Promise(r=>setTimeout(r,0));
+ assert.equal(calls.length,1);
+ assert.match(calls[0].url,/\/resellers\/.+\/removal$/);
+ assert.equal(await ui.confirmRemove(),false,'locked until the username is typed');
+ ui.removalTyped.value=rows[1].username;
+ assert.equal(await ui.confirmRemove(),false,'locked until the authenticator code is typed');
+ ui.removalCode.value='123456';
+ assert.equal(ui.removalOk.value,true);
+ assert.equal(calls.length,1);
  const html=ResellersPage.template;
  assert.match(html,/Có, gỡ bỏ/);
- assert.match(html,/data-action="confirm-remove" :disabled="!resellerRemoveSupported"/);
+ assert.match(html,/data-action="confirm-remove" :disabled="!removalOk\|\|dialogBusy"/);
  assert.match(html,/cùng toàn bộ của họ gói dịch vụ, khách hàng và thuê bao không/);
+});
+
+test('removal stays locked when the server flag is off or for a customer',async()=>{
+ const info={enabled:false,mfaRequired:false,preview:{username:'bob',tenants:[],subscriptionCount:0,websiteCount:0,accountsDeleted:0,accountsUnlinked:0},status:null};
+ const calls=stubFetch(()=>({body:info}));
+ const ui=page();
+ ui.openRemove([rows[1]]);
+ await new Promise(r=>setTimeout(r,0));
+ ui.removalTyped.value=rows[1].username;
+ assert.equal(await ui.confirmRemove(),false);
+ ui.openRemove([rows[1]],'customer');
+ assert.equal(await ui.confirmRemove(),false);
+ assert.equal(calls.filter(c=>(c.init?.method??'GET')!=='GET').length,0);
 });
 
 const detail={reseller:rows[0],

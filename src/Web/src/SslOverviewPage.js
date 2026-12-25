@@ -38,13 +38,15 @@ export default {
   }
   onMounted(load);
   const rows = computed(() => filterRows(data.value?.items, status.value, text.value));
+  const acmeProduction = computed(() => data.value?.acmeDirectory === 'production');
   const counts = computed(() => data.value?.counts || {});
   const attention = computed(() => (data.value?.items || []).filter(r => needsAttention(r.status)).length);
   const date = v => v ? new Date(v).toLocaleDateString(props.lang === 'vi' ? 'vi-VN' : 'en-US') : '—';
-  return { data, busy, error, status, text, rows, counts, attention, load, t, date, statusLabel, daysText, STATUS_ORDER };
+  return { acmeProduction, data, busy, error, status, text, rows, counts, attention, load, t, date, statusLabel, daysText, STATUS_ORDER };
  },
  template: `<section data-page="ssl-overview"><h2>{{t('Chứng chỉ SSL','SSL certificates')}}</h2>
  <p class="notice">{{t('Chỉ đọc. Hiển thị chứng chỉ phát hành qua ACME của từng website, ngày hết hạn và trạng thái tự gia hạn. Chứng chỉ do khách tự tải lên chưa được hỗ trợ. Việc gia hạn chạy bằng bộ lập lịch riêng (ESC_PANEL_SSL_RENEWAL_SCHEDULER=1); trang này không phát hành hay cài chứng chỉ.','Read only. Shows each website\\'s ACME certificate, expiry and auto-renew state. Customer-uploaded certificates are not supported. Renewal runs from a separate scheduler (ESC_PANEL_SSL_RENEWAL_SCHEDULER=1); this page never issues or installs certificates.')}}</p>
+ <p v-if="data" data-role="acme-directory" :class="acmeProduction?'':'warn'"><strong>{{acmeProduction?t('Let\'s Encrypt: PRODUCTION','Let\'s Encrypt: PRODUCTION'):t('Let\'s Encrypt: STAGING (chứng chỉ thử, trình duyệt không tin cậy)','Let\'s Encrypt: STAGING (test certificates, browsers do not trust them)')}}</strong> · {{t('Đổi bằng ESC_PANEL_ACME_DIRECTORY trên panel; production còn cần ESC_AGENT_ACME_PRODUCTION=1 trên Agent và khóa tài khoản riêng. Panel từ chối đơn khi sắp chạm giới hạn của Let\'s Encrypt (4 chứng chỉ/tuần/tên miền, 4 lần lỗi/giờ).','Switch with ESC_PANEL_ACME_DIRECTORY on the panel; production also needs ESC_AGENT_ACME_PRODUCTION=1 on the Agent and a separate account key. The panel refuses orders close to the Let\'s Encrypt limits (4 certificates/week/hostname, 4 failures/hour).')}}</p>
  <p v-if="data" data-role="ssl-summary" :class="attention?'warn':''"><strong>{{attention}}</strong> {{t('website cần chú ý','websites need attention')}} · <span v-for="s in STATUS_ORDER" :key="s" v-show="counts[s]">{{statusLabel(s,lang)}}: {{counts[s]}} · </span></p>
  <form class="customer-list-toolbar" @submit.prevent="load">
   <label>{{t('Trạng thái','Status')}}<select v-model="status" data-field="status"><option value="">{{t('Tất cả','All')}}</option><option value="attention">{{t('Cần chú ý','Needs attention')}}</option><option v-for="s in STATUS_ORDER" :key="s" :value="s">{{statusLabel(s,lang)}}</option></select></label>

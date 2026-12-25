@@ -18,6 +18,12 @@ internal static class SslHealthTests
         Check(SslHealth.Classify(now.AddDays(60), 30, "failed", "x", now) == SslHealth.Valid, "old cert still valid after failed renewal");
         Check(SslHealth.DaysLeft(null, now) is null && SslHealth.DaysLeft(now.AddHours(36), now) == 1, "days left");
         Check(SslHealth.Severity(SslHealth.Expired) < SslHealth.Severity(SslHealth.Expiring) && SslHealth.Severity(SslHealth.Expiring) < SslHealth.Severity(SslHealth.Valid), "severity order");
+        Check(SslHealth.NoticeThreshold(now.AddDays(60), now) is null && SslHealth.NoticeThreshold(now.AddDays(31), now) is null, "no notice beyond 30 days");
+        Check(SslHealth.NoticeThreshold(now.AddDays(30), now) == 30 && SslHealth.NoticeThreshold(now.AddDays(20), now) == 30, "30 bucket");
+        Check(SslHealth.NoticeThreshold(now.AddDays(14), now) == 14 && SslHealth.NoticeThreshold(now.AddDays(8), now) == 14, "14 bucket");
+        Check(SslHealth.NoticeThreshold(now.AddDays(7), now) == 7 && SslHealth.NoticeThreshold(now.AddDays(5), now) == 7, "7 bucket, no burst for skipped ones");
+        Check(SslHealth.NoticeThreshold(now.AddHours(20), now) == 1 && SslHealth.NoticeThreshold(now.AddDays(1), now) == 1, "1 bucket");
+        Check(SslHealth.NoticeThreshold(now, now) == 0 && SslHealth.NoticeThreshold(now.AddDays(-3), now) == 0, "expired bucket");
         Console.WriteLine("PASS ssl health");
     }
 }

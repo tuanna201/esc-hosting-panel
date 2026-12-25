@@ -9,9 +9,8 @@ namespace Esc.Panel.Agent;
 
 internal static class WindowsFtpAccessAction
 {
-    internal sealed record Profile(Guid AccessId, string LoginName, int ListenPort, bool Enabled);
+    internal sealed record Account(Guid AccessId, string LoginName, string HomeDir, string Permission, bool Enabled, bool IssuePassword, bool Remove);
     internal sealed record Result(Guid AccessId, string Password);
-
     private const uint UF_SCRIPT = 0x0001;
     private const uint UF_ACCOUNTDISABLE = 0x0002;
     private const uint UF_NORMAL_ACCOUNT = 0x0200;
@@ -51,12 +50,19 @@ internal static class WindowsFtpAccessAction
     [DllImport("Netapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "NetUserSetInfo")]
     private static extern int NetUserSetFlags(string? servername, string username, int level, ref USER_INFO_1008 buf, out uint parm_err);
 
-    internal static Result? Apply(Guid siteId, string primaryHostname, string privateRoot, string documentRoot, Profile? profile)
+    /// <summary>
+    /// Brings the website's FTPS accounts to the desired state: IIS FTPS binding and per-account authorization rule
+    /// (Read or Read+Write), one managed Windows account per login, and NTFS permission only on that account's home
+    /// directory inside the website document root. Passwords are generated here, only for accounts the panel flagged
+    /// (new, first enable, or reset), and are returned to be stored encrypted for a single reveal.
+    /// </summary>
+    internal static IReadOnlyList<Result> Apply(Guid siteId, string primaryHostname, string privateRoot, string documentRoot, int port, IReadOnlyList<Account> accounts)
     {
         AgentExecutionPolicy.Require("ESC_AGENT_LAB_FTP", "FTPS");
-        if (profile is null) return null;
-        if (siteId == Guid.Empty || profile.AccessId == Guid.Empty || profile.ListenPort is < 20000 or > 29999 || !ValidLogin(profile.LoginName))
-            throw new ArgumentException("Invalid FTP profile.");
+        if (siteId == Guid.Empty || port is < 20000 or > 29999 || accounts.Count is < 1 or > FtpAccountPolicy.MaxAccountsPerSite + 1 ||
+            accounts.Any(a => a.AccessId == Guid.Empty || !ValidLogin(a.LoginName) || a.Permission is not (FtpAccountPolicy.Read or FtpAccountPolicy.ReadWrite)) ||
+            accounts.Select(a => a.LoginName.ToLowerInvariant()).Distinct().Count() != accounts.Count)
+            throw new ArgumentException("Invalid FTP accounts.");
 
         var name = IisPoolCreateStep.PoolName(siteId);
         var siteRoot = Path.Combine(Path.GetFullPath(privateRoot), name);
@@ -64,30 +70,75 @@ internal static class WindowsFtpAccessAction
         var identityRoot = Path.Combine(Path.GetFullPath(privateRoot), ".esc-identities");
         Directory.CreateDirectory(identityRoot);
         EnsureNoReparse(new DirectoryInfo(identityRoot));
-        var marker = Path.Combine(identityRoot, profile.LoginName + ".ftp");
 
-        if (!profile.Enabled)
+        var managed = accounts.Select(a => a.LoginName).ToArray();
+        var active = accounts.Where(a => a.Enabled && !a.Remove).ToArray();
+        var issued = new List<Result>();
+
+        // Folders are resolved (and created below the document root only) before anything is changed.
+        var homes = accounts.ToDictionary(a => a.LoginName, a => FtpAccountPolicy.TryNormalizeHome(a.HomeDir, out var h) ? h : throw new ArgumentException("Invalid FTP home directory."), StringComparer.OrdinalIgnoreCase);
+        foreach (var account in active) EnsureHomeDirectory(contentRoot, homes[account.LoginName]);
+
+        if (active.Length == 0) DisableIisFtp(name, managed, port);
+        else ConfigureIisFtps(name, primaryHostname, managed, active, port, () =>
         {
-            DisableIisFtp(name, profile.LoginName, profile.ListenPort);
-            if (File.Exists(marker))
+            foreach (var account in active)
             {
-                ApplyDocumentAcl(contentRoot, profile.LoginName, false);
-                SetEnabled(profile.LoginName, false);
+                var marker = Path.Combine(identityRoot, account.LoginName + ".ftp");
+                var created = !UserExists(account.LoginName);
+                var password = account.IssuePassword || created ? CreatePassword() : null;
+                EnsureManagedUser(account.LoginName, marker, siteId, password ?? CreatePassword());
+                if (password is not null) { SetPassword(account.LoginName, password); issued.Add(new(account.AccessId, password)); }
+                SetEnabled(account.LoginName, true);
+                var home = homes[account.LoginName];
+                var previous = ReadMarkerHome(marker);
+                if (previous is not null && previous != home) SetAcl(contentRoot, previous, account.LoginName, null);
+                SetAcl(contentRoot, home, account.LoginName, account.Permission);
+                WriteMarker(marker, siteId, home);
             }
-            return null;
-        }
-
-        var password = CreatePassword();
-        // Validate the certificate, binding and authorization before changing the account.
-        ConfigureIisFtps(name, primaryHostname, profile.LoginName, profile.ListenPort, () =>
-        {
-            EnsureManagedUser(profile.LoginName, marker, siteId, password);
-            SetPassword(profile.LoginName, password);
-            SetEnabled(profile.LoginName, true);
-            ApplyDocumentAcl(contentRoot, profile.LoginName, true);
         });
-        return new(profile.AccessId, password);
+
+        // Suspended and removed accounts lose access to their folder first; removed ones are then deleted.
+        foreach (var account in accounts.Where(a => !(a.Enabled && !a.Remove)))
+        {
+            var marker = Path.Combine(identityRoot, account.LoginName + ".ftp");
+            if (!UserExists(account.LoginName)) { if (account.Remove && IsOurs(marker, siteId)) File.Delete(marker); continue; }
+            if (!IsOurs(marker, siteId)) throw new InvalidOperationException("FTP login collides with an unmanaged Windows account.");
+            SetEnabled(account.LoginName, false);
+            foreach (var home in new[] { homes[account.LoginName], ReadMarkerHome(marker) }.Where(h => h is not null).Distinct())
+                SetAcl(contentRoot, home!, account.LoginName, null);
+            if (account.Remove) Remove(siteId, Path.GetFullPath(privateRoot), account.LoginName);
+        }
+        return issued;
     }
+
+    private static void EnsureHomeDirectory(string contentRoot, string home)
+    {
+        var target = FtpAccountPolicy.ResolveUnder(contentRoot, home);
+        var current = new DirectoryInfo(Path.GetFullPath(contentRoot));
+        EnsureNoReparse(current);
+        foreach (var part in home.Length == 0 ? Array.Empty<string>() : home.Split('/'))
+        {
+            var next = Path.Combine(current.FullName, part);
+            if (!Directory.Exists(next)) Directory.CreateDirectory(next);
+            current = new DirectoryInfo(next);
+            EnsureNoReparse(current); // a junction or symlink could point outside the website
+        }
+        if (!string.Equals(current.FullName, target, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("FTP home directory resolution mismatch.");
+    }
+
+    // The marker proves a Windows account belongs to this website. Line 1: website id. Line 2 (optional): "home=<relative path>".
+    private static string[] ReadMarkerLines(string marker) =>
+        File.Exists(marker) && (File.GetAttributes(marker) & FileAttributes.ReparsePoint) == 0 ? File.ReadAllText(marker).Split('\n', StringSplitOptions.TrimEntries) : [];
+    private static bool IsOurs(string marker, Guid siteId) =>
+        ReadMarkerLines(marker) is { Length: > 0 } lines && string.Equals(lines[0], siteId.ToString("D"), StringComparison.OrdinalIgnoreCase);
+    private static string? ReadMarkerHome(string marker)
+    {
+        var line = ReadMarkerLines(marker).Skip(1).FirstOrDefault(l => l.StartsWith("home=", StringComparison.Ordinal));
+        if (line is null) return "";
+        return FtpAccountPolicy.TryNormalizeHome(line[5..], out var home) ? home : null;
+    }
+    private static void WriteMarker(string marker, Guid siteId, string home) => File.WriteAllText(marker, siteId.ToString("D") + "\nhome=" + home);
 
     /// <summary>
     /// Subscription data deletion: removes the Windows account of one FTPS login. The account is only deleted when the
@@ -99,8 +150,7 @@ internal static class WindowsFtpAccessAction
         if (siteId == Guid.Empty || !ValidLogin(login)) throw new PurgeRefusedException("bad_login");
         var identityRoot = Path.Combine(Path.GetFullPath(siteParent), ".esc-identities");
         var marker = Path.Combine(identityRoot, login + ".ftp");
-        var hasMarker = File.Exists(marker) && (File.GetAttributes(marker) & FileAttributes.ReparsePoint) == 0;
-        var ours = hasMarker && string.Equals(File.ReadAllText(marker).Trim(), siteId.ToString("D"), StringComparison.OrdinalIgnoreCase);
+        var ours = IsOurs(marker, siteId);
         if (!UserExists(login))
         {
             if (ours) File.Delete(marker);
@@ -114,7 +164,7 @@ internal static class WindowsFtpAccessAction
         return PurgeItemReport.Deleted;
     }
 
-    private static void ConfigureIisFtps(string siteName, string hostname, string login, int port, Action prepareAccount)
+    private static void ConfigureIisFtps(string siteName, string hostname, IReadOnlyCollection<string> managedLogins, IReadOnlyList<Account> active, int port, Action prepareAccount)
     {
         using var manager = new ServerManager();
         var site = manager.Sites[siteName] ?? throw new InvalidOperationException("Managed IIS site is missing.");
@@ -158,14 +208,17 @@ internal static class WindowsFtpAccessAction
             var roles = authorization[i]["roles"] as string;
             if (!string.IsNullOrWhiteSpace(roles) || users is "*" or "?")
                 throw new InvalidOperationException("Unmanaged FTP authorization rule exists.");
-            if (string.Equals(users, login, StringComparison.OrdinalIgnoreCase)) authorization.RemoveAt(i);
+            if (!string.IsNullOrWhiteSpace(users) && managedLogins.Contains(users, StringComparer.OrdinalIgnoreCase)) authorization.RemoveAt(i);
             else if (!string.IsNullOrWhiteSpace(users)) throw new InvalidOperationException("Another FTP user is configured on this managed site.");
         }
-        var allow = authorization.CreateElement("add");
-        allow["accessType"] = "Allow";
-        allow["users"] = login;
-        allow["permissions"] = "Read, Write";
-        authorization.Add(allow);
+        foreach (var account in active)
+        {
+            var allow = authorization.CreateElement("add");
+            allow["accessType"] = "Allow";
+            allow["users"] = account.LoginName;
+            allow["permissions"] = account.Permission == FtpAccountPolicy.Read ? "Read" : "Read, Write";
+            authorization.Add(allow);
+        }
         prepareAccount();
 
         manager.CommitChanges();
@@ -177,7 +230,7 @@ internal static class WindowsFtpAccessAction
             throw new InvalidOperationException("FTP binding verification failed.");
     }
 
-    private static void DisableIisFtp(string siteName, string login, int port)
+    private static void DisableIisFtp(string siteName, IReadOnlyCollection<string> logins, int port)
     {
         using var manager = new ServerManager();
         var site = manager.Sites[siteName];
@@ -190,7 +243,7 @@ internal static class WindowsFtpAccessAction
         var configuration = manager.GetApplicationHostConfiguration();
         var authorization = configuration.GetSection("system.ftpServer/security/authorization", siteName).GetCollection();
         for (var i = authorization.Count - 1; i >= 0; i--)
-            if (string.Equals(authorization[i]["users"] as string, login, StringComparison.OrdinalIgnoreCase))
+            if (authorization[i]["users"] is string user && logins.Contains(user, StringComparer.OrdinalIgnoreCase))
                 authorization.RemoveAt(i);
         manager.CommitChanges();
     }
@@ -208,7 +261,7 @@ internal static class WindowsFtpAccessAction
     {
         if (UserExists(login))
         {
-            if (!File.Exists(marker) || !string.Equals(File.ReadAllText(marker).Trim(), siteId.ToString("D"), StringComparison.OrdinalIgnoreCase))
+            if (!IsOurs(marker, siteId))
                 throw new InvalidOperationException("FTP login collides with an unmanaged Windows account.");
             return;
         }
@@ -249,17 +302,21 @@ internal static class WindowsFtpAccessAction
             throw new InvalidOperationException("Unable to update FTP Windows account.");
     }
 
-    private static void ApplyDocumentAcl(string contentRoot, string login, bool enabled)
+    /// <summary>Sets (or with a null permission, removes) the explicit NTFS rule of one account on its home directory only.</summary>
+    private static void SetAcl(string contentRoot, string home, string login, string? permission)
     {
+        var target = FtpAccountPolicy.ResolveUnder(contentRoot, home);
+        if (!Directory.Exists(target)) { if (permission is null) return; throw new InvalidOperationException("FTP home directory is missing."); }
         var sid = (SecurityIdentifier)new NTAccount(Environment.MachineName, login).Translate(typeof(SecurityIdentifier));
-        var directory = new DirectoryInfo(contentRoot);
+        var directory = new DirectoryInfo(target);
         EnsureNoReparse(directory);
         var acl = directory.GetAccessControl();
         var existing = acl.GetAccessRules(true, false, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
             .Where(x => x.IdentityReference.Value == sid.Value).ToArray();
         foreach (var rule in existing) acl.RemoveAccessRuleSpecific(rule);
-        if (enabled)
-            acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.Modify | FileSystemRights.ReadAndExecute | FileSystemRights.ListDirectory,
+        if (permission is not null)
+            acl.AddAccessRule(new FileSystemAccessRule(sid,
+                permission == FtpAccountPolicy.Read ? FileSystemRights.ReadAndExecute | FileSystemRights.ListDirectory : FileSystemRights.Modify | FileSystemRights.ReadAndExecute | FileSystemRights.ListDirectory,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         directory.SetAccessControl(acl);
     }

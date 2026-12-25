@@ -232,6 +232,7 @@ try
     Assert((await api.PutAsJsonAsync("/api/v1/admin/servers/"+firstId+"/enabled",new{enabled=true})).IsSuccessStatusCode,"Explicit enable failed.");
     Assert((await next.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"Replacement telemetry failed.");
     await LoginAsHttp.RunAsync(api,db,accounts,loginAsMfaKey,nonce,password);
+    await EmailResetHttp.RunAsync(api,db,accounts,loginAsMfaKey,nonce,password);
     Console.WriteLine("PASS HTTP RBAC, two mTLS agent identities, certificate rotation and rejection on reused TLS connections (no IIS execution)");
 }
 finally

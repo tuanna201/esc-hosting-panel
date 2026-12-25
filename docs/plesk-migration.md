@@ -46,7 +46,7 @@ Thuê bao thuộc đại lý hoặc thuộc chủ không nhập được sẽ b�
 ## 4. Xung đột, mật khẩu, tenant
 
 - **Trùng tên**: username/tenant/mã gói đã có trong panel mà không do import Plesk tạo → "xung đột", **bỏ qua, không ghi đè**; thuê bao của khách đó cũng bị bỏ qua. Không tự đổi tên.
-- **Mật khẩu**: hash Plesk không dùng lại được. Tài khoản tạo ra ở trạng thái **tắt** với mật khẩu ngẫu nhiên không ai biết; không có mật khẩu rõ nào được đọc hay lưu. Quản trị viên bật tài khoản và chủ tài khoản dùng luồng đặt lại mật khẩu.
+- **Mật khẩu**: hash Plesk không dùng lại được. Tài khoản tạo ra ở trạng thái **tắt** với mật khẩu ngẫu nhiên không ai biết; không có mật khẩu rõ nào được đọc hay lưu. Để chủ tài khoản vào được: quản trị viên nhập email liên hệ, **bật tài khoản**, rồi dùng nút **Mật khẩu → Gửi email đặt mật khẩu** (cần Cài đặt email/SMTP) hoặc **Tạo mật khẩu tạm** (hộp thoại cũng có tùy chọn bật tài khoản). Xem `docs/password-recovery.md`.
 - **Cô lập tenant**: mỗi khách hàng một tenant riêng; đại lý chỉ được gắn vào tenant của khách của nó. Không có quyền nào được cấp rộng hơn dữ liệu nguồn.
 - **E-mail** sai/thiếu: vẫn tạo tài khoản, bỏ hồ sơ liên hệ và cảnh báo trong báo cáo.
 

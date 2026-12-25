@@ -16,7 +16,10 @@ ServerServiceTests.Run();
 AdminIpAllowlistTests.Run();
 DnsCheckTests.Run();
 BackupDiskPolicyTests.Run();
+AcmeDirectoryTests.Run();
 SslHealthTests.Run();
+CertificateUploadTests.Run();
+FtpAccountPolicyTests.Run();
 if(!AgentRemoteAccess.Allowed("POST","/agent/v1/telemetry",false)||AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",false)||!AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",true))throw new Exception("Remote execution gate failed.");
 foreach(var unsafePath in new[]{"/api/v1/admin/servers","/agent/v1/../api","/agent/v1/%2e%2e/api","/agent/v1//jobs","/agent/v1/backup-retention/claim"})
     if(AgentRemoteAccess.Allowed("POST",unsafePath,true))throw new Exception("Unsafe remote route accepted.");
@@ -245,6 +248,11 @@ if (!PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "GET", "/assets/index-ab_c.js") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/login") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/reset-password") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/change-password") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/forgot-password") ||
+    !PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/auth/reset-password/confirm") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/admin/settings/email") ||
+    PublicPanelSignIn.Allows(signInHost, true, signInHost, 443, "POST", "/api/v1/admin/accounts/00000000-0000-0000-0000-000000000001/temporary-password") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/session/extend") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "POST", "/api/v1/auth/device/resume") ||
     !PublicPanelSignIn.Allows(signInHost, true, signInHost, null, "GET", "/api/v1/auth/devices") ||
@@ -313,5 +321,16 @@ else Console.WriteLine("PASS public panel sign-in route boundary");
     Reject(good with{ContactName=null!});Reject(good with{Email="x"});Reject(good with{Phone="abc"});Reject(good with{Country="USA"});
     Reject(good with{Company="a\nb"});Reject(good with{ExtraInfo="a\u0000b"});Reject(good with{City=new string('c',101)});
     Console.WriteLine("PASS contact profile validation, normalization and plain-text limits");
+}
+{
+    var token = new string('a', 43);
+    if (PasswordResetEmail.Link("panel.example.invalid", token) != "https://panel.example.invalid/#reset=" + token ||
+        PasswordResetEmail.Link(null, token) is not null || PasswordResetEmail.Link("bad host/x", token) is not null ||
+        PasswordResetEmail.Link("panel.example.invalid", "short") is not null || PasswordResetEmail.Link("panel.example.invalid", new string('!', 43)) is not null)
+    { Console.Error.WriteLine("FAIL reset link must use the configured host and a well-formed token only"); failed++; }
+    var mail = PasswordResetEmail.Build("https://panel.example.invalid/#reset=" + token, "<b>x</b>&", 45);
+    if (!mail.Text.Contains("45 phút") || mail.Html.Contains("<b>x</b>") || !mail.Html.Contains("&lt;b&gt;") || !mail.Subject.Contains("Đặt lại mật khẩu"))
+    { Console.Error.WriteLine("FAIL reset e-mail template (Vietnamese text, HTML escaping)"); failed++; }
+    Console.WriteLine("PASS password reset e-mail link host and template");
 }
 return failed == 0 ? 0 : 1;

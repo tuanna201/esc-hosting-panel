@@ -1,16 +1,42 @@
-# Reseller removal (design only, not implemented)
+# Reseller removal
 
-The Resellers page shows the Plesk confirmation ("Bạn có chắc muốn gỡ bỏ tài khoản đại lý … cùng toàn bộ của họ gói dịch vụ, khách hàng và thuê bao không?"), but **"Có, gỡ bỏ" is disabled and no API call exists**. Nothing is deleted.
+Approved by the owner (2026-12-25). Implemented behind its own switch; **default OFF**.
 
-## Why it is blocked
+| Setting | Effect |
+|---|---|
+| `ESC_PANEL_RESELLER_REMOVAL=1` (API/panel) | enables `POST /api/v1/admin/resellers/{id}/removal` and the reseller removal worker. Needs the subscription removal worker (`ESC_PANEL_SUBSCRIPTION_REMOVAL` not `0`). |
+| `ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1` + `ESC_AGENT_SUBSCRIPTION_DATA_DELETION=1` | existing switches (docs/subscription-removal.md). Without both, only database records and access are removed; files, databases and backups are kept and wait. |
+| `ESC_PANEL_REMOVAL_STEP_DELAY_SECONDS`, `ESC_PANEL_REMOVAL_GRACE_MINUTES` | existing pacing and optional grace before the first step (reused). |
 
-Removing a reseller means removing every customer tenant assigned to it, and with them subscriptions, IIS sites, databases, files and backups. That is the same destructive path as subscription removal, multiplied by the number of customers, so it must not be a single synchronous request.
+Migration `062_reseller_removal.sql` (numbers are sequential: 058 SSL notices, 059 SSL upload, 060 FTP accounts, 061 password email).
 
-## Proposed design (needs the owner's approval before any code)
+## Flow
 
-1. `POST /api/v1/admin/resellers/{accountId}/removal` (Admin only, MFA recent) creates a *scheduled removal request* instead of deleting. The reseller account is disabled immediately and its sessions revoked (reuses the existing enable/disable endpoint behaviour).
-2. The request fans out into one subscription-removal job per subscription, using the scheduled slow-deletion executor already approved for subscriptions (no backup, slow, audited). Customers that share a tenant with a non-reseller account are skipped and reported, never deleted.
-3. When every child job has finished, the reseller account and its tenant assignments are removed in one transaction.
-4. The UI sends the same typed confirmation as the dialog, lists the customers and subscriptions that will go, and shows per-job progress. A cancel is possible until the first child job starts.
+1. **Request** (Admin only; typed reseller username; fresh authenticator code while MFA is on; not usable from a login-as session). One transaction:
+   - the reseller and every customer login that goes with it are disabled, all their sessions and trusted devices revoked (immediate loss of access);
+   - one item is recorded per subscription, per removed tenant, per skipped tenant and per customer login;
+   - audit `reseller.removal.requested`.
+2. **Which customers go.** A reseller's customers are the tenants assigned to its account.
+   - A tenant that another **reseller or administrator** is also assigned to is *kept*: only this reseller's link is dropped (shown as "giữ lại" in the dialog, never deleted).
+   - A customer login that belongs only to removed tenants is deleted at the end; a login that also belongs to a kept tenant only loses the removed tenants' links.
+3. **Blocking rules.** Refused with `409` when: the flag is off; a removal for this reseller is already active; a provisioning job or website operation is queued/running on any subscription that would be removed; the typed username does not match (`400`); the target is not a reseller (`404`).
+4. **Worker** (same 15 s tick as the subscription worker). Each pending subscription is handed to the existing paced subscription removal (`removeIis`, then `purgeData`; no backup; slow; one subscription at a time). Busy subscriptions are retried with growing delay (20 attempts, then `needsAttention`). Items follow the subscription removal states: done / waiting for data deletion / failed.
+5. **Finish.** When every subscription is handed over and finished, or only waiting for data deletion, one transaction deletes the customer logins, the reseller, their tenant assignments, plan link/assignment and contact profile, and disables partner API keys of the removed tenants. Audit `reseller.removal.completed`. Tenants and cancelled subscription rows stay as history. A failed subscription removal ends the request in `needsAttention` (manual follow-up; the accounts stay disabled).
+6. **Cancel** (`POST …/removal/cancel`) is possible only until the first subscription has been handed to the removal queue; it re-enables the accounts that were enabled before.
 
-Until this exists, an administrator who wants a reseller gone can disable it (Đình chỉ) or convert it to a customer.
+While a removal is active, re-enabling the reseller or its customer logins is refused (`409`).
+
+## API
+
+- `GET /api/v1/admin/resellers/removal-support` → `{enabled, mfaRequired, dataDeletion}`
+- `GET /api/v1/admin/resellers/{id}/removal` → preview (tenants, counts) and the latest removal status
+- `POST /api/v1/admin/resellers/{id}/removal` `{confirm:true, confirmUsername, totpCode}`
+- `POST /api/v1/admin/resellers/{id}/removal/cancel`
+
+## UI
+
+Resellers page "Gỡ bỏ" (list and detail): the dialog lists every customer tenant with what will happen, the totals, and needs the typed username (and code). It shows progress and a cancel button. One reseller at a time. The customer-scope "Gỡ bỏ" button stays locked: the design covers customers only as part of a reseller, there is no API for removing a single customer.
+
+## Not covered
+
+No backup is made (owner decision). Data deletion stays off until both switches above are set. Production rollout: deploy with the flag unset, test on a fixture reseller first.

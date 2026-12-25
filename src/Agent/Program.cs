@@ -161,6 +161,8 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var executeIis = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_IIS") == "DISPOSABLE_VM_ONLY");
             var executeWebsiteOps = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_EXECUTE_WEBSITE_OPS") == "DISPOSABLE_VM_ONLY");
             var executeAcmeStaging = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") == "DISPOSABLE_VM_ONLY";
+            // Customer certificate upload: OFF unless ESC_AGENT_SSL_UPLOAD=1 on an execution-enabled agent (and the panel has ESC_PANEL_SSL_UPLOAD=1).
+            var executeSslUpload = (productionExecution || laboratory) && Environment.GetEnvironmentVariable("ESC_AGENT_SSL_UPLOAD") == "1";
             var executeFileManager = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_FILE_MANAGER") == "DISPOSABLE_VM_ONLY");
             var executeDatabases = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_DATABASES") == "DISPOSABLE_VM_ONLY");
             var executeBackup = productionExecution || (laboratory && Environment.GetEnvironmentVariable("ESC_AGENT_LAB_BACKUP") == "DISPOSABLE_VM_ONLY");
@@ -177,7 +179,7 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
             var acmeKeyFile = Environment.GetEnvironmentVariable("ESC_ACME_STAGING_ACCOUNT_KEY_FILE");
             var privateRoot = Environment.GetEnvironmentVariable(production ? "ESC_AGENT_PRODUCTION_PRIVATE_ROOT" : "ESC_IIS_LAB_PRIVATE_ROOT");
             var claimWithoutExecution = Environment.GetEnvironmentVariable("ESC_AGENT_LAB_CLAIM_ONLY") == "1";
-            if (remoteUri is not null && !remoteExecution && (executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeSubscriptionPurge || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
+            if (remoteUri is not null && !remoteExecution && (executeIis || executeWebsiteOps || executeAcmeStaging || executeSslUpload || executeFileManager || executeDatabases || executeBackup || executeRestore || executeRetentionProof || executeRetention || executeSubscriptionPurge || executeExport || collectUsage || executeFsrm || executeGithubDeploy || claimWithoutExecution))
                 throw new InvalidOperationException("Remote QA permits telemetry only.");
             if(remoteExecution&&executeRetention)throw new InvalidOperationException("Remote QA backup deletion remains disabled.");
             if ((executeSubscriptionPurge || executeIis || executeWebsiteOps || executeAcmeStaging || executeFileManager || executeBackup || executeRestore || executeRetentionProof || collectUsage || executeFsrm || executeGithubDeploy) && (string.IsNullOrWhiteSpace(privateRoot) || !Path.IsPathFullyQualified(privateRoot)))
@@ -258,6 +260,11 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                     {
                         var ssl = await client.RunAcmeStagingOnceAsync(privateRoot!, acmeEmail!, acmeKeyFile!, token);
                         logger.LogInformation("ACME staging result: {Result}", ssl);
+                    }
+                    if (executeSslUpload)
+                    {
+                        var upload = await client.RunSslUploadOnceAsync(token);
+                        logger.LogInformation("Certificate upload result: {Result}", upload);
                     }
                     if (executeFileManager)
                     {

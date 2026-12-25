@@ -24,8 +24,8 @@ export async function applyCustomerStatus(plan,send) {
   return results;
 }
 
-// Removing a customer deletes IIS sites, databases, files and backups. There is no safe API for that
-// (it needs a backup first and an audit trail), so the confirmation dialog stays a preview.
+// Removing a single customer has no API (reseller removal removes a reseller together with its customers, docs/reseller-removal.md).
+// so the customer-scope confirmation stays locked.
 export const customerRemoveSupported=false;
 // Move and convert are single admin-only transactions on the server (see MariaDbTenantAdminStore):
 // POST /api/v1/admin/customers/move and /api/v1/admin/customers/convert-to-reseller. Either every

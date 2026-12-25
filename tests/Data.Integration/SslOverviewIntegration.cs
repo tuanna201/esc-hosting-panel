@@ -79,6 +79,32 @@ INSERT INTO website_ssl_policies(site_id,mode,provider,renew_before_days,updated
         Check(await services.SetHttpsRedirectAsync(other, otherSession, tenantA, valid.Site, true) == AccountStateResult.Forbidden, "other tenant forbidden");
         Check(await services.GetHttpsRedirectAsync(other, otherSession, tenantA, valid.Site) is null, "other tenant cannot read");
         Check(await Scalar(conn, "SELECT COUNT(*) FROM website_http_rules WHERE site_id=@s AND enabled=1", ("@s", D(valid.Site))) == "0", "nothing written for the other tenant");
+        await AddOrder(expiring.Site, expiring.Host, "failed", null, "acme-failed");
+        var ssl = new MariaDbAutomaticSslStore(connectionString);
+        var counts = await ssl.RecentOrderCountsAsync(expiring.Host);
+        Check(counts == (1, 1), "recent order counts for the rate-limit guard");
+        Check(await ssl.RecentOrderCountsAsync("nobody-" + Guid.NewGuid().ToString("N") + ".example.test") == (0, 0), "unknown hostname counts zero");
+        // Expiry notices: once per certificate and threshold, retired by a renewal, admin acknowledges.
+        var noticeSite = await AddSite(tenantA, "notice"); await AddOrder(noticeSite.Site, noticeSite.Host, "issued", 20);
+        var notices = new MariaDbSslNotices(connectionString);
+        await notices.GenerateAsync((_, _) => 30);
+        var noticeCount = async () => await Scalar(conn, "SELECT COUNT(*) FROM ssl_expiry_notices WHERE site_id=@s", ("@s", D(noticeSite.Site)));
+        Check(await noticeCount() == "1", "first run creates one notice");
+        await notices.GenerateAsync((_, _) => 30); await notices.GenerateAsync((_, _) => 30);
+        Check(await noticeCount() == "1", "re-running never repeats a threshold");
+        await notices.GenerateAsync((_, _) => 14);
+        Check(await noticeCount() == "2", "a new threshold creates exactly one more");
+        await notices.GenerateAsync((_, _) => null);
+        Check(await noticeCount() == "2", "no threshold, no notice");
+        var open = (await store.ListSslNoticesAsync(admin, adminSession, false))!.Where(n => n.SiteId == noticeSite.Site).ToList();
+        Check(open.Count == 2 && open.All(n => n.Hostname == noticeSite.Host && n.CustomerName == "SSL A"), "admin lists open notices");
+        Check(await store.ListSslNoticesAsync(own, ownSession, false) is null, "customer cannot list notices");
+        Check(await store.AcknowledgeSslNoticeAsync(own, ownSession, open[0].NoticeId) == AccountStateResult.Forbidden, "customer cannot acknowledge");
+        Check(await store.AcknowledgeSslNoticeAsync(admin, adminSession, open[0].NoticeId) == AccountStateResult.Success, "admin acknowledges");
+        Check(await store.AcknowledgeSslNoticeAsync(admin, adminSession, open[0].NoticeId) == AccountStateResult.NotFound, "second acknowledge is a no-op");
+        Check((await store.ListSslNoticesAsync(admin, adminSession, false))!.Count(n => n.SiteId == noticeSite.Site) == 1, "acknowledged notice leaves the open list");
+        await AddOrder(noticeSite.Site, noticeSite.Host, "issued", 80); // renewal: newer certificate retires the old certificate's notices
+        Check((await store.ListSslNoticesAsync(admin, adminSession, true))!.Count(n => n.SiteId == noticeSite.Site) == 0, "renewal retires old notices");
         Console.WriteLine("PASS SSL overview and HTTPS redirect: admin-only list, certificate precondition, tenant isolation");
     }
 }

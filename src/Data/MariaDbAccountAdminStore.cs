@@ -27,6 +27,58 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
         return result;
     }
 
+
+    public sealed record TemporaryPassword(string Username, string Password);
+
+    // Administrator issues a random temporary password. The owner must replace it at the next sign-in. Sessions and
+    // remembered devices are revoked. The plain value is returned once and never stored or logged.
+    public async Task<(AccountStateResult Result, TemporaryPassword? Issued)> IssueTemporaryPasswordAsync(Guid actorId, Guid sessionId, Guid targetId, bool enable, CancellationToken token = default)
+    {
+        if (targetId == Guid.Empty) return (AccountStateResult.NotFound, null);
+        var plain = NewTemporaryPassword();
+        var hash = new PasswordCredentials().Hash(plain);
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        await using (var admins = conn.CreateCommand())
+        {
+            admins.Transaction = tx;
+            admins.CommandText = "SELECT account_id FROM panel_accounts WHERE role_name='Admin' ORDER BY account_id FOR UPDATE";
+            await using var rows = await admins.ExecuteReaderAsync(token);
+            while (await rows.ReadAsync(token)) { }
+        }
+        if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return (AccountStateResult.Forbidden, null);
+        if (actorId == targetId) return (AccountStateResult.Conflict, null);
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.Parameters.AddWithValue("@target", targetId.ToString("D"));
+        cmd.CommandText = "SELECT username,role_name FROM panel_accounts WHERE account_id=@target FOR UPDATE";
+        string? username = null;
+        await using (var r = await cmd.ExecuteReaderAsync(token)) { if (await r.ReadAsync(token)) username = r.GetString(0); }
+        if (username is null) return (AccountStateResult.NotFound, null);
+        cmd.Parameters.AddWithValue("@hash", hash);
+        cmd.Parameters.AddWithValue("@enable", enable ? 1 : 0);
+        cmd.CommandText = "UPDATE panel_accounts SET password_hash=@hash,must_change_password=1,enabled=IF(@enable=1,1,enabled) WHERE account_id=@target";
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.CommandText = "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@target AND revoked_utc IS NULL";
+        await cmd.ExecuteNonQueryAsync(token);
+        await MariaDbTrustedDeviceStore.RevokeAllAsync(conn, tx, targetId, token);
+        cmd.CommandText = "DELETE FROM account_login_limits WHERE account_id=@target";
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.Parameters.AddWithValue("@actor", actorId.ToString("D"));
+        cmd.CommandText = "INSERT INTO audit_events(event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (UUID(),UTC_TIMESTAMP(6),@actor,'account.password.temporary',@target,'success',UUID())";
+        await cmd.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return (AccountStateResult.Success, new TemporaryPassword(username, plain));
+    }
+
+    // 20 characters from an unambiguous alphabet (no 0/O/1/l/I): about 100 bits, always >= 12 characters.
+    public static string NewTemporaryPassword()
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        return string.Create(20, alphabet, static (span, a) => { for (var i = 0; i < span.Length; i++) span[i] = a[System.Security.Cryptography.RandomNumberGenerator.GetInt32(a.Length)]; });
+    }
+
     public async Task<AccountStateResult> SetEnabledAsync(Guid actorId, Guid sessionId, Guid targetId, bool enabled, CancellationToken token = default)
     {
         if (targetId == Guid.Empty) return AccountStateResult.NotFound;
@@ -49,6 +101,8 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
         target.Parameters.AddWithValue("@target", targetId.ToString("D"));
         var role = await target.ExecuteScalarAsync(token) as string;
         if (role is null) return AccountStateResult.NotFound;
+        // An account that is being removed (reseller or a customer login that goes with it) stays disabled until the removal is cancelled.
+        if (enabled && await MariaDbResellerRemovalStore.IsUnderRemovalAsync(conn, tx, targetId.ToString("D"), token)) return AccountStateResult.Conflict;
         // The authorized, enabled actor remains an administrator, so disabling
         // another account cannot remove the last enabled administrator.
         await using var update = conn.CreateCommand();
@@ -168,6 +222,14 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
         audit.Parameters.AddWithValue("@target", targetId.ToString("D"));
         audit.Parameters.AddWithValue("@correlation", Guid.NewGuid().ToString("D"));
         await audit.ExecuteNonQueryAsync(token);
+    }
+
+    public async Task<bool> IsAdminAsync(Guid actorId, Guid sessionId, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        return await AuthorizeAsync(conn, tx, actorId, sessionId, token);
     }
 
     private static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid actorId, Guid sessionId, CancellationToken token)

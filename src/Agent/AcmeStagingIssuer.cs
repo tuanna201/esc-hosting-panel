@@ -8,7 +8,7 @@ internal static class AcmeStagingIssuer
 {
     internal sealed record IssuedCertificate(string Sha256, DateTime NotAfterUtc);
 
-    internal static async Task<IssuedCertificate> IssueAsync(Guid siteId, string hostname, string privateRoot, string documentRoot, string accountEmail, string protectedAccountKeyFile, CancellationToken token)
+    internal static async Task<IssuedCertificate> IssueAsync(Guid siteId, string hostname, string privateRoot, string documentRoot, string accountEmail, string protectedAccountKeyFile, Uri? directory, CancellationToken token)
     {
         if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") != "DISPOSABLE_VM_ONLY")
             throw new InvalidOperationException("ACME staging gate is disabled.");
@@ -20,14 +20,14 @@ internal static class AcmeStagingIssuer
         AcmeContext acme;
         if (savedPem is null)
         {
-            acme = new AcmeContext(new Uri("https://acme-staging-v02.api.letsencrypt.org/directory"));
+            acme = new AcmeContext((directory ?? Esc.Panel.Core.AcmeDirectory.StagingUri));
             token.ThrowIfCancellationRequested();
             await acme.NewAccount(new[] { "mailto:" + accountEmail }, true);
             AcmeAccountKeyStore.SaveNew(protectedAccountKeyFile, acme.AccountKey.ToPem());
         }
         else
         {
-            acme = new AcmeContext(new Uri("https://acme-staging-v02.api.letsencrypt.org/directory"), KeyFactory.FromPem(savedPem));
+            acme = new AcmeContext((directory ?? Esc.Panel.Core.AcmeDirectory.StagingUri), KeyFactory.FromPem(savedPem));
             token.ThrowIfCancellationRequested();
             await acme.Account();
         }
