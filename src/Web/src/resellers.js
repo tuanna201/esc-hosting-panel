@@ -62,3 +62,33 @@ export const FIELD_ERRORS = {
   password: ['Mật khẩu phải có từ 12 đến 1024 ký tự.', 'Password must be 12 to 1024 characters.'],
   confirm: ['Mật khẩu nhập lại không khớp.', 'Password confirmation does not match.']
 };
+
+// What the backend cannot do safely yet. The UI renders these controls disabled, never hidden.
+// Removing a reseller would delete its customers, subscriptions, IIS sites, databases and files:
+// there is no API for that (it needs a backup and an audit trail, see docs/subscription-removal.md).
+export const resellerRemoveSupported = false;
+// Reseller plans do not exist in the backend: only the "custom" plan is accepted by move/convert.
+export const resellerPlanSupported = false;
+// A reseller owns no subscriptions: every subscription belongs to a customer tenant.
+export const resellerSubscriptionActionsSupported = false;
+
+// Match the reseller's customer tenants with customer accounts from GET /admin/customers.
+// A tenant without a customer account is listed but cannot be selected for account actions.
+export function customerRowsFor(tenants, accounts) {
+  return (tenants ?? []).map(tenant => ({ ...tenant, accounts: (accounts ?? []).filter(a => a.tenantId === tenant.tenantId) }));
+}
+
+export function filterByText(rows, query, fields) {
+  const q = String(query ?? '').trim().toLocaleLowerCase();
+  return (rows ?? []).filter(row => !q || fields.some(f => String(row[f] ?? '').toLocaleLowerCase().includes(q)));
+}
+
+// Account rows (the shape the shared status rules expect) for the chosen tenant rows.
+export function accountsOf(rows) {
+  return rows.flatMap(row => row.accounts.map(a => ({ accountId: a.accountId, enabled: a.enabled, username: a.username, customerName: a.customerName || row.displayName })));
+}
+
+// Owners offered by "Move to": the administrator or any other reseller.
+export function moveOwners(resellers, currentId) {
+  return (resellers ?? []).filter(r => r.accountId !== currentId && r.enabled);
+}
