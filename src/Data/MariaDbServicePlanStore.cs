@@ -20,7 +20,8 @@ public sealed record AdminSubscriptionPage(IReadOnlyList<AdminSubscriptionRow> I
 public sealed record SubscriptionUsageSummary(
     Guid SubscriptionId,string PlanCode,string PlanName,int WebsiteCount,int MaxWebsites,int DatabaseCount,int BackupCount,
     ulong DiskBytes,int DiskQuotaMb,ulong BandwidthMonthBytes,int BandwidthQuotaMbMonth,bool DiskExceeded,bool BandwidthExceeded,DateTime? MeasuredUtc,
-    string QuotaState="normal",string? ServerId=null,string? FsrmStatus=null,bool FsrmHardLimit=false,int? FsrmConfiguredQuotaMb=null,DateTime? FsrmReportedUtc=null);
+    string QuotaState="normal",string? ServerId=null,string? FsrmStatus=null,bool FsrmHardLimit=false,int? FsrmConfiguredQuotaMb=null,DateTime? FsrmReportedUtc=null,
+    int MaxDomainsPerSite=0,int MaxDatabasesPerSite=0,int MaxBackupSetsPerSite=0,int MaxScheduledTasksPerSite=0,int MaxTransferAccountsPerSite=0,int DatabaseQuotaMb=0);
 
 public sealed record PlanLimitViolation(string Resource,long Used,long Limit);
 public sealed record SubscriptionPlanChangeResult(Guid SubscriptionId,string Outcome,string? FromPlanCode,string? ToPlanCode,IReadOnlyList<PlanLimitViolation> Violations);
@@ -333,7 +334,8 @@ COALESCE((SELECT MAX(c) FROM (SELECT COUNT(*) c FROM hosting_backup_sets b JOIN 
 COALESCE((SELECT SUM(u.disk_bytes) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=s.subscription_id),0),
 COALESCE((SELECT SUM(CASE WHEN u.bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') THEN u.bandwidth_month_bytes ELSE 0 END) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=s.subscription_id),0),
 (SELECT MAX(u.measured_utc) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=s.subscription_id),
-s.quota_state,s.server_id,f.status,f.hard_limit,f.configured_quota_mb,f.reported_utc
+s.quota_state,s.server_id,f.status,f.hard_limit,f.configured_quota_mb,f.reported_utc,
+p.max_domains_per_site,p.max_databases_per_site,p.max_backup_sets_per_site,p.max_scheduled_tasks_per_site,p.max_transfer_accounts_per_site,p.database_quota_mb
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
 LEFT JOIN subscription_fsrm_state f ON f.subscription_id=s.subscription_id
 WHERE s.subscription_id=@subscription AND s.tenant_id=@tenant";
@@ -341,7 +343,8 @@ WHERE s.subscription_id=@subscription AND s.tenant_id=@tenant";
         var disk=Convert.ToUInt64(r.GetValue(9));var diskQuota=checked((int)r.GetUInt32(4));var bandwidth=Convert.ToUInt64(r.GetValue(10));var bandwidthQuota=checked((int)r.GetUInt32(5));
         var result=new SubscriptionUsageSummary(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),Convert.ToInt32(r.GetValue(6)),r.GetUInt16(3),Convert.ToInt32(r.GetValue(7)),Convert.ToInt32(r.GetValue(8)),disk,diskQuota,bandwidth,bandwidthQuota,
             disk>=checked((ulong)diskQuota*1024UL*1024UL),bandwidth>=checked((ulong)bandwidthQuota*1024UL*1024UL),r.IsDBNull(11)?null:DateTime.SpecifyKind(r.GetDateTime(11),DateTimeKind.Utc),
-            r.GetString(12),r.IsDBNull(13)?null:r.GetString(13),r.IsDBNull(14)?null:r.GetString(14),!r.IsDBNull(15)&&r.GetBoolean(15),r.IsDBNull(16)?null:checked((int)r.GetUInt32(16)),r.IsDBNull(17)?null:DateTime.SpecifyKind(r.GetDateTime(17),DateTimeKind.Utc));await r.DisposeAsync();await tx.CommitAsync(token);return result;
+            r.GetString(12),r.IsDBNull(13)?null:r.GetString(13),r.IsDBNull(14)?null:r.GetString(14),!r.IsDBNull(15)&&r.GetBoolean(15),r.IsDBNull(16)?null:checked((int)r.GetUInt32(16)),r.IsDBNull(17)?null:DateTime.SpecifyKind(r.GetDateTime(17),DateTimeKind.Utc),
+            Convert.ToInt32(r.GetValue(18)),Convert.ToInt32(r.GetValue(19)),Convert.ToInt32(r.GetValue(20)),Convert.ToInt32(r.GetValue(21)),Convert.ToInt32(r.GetValue(22)),Convert.ToInt32(r.GetValue(23)));await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
     private static async Task InsertOrUpdatePlanAsync(MySqlConnection conn,MySqlTransaction tx,Guid id,string code,string name,ServicePlanLimits x,bool enabled,bool update,CancellationToken token)
