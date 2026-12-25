@@ -1,0 +1,19 @@
+name: Temporary publish candidate (delete after deploy)
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download ${{ inputs.run_id }} -R ${{ github.repository }} -n ESC-Panel-2016-RC -D cand
+          ls -la cand
+          gh release create tmp-deploy-pr29 cand/*.zip -R ${{ github.repository }} --prerelease --target ${{ github.sha }} --title "Temporary deploy candidate (PR 29)" --notes "Temporary; deleted after deploy."
