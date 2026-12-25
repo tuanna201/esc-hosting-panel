@@ -186,8 +186,6 @@ VALUES(@p,@code,'Reseller cap',1,10,10,10,10,10,1000,1000,1000,7,0,0,UTC_TIMESTA
     await Sql("UPDATE hosting_websites SET deprovisioned_utc=UTC_TIMESTAMP(6) WHERE site_id=@s",("@s",firstCapped.JobId.ToString("D")));
     Assert((await queue.EnqueueWebsiteAsync(secondCapped,admin,session)).JobId!=firstCapped.JobId,"Removed website still counted against the reseller plan.");
     Console.WriteLine("PASS reseller plan caps live websites across its customers, retries stay idempotent");
-}
-{
     var ownerOn=new MariaDbSubscriptionOwnerStore(db,true);var ownerOff=new MariaDbSubscriptionOwnerStore(db,false);
     var moving=cappedRequest.SubscriptionId!.Value;
     Assert((await ownerOff.ChangeOwnerAsync(admin,session,moving,otherTenant))!.Outcome=="disabled","Owner change ran while switched off.");
