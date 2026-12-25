@@ -60,6 +60,7 @@ start.Environment["ESC_PANEL_EXPERIMENTAL_AUTH"]="1";start.Environment["ESC_PANE
 start.Environment["ESC_PANEL_JWT_KEY"]=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
 start.Environment["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"]="1";start.Environment["ESC_PANEL_AGENT_CA"]=caPath;start.Environment["ESC_PANEL_TLS_PFX"]=pfxPath;start.Environment["ESC_PANEL_TLS_PFX_PASSWORD"]=pfxPassword;
 start.Environment["ESC_PANEL_LAB_STDIN_SHUTDOWN"]="1";
+var loginAsMfaKey=RandomNumberGenerator.GetBytes(32);start.Environment["ESC_PANEL_MFA_KEY"]=Convert.ToBase64String(loginAsMfaKey);
 if (testWindowsIis) start.Environment["ESC_PANEL_LAB_IIS_SUCCESS"] = "DISPOSABLE_VM_ONLY";
 start.Environment["ESC_PANEL_LAB_FIREWALL"]="DISPOSABLE_VM_ONLY";
 start.Environment["ESC_PANEL_FIREWALL_SITE_IPS__"+firstId]="198.51.100.12";
@@ -212,6 +213,7 @@ try
     Assert((await next.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).StatusCode==HttpStatusCode.Unauthorized,"Replacement activated automatically.");
     Assert((await api.PutAsJsonAsync("/api/v1/admin/servers/"+firstId+"/enabled",new{enabled=true})).IsSuccessStatusCode,"Explicit enable failed.");
     Assert((await next.PostAsJsonAsync("/agent/v1/telemetry",snapshot)).IsSuccessStatusCode,"Replacement telemetry failed.");
+    await LoginAsHttp.RunAsync(api,db,accounts,loginAsMfaKey,nonce,password);
     Console.WriteLine("PASS HTTP RBAC, two mTLS agent identities, certificate rotation and rejection on reused TLS connections (no IIS execution)");
 }
 finally

@@ -1,11 +1,13 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { explain, stateLabel } from './feedback.js';
+import ContactPanel from './ContactPanel.js';
 
 const isHostname = value => value.length <= 253 && value.includes('.') &&
  value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
  /[a-z]/.test(value.split('.').at(-1));
 
 export default {
+ components: { ContactPanel },
  props: { customer:Object, token:String, lang:String, domainOnly:Boolean, initialDomain:String, initialTemporary:Boolean },
  emits: ['back', 'manage', 'access', 'created', 'busy'],
  setup(props, { emit }) {
@@ -232,12 +234,8 @@ export default {
    </div>
   </div>
   <aside v-if="!domainOnly" class="customer-profile-card">
-   <h3>{{t('Thông tin tài khoản','Account details')}}</h3>
-   <dl>
-    <dt>{{t('Tên đăng nhập','Username')}}</dt><dd>{{customer.username}}</dd>
-    <dt>{{t('Ngày tạo','Created')}}</dt><dd>{{date(customer.createdUtc)}}</dd>
-    <dt>{{t('Trạng thái','Status')}}</dt><dd>{{customer.enabled?t('Hoạt động','Active'):t('Đã khóa','Disabled')}}</dd>
-   </dl>
+   <contact-panel :key="customer.accountId" :token="token" :lang="lang" :account-id="customer.accountId" :title="t('Thông tin tài khoản','Account details')"
+    :rows="[[t('Tên đăng nhập','Username'),customer.username],[t('Ngày tạo','Created'),date(customer.createdUtc)],[t('Trạng thái','Status'),customer.enabled?t('Hoạt động','Active'):t('Đã khóa','Disabled')]]"/>
    <button type="button" class="language" :disabled="saving" @click="$emit('access')">{{t('Quản lý quyền truy cập','Manage access')}}</button>
   </aside>
  </div>
