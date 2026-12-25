@@ -171,16 +171,17 @@ Console.WriteLine("PASS service plans, subscriptions, usage, member mappings and
     var resellerTenant="fleet-reseller-"+Guid.NewGuid().ToString("N");
     await Sql("INSERT INTO panel_tenants(tenant_id,display_name,created_utc) VALUES(@t,'Reseller cap tenant',UTC_TIMESTAMP(6))",("@t",resellerTenant));
     Assert(await servers.SetAssignmentAsync(admin,session,resellerTenant,ids[1],true)==AccountStateResult.Success,"Reseller tenant assignment failed.");
+    await servers.SetPlacementPolicyAsync(admin,session,ids[1],"fleet",false,50,500,80,80);
     var reseller=await accounts.CreateAsync("fleet-reseller-"+Guid.NewGuid().ToString("N"),"disposable-fleet-password-12345",PanelRole.Reseller,"fleet-tests");
     await Sql("INSERT INTO account_tenants(account_id,tenant_id) VALUES(@a,@t)",("@a",reseller.ToString("D")),("@t",resellerTenant));
     var capPlan=Guid.NewGuid();
     await Sql(@"INSERT INTO hosting_service_plans(plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,created_utc,updated_utc)
 VALUES(@p,@code,'Reseller cap',1,10,10,10,10,10,1000,1000,1000,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@p",capPlan.ToString("D")),("@code","cap-"+Guid.NewGuid().ToString("N")[..12]));
     // Without an assigned plan the reseller is unlimited, as before.
-    var cappedRequest=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant,ServerId=ids[1]};
+    var cappedRequest=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant};
     var firstCapped=await queue.EnqueueWebsiteAsync(cappedRequest,admin,session);
     Assert(await new MariaDbTenantAdminStore(db).SetResellerPlanAsync(admin,session,reseller,capPlan)==AccountStateResult.Success,"Reseller plan assignment failed.");
-    var secondCapped=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant,ServerId=ids[1]};
+    var secondCapped=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant};
     try{await queue.EnqueueWebsiteAsync(secondCapped,admin,session);throw new Exception("Reseller plan website limit was not enforced.");}catch(ResellerPlanQuotaExceededException){}
     Assert((await queue.EnqueueWebsiteAsync(cappedRequest,admin,session)).JobId==firstCapped.JobId,"Idempotent retry blocked by the reseller plan.");
     await Sql("UPDATE hosting_websites SET deprovisioned_utc=UTC_TIMESTAMP(6) WHERE site_id=@s",("@s",firstCapped.JobId.ToString("D")));
