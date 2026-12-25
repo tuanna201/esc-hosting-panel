@@ -53,3 +53,16 @@ A customer can install a certificate they bought elsewhere (PFX, or PEM certific
 **Flow.** `POST /api/v1/tenants/{t}/websites/{s}/ssl-upload` queues an order with provider `upload` (409 if automatic SSL is on, another order is active, or the hostname changed). The Agent claims it at `/agent/v1/ssl-uploads/claim` and reports through the existing `ssl-orders/{id}/complete|fail` endpoints, so the order list, expiry overview and notices treat it like any certificate. `DELETE` cancels a pending request. ACME claims ignore `upload` orders and automatic SSL cannot be switched on while one is pending.
 
 **Not tested here.** No real PFX has been installed into IIS; the Agent path compiles and the Windows store/binding code is the same as for ACME, which is also lab-only. Test on a disposable Windows lab with `ESC_AGENT_SSL_UPLOAD=1` before enabling anywhere real. Uploaded certificates are not renewed automatically: expiry notices (30/14/7/1 days) are the reminder.
+
+## Wildcard certificates (design only, not implemented)
+Decision: **not built in this round.** A wildcard needs the ACME DNS-01 challenge, i.e. a `_acme-challenge` TXT record on the customer's zone. DNS stays with an external provider (decided), so the panel cannot publish the record itself. The only safe flow is manual and asynchronous:
+
+1. Customer (or admin) requests a wildcard for a domain they own on a website: `*.example.com` (+ `example.com`). The panel requires the website's primary domain to be exactly that apex. Default OFF behind `ESC_PANEL_ACME_WILDCARD=1` (panel) and `ESC_AGENT_ACME_WILDCARD=1` (Agent).
+2. The Agent opens the ACME order and **only reads** the DNS-01 challenge value; it does not validate yet. It reports the TXT name and value to the panel (`awaitingDns` order state, with a TTL of for example 24 hours; no private key leaves the Agent).
+3. The panel shows the customer the exact record to create (`_acme-challenge.example.com TXT <value>`), in the SSL tool, with a "Check DNS" button. The check is a read-only lookup like the Domains page check; a TXT lookup needs a small resolver library (the .NET base library only resolves A/AAAA), so it is a separate decision.
+4. When the check sees the value, the panel marks the order `ready`; the Agent then asks the CA to validate, finalizes, installs the certificate through the same allow-listed install operation as other certificates, and reports completion. If the record never appears, the order expires and is marked failed with no retry loop (each failed validation counts against the Let's Encrypt limit of 5 per hour).
+5. Renewal repeats the manual step every ~60 days, which is the main usability cost: this is why wildcard is only sensible for customers who will accept that, or after DNS automation exists (provider API or Windows DNS), at which point step 3 becomes automatic.
+
+Safety rules carried over: staging by default, rate-limit guard, one active order per hostname, tenant-scoped views, no TXT value in logs, audit entries for request, DNS-ready and completion.
+
+Open questions for the person: do customers actually need wildcards, or are per-subdomain certificates (already supported, one per hostname) enough? If DNS moves to a provider with an API, which one?
