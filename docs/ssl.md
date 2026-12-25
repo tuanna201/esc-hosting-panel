@@ -24,3 +24,11 @@ One reserved rule (`httpsRedirect`) in the existing web-rule pipeline; no new ta
 ## Tested and not tested
 Tested: classification rules (Core), admin-only overview query, redirect precondition (no/expired certificate refused), tenant isolation, one pending change per site (MariaDB integration), frontend template and helpers.
 Not tested: the IIS rewrite rule on a real Windows Server (the code compiles for the Windows target; try it on the disposable lab first), the overview with real ACME data.
+
+## ACME environment (staging by default)
+* Default is Let's Encrypt **staging**: certificates are not trusted by browsers. Nothing changes unless both sides opt in.
+* Panel: `ESC_PANEL_ACME_DIRECTORY=production` (invalid values stop the API at startup). The value is sent with each claimed order and shown on the admin SSL page.
+* Agent: `ESC_AGENT_ACME_PRODUCTION=1` **and** an account key file whose name ends in `.production.dpapi` (a staging account key cannot be reused in production). Otherwise the Agent fails the order with `acme-production-not-allowed` before contacting Let's Encrypt.
+* The Agent's ACME loop itself is still the lab-gated one (`ESC_AGENT_LAB_ACME_STAGING=DISPOSABLE_VM_ONLY`); this change adds the environment switch, it does not enable issuance on the production service.
+* Rate-limit awareness (production only): before sending an order to the Agent the panel counts its own recent orders for the hostname and fails the order locally (`acme-rate-limit-guard-weekly` / `-hourly`) at 4 issued certificates in 7 days or 4 failed orders in an hour (Let's Encrypt allows 5 of each). Limits shared per registered domain (50/week) or used by other ACME clients are not visible to the panel.
+* Not flipped on any server by this change. Untested against the real Let's Encrypt production directory.

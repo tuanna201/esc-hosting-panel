@@ -79,6 +79,11 @@ INSERT INTO website_ssl_policies(site_id,mode,provider,renew_before_days,updated
         Check(await services.SetHttpsRedirectAsync(other, otherSession, tenantA, valid.Site, true) == AccountStateResult.Forbidden, "other tenant forbidden");
         Check(await services.GetHttpsRedirectAsync(other, otherSession, tenantA, valid.Site) is null, "other tenant cannot read");
         Check(await Scalar(conn, "SELECT COUNT(*) FROM website_http_rules WHERE site_id=@s AND enabled=1", ("@s", D(valid.Site))) == "0", "nothing written for the other tenant");
+        await AddOrder(expiring.Site, expiring.Host, "failed", null, "acme-failed");
+        var ssl = new MariaDbAutomaticSslStore(connectionString);
+        var counts = await ssl.RecentOrderCountsAsync(expiring.Host);
+        Check(counts == (1, 1), "recent order counts for the rate-limit guard");
+        Check(await ssl.RecentOrderCountsAsync("nobody-" + Guid.NewGuid().ToString("N") + ".example.test") == (0, 0), "unknown hostname counts zero");
         Console.WriteLine("PASS SSL overview and HTTPS redirect: admin-only list, certificate precondition, tenant isolation");
     }
 }

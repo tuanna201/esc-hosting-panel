@@ -437,6 +437,10 @@ if (adminIpAllowlist is not null)
         context.Response.StatusCode = StatusCodes.Status403Forbidden;
     });
 }
+// ACME environment the panel asks Agents to use. Default staging; production also needs ESC_AGENT_ACME_PRODUCTION=1 on the Agent.
+string acmeDirectory;
+try { acmeDirectory = AcmeDirectory.Parse(config["ESC_PANEL_ACME_DIRECTORY"]); }
+catch (ArgumentException) { throw new InvalidOperationException("ESC_PANEL_ACME_DIRECTORY must be 'staging' or 'production'."); }
 app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
@@ -1460,7 +1464,7 @@ if (accountAuthentication)
             return new { r.SiteId, r.TenantId, r.CustomerName, r.Hostname, r.ServerId, autoRenew = r.Mode == "automatic", r.RenewBeforeDays, r.NotAfterUtc,
                 daysLeft = SslHealth.DaysLeft(r.NotAfterUtc, now), status, r.LastError, r.HttpsRedirect };
         }).OrderBy(i => SslHealth.Severity(i.status)).ThenBy(i => i.daysLeft ?? int.MaxValue).ThenBy(i => i.Hostname).ToList();
-        return Results.Ok(new { generatedUtc = now, items,
+        return Results.Ok(new { generatedUtc = now, acmeDirectory, items,
             counts = items.GroupBy(i => i.status).ToDictionary(g => g.Key, g => g.Count()) });
     });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/runtimes", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
@@ -2686,7 +2690,18 @@ if (agentMtls)
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         var lease = await automaticSsl!.TryClaimAuthenticatedAsync(identity, token);
-        return lease is null ? Results.NoContent() : Results.Ok(lease);
+        if (lease is null) return Results.NoContent();
+        if (acmeDirectory == AcmeDirectory.Production)
+        {
+            var (issued, failed) = await automaticSsl.RecentOrderCountsAsync(lease.Hostname, token);
+            if (AcmeDirectory.RateLimitReason(acmeDirectory, issued, failed) is { } reason)
+            {
+                // Fail the order here instead of calling Let's Encrypt: a refused order costs nothing, a rejected one counts against the limits.
+                await automaticSsl.FailAuthenticatedAsync(identity, lease.OrderId, lease.LeaseToken, reason, token);
+                return Results.NoContent();
+            }
+        }
+        return Results.Ok(lease with { AcmeDirectory = acmeDirectory });
     });
     app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/complete", async (Guid orderId, AgentSslComplete request, HttpContext context, CancellationToken token) =>
     {

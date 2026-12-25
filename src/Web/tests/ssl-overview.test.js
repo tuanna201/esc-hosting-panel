@@ -37,3 +37,8 @@ test('customer SSL panel shows expiry and an HTTPS redirect control that only ta
  assert.match(src, /'\/api\/v1\/tenants\/'\+encodeURIComponent\(tenant\.value\)\+'\/websites\/'\+encodeURIComponent\(siteId\)\+'\/https-redirect'/);
  assert.match(src, /data-role="ssl-expiry"/);
 });
+test('overview page shows which Let\'s Encrypt environment is active', async () => {
+ const src = readFileSync(new URL('../src/SslOverviewPage.js', import.meta.url), 'utf8');
+ assert.match(src, /data-role="acme-directory"/);
+ assert.match(src, /data\.value\?\.acmeDirectory === 'production'/);
+});

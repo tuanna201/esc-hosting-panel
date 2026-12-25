@@ -6,7 +6,7 @@ public sealed record WebsiteSslPolicy(string Mode, string Provider, int RenewBef
 public sealed record WebsiteSslOrder(Guid OrderId, string Hostname, string Provider, string State, DateTime CreatedUtc, DateTime UpdatedUtc, DateTime? NotAfterUtc, string? CertificateSha256, string? LastErrorCode);
 public sealed record WebsiteSslView(WebsiteSslPolicy Policy, IReadOnlyList<WebsiteSslOrder> Orders);
 public sealed record AcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string Provider, DateTime ExpiresUtc);
-public sealed record AgentAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
+public sealed record AgentAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc, string AcmeDirectory = "staging");
 
 public sealed class MariaDbAutomaticSslStore(string connectionString)
 {
@@ -219,6 +219,21 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         var expires = DateTime.SpecifyKind((DateTime)(await expiry.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Missing SSL lease expiry.")), DateTimeKind.Utc);
         await tx.CommitAsync(token);
         return new(orderId, lease, siteId, subscriptionId, storageLayoutVersion, hostname, provider, documentRoot, port, expires);
+    }
+
+    // Counts used by the production rate-limit guard. Only orders this panel created are visible; limits shared with other ACME clients are not.
+    public async Task<(int IssuedLastWeek, int FailedLastHour)> RecentOrderCountsAsync(string hostname, CancellationToken token = default)
+    {
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"SELECT COALESCE(SUM(state='issued' AND updated_utc>DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 7 DAY)),0),
+COALESCE(SUM(state IN ('failed','needsAttention') AND updated_utc>DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 HOUR)),0)
+FROM website_ssl_orders WHERE hostname=@h";
+        cmd.Parameters.AddWithValue("@h", hostname);
+        await using var reader = await cmd.ExecuteReaderAsync(token);
+        await reader.ReadAsync(token);
+        return (Convert.ToInt32(reader.GetValue(0)), Convert.ToInt32(reader.GetValue(1)));
     }
 
     public async Task<bool> CompleteIssuedAuthenticatedAsync(AgentIdentity identity, Guid orderId, Guid leaseToken, string certificateSha256, DateTime notAfterUtc, CancellationToken token = default)

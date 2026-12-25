@@ -750,9 +750,22 @@ public sealed partial class LocalLabAgentClient : IDisposable
             return LabAgentResult.NeedsAttention;
         }
 
+        // The panel names the Let's Encrypt environment; the Agent must opt in separately before it will touch production.
+        string directoryName;
+        try { directoryName = Esc.Panel.Core.AcmeDirectory.Parse(lease.AcmeDirectory); } catch (ArgumentException) { directoryName = "invalid"; }
+        if (directoryName == "invalid" ||
+            (directoryName == Esc.Panel.Core.AcmeDirectory.Production &&
+             (!Esc.Panel.Core.AcmeDirectory.AgentAllowsProduction(Environment.GetEnvironmentVariable("ESC_AGENT_ACME_PRODUCTION")) ||
+              !Esc.Panel.Core.AcmeDirectory.ProductionKeyFileName(protectedAccountKeyFile))))
+        {
+            using var refused = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/fail",
+                new { leaseToken = lease.LeaseToken, errorCode = "acme-production-not-allowed" }, cancellationToken);
+            refused.EnsureSuccessStatusCode();
+            return LabAgentResult.NeedsAttention;
+        }
         try
         {
-            var issued = await AcmeStagingIssuer.IssueAsync(lease.SiteId, lease.Hostname, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion), lease.DocumentRoot, accountEmail, protectedAccountKeyFile, cancellationToken);
+            var issued = await AcmeStagingIssuer.IssueAsync(lease.SiteId, lease.Hostname, ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion), lease.DocumentRoot, accountEmail, protectedAccountKeyFile, Esc.Panel.Core.AcmeDirectory.UriFor(directoryName), cancellationToken);
             using var report = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/complete",
                 new { leaseToken = lease.LeaseToken, certificateSha256 = issued.Sha256, notAfterUtc = issued.NotAfterUtc }, cancellationToken);
             report.EnsureSuccessStatusCode();
@@ -791,7 +804,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
     private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Scope, string DocumentRoot, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
     private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc, long? UploadSizeBytes = null, string? UploadSha256 = null);
-    private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
+    private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc, string? AcmeDirectory = null);
     private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
     private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
     private sealed record LabWebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
