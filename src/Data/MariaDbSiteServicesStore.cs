@@ -83,7 +83,7 @@ VALUES (@id,@site,@actor,@kind,@path,@destination,@content,'queued',UTC_TIMESTAM
         if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT operation_id,operation_kind,relative_path,destination_path,state,created_utc,error_code FROM website_file_operations WHERE site_id=@site ORDER BY created_utc DESC,operation_id DESC LIMIT 100";
+        cmd.CommandText = "SELECT operation_id,operation_kind,relative_path,destination_path,state,created_utc,error_code FROM website_file_operations WHERE site_id=@site AND operation_kind NOT IN ('logs-list','logs-read') ORDER BY created_utc DESC,operation_id DESC LIMIT 100";
         cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
         var result = new List<FileOperationSummary>();
         await using (var reader = await cmd.ExecuteReaderAsync(token))

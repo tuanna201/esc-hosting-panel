@@ -16,7 +16,14 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   let pending=0,required=false;const now=new Date().toISOString(), future=new Date(Date.now()+60*86400000).toISOString();
   await p.route('**/api/**',async route=>{
    const req=route.request(), path=new URL(req.url()).pathname;requests.push([req.method(),path]);let data=[];
-   if(path==='/api/v1/health')data={status:'ok',browserMfaMinutes:10,version:'1.1.0',mfaRequired:required,signInOnly:false};
+   const logPage=text=>Buffer.from(JSON.stringify({name:'u_ex261225.log',size:text.length,start:0,end:text.length,hasOlder:false,hasNewer:false,text})).toString('base64');
+   if(path.endsWith('/logs')&&req.method()==='POST'){
+    const body=req.postDataJSON();
+    pending=body.name?'read':'list';
+    return route.fulfill({status:202,json:{operationId:'log-'+pending}});
+   }
+   else if(/\/logs\/log-(list|read)$/.test(path))return route.fulfill({json:{state:'succeeded',errorCode:null,contentBase64:path.endsWith('log-list')?Buffer.from(JSON.stringify([{name:'u_ex261225.log',size:2048,modifiedUtc:now}])).toString('base64'):logPage('#Fields: date time cs-method\n2026-12-25 10:00:00 GET\n')}});
+   else if(path==='/api/v1/health')data={status:'ok',browserMfaMinutes:10,deviceTrustDays:30,version:'1.1.0',mfaRequired:required,signInOnly:false};
    else if(path.endsWith('/auth/login'))data={accessToken:'lab-mock-token'};
    else if(path.endsWith('/auth/me'))data={id:'demo',role:'Admin',tenants:['demo'],signInOnly:false};
    else if(path.endsWith('/website-servers'))data=[{serverId:'win2016-lab',enabled:true}];
@@ -44,7 +51,7 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   assert.equal(await p.locator('input[autocomplete="one-time-code"]').count(),0);
   await p.getByText('Dùng mã xác thực (nếu đã đăng ký MFA)').click();
   assert.equal(await p.locator('input[autocomplete="one-time-code"]').count(),1);
-  assert.equal(await p.getByText(/Tạm ngưng hỏi mã MFA/).count(),1);
+  assert.equal(await p.getByText(/Ghi nhớ thiết bị này/).count(),1);
   await p.getByText('Dùng mã xác thực (nếu đã đăng ký MFA)').click();
   await p.locator('input[autocomplete=username]').fill('demo');
   await p.locator('input[autocomplete=current-password]').fill('mock');
@@ -89,17 +96,25 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   await cards.getByText('1206 B / 500 MB').waitFor();
   assert.equal(await cards.locator('select').inputValue(),'sub1');
   assert.equal(await cards.locator('[data-tool=dns],[data-tool=mail],[data-tool=wp]').count(),0);
+  // Customer "Thống kê & Nhật ký": the Logs tab lists and reads the website's IIS log through the API.
+  await p.locator('.nav-search input').fill('Nhật ký');
+  await p.locator('.nav-results').getByText('Thống kê & Nhật ký',{exact:true}).click();
+  await p.locator('[data-tab=logs]').click();
+  await p.locator('[data-field=log-site]').selectOption('site-1');
+  await p.locator('[data-action=load-logs]').click();
+  await p.locator('[data-action=open-log]').click();
+  await p.locator('[data-role=logs-text]').getByText('2026-12-25 10:00:00 GET',{exact:false}).waitFor();
+  assert.equal(await p.getByText(/chưa khả dụng/).count(),0);
+  assert(requests.some(([m,path])=>m==='POST'&&path.endsWith('/site-1/logs')));
+  await p.locator('.nav-search input').fill('Website');
+  await p.locator('.nav-results').getByText('Website & Tên miền').click();
+  await cards.nth(1).waitFor();
   await tool('files');
-  await p.getByRole('button',{name:'Document Root',exact:true}).click();
-  await p.locator('.file-grid').getByText('assets').waitFor();
-  const queued=p.waitForResponse(r=>r.url().endsWith('/site-2/files')&&r.request().method()==='GET');
-  await p.getByRole('button',{name:'Document Root',exact:true}).click();
-  await queued;
+  await p.getByRole('button',{name:'Mở thư mục gốc'}).click();
+  await p.locator('.file-manager').getByText('assets').first().waitFor();
   await p.locator('section select').filter({has:p.locator('option[value="site-1"]')}).first().selectOption('site-1');
   await p.waitForTimeout(2150);
-  assert.equal(await p.locator('.file-grid').count(),0);
-  assert.equal(requests.filter(([,path])=>path.endsWith('/site-2/files/listing/result')).length,1);
-  assert(requests.some(([,path])=>path.endsWith('/site-2/files/listing/result')));
+  assert(requests.some(([,path])=>path.endsWith('/files/listing/result')));
   await p.locator('.nav-search input').fill('Website');
   await p.locator('.nav-results').getByText('Website & Tên miền').click();
   await cards.nth(1).waitFor();
@@ -129,7 +144,7 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   await p.setViewportSize({width:1440,height:900});
   await p.getByRole('button',{name:'Đăng xuất',exact:true}).first().click();
   await p.locator('input[autocomplete=username]').waitFor();
-  assert.deepEqual(requests.filter(([m])=>m!=='GET').map(x=>x[1]),['/api/v1/auth/login','/api/v1/tenants/demo/websites/site-2/files','/api/v1/tenants/demo/websites/site-2/files','/api/v1/auth/logout']);
+  assert.deepEqual(requests.filter(([m])=>m!=='GET').map(x=>x[1]),['/api/v1/auth/login','/api/v1/tenants/demo/websites/site-1/logs','/api/v1/tenants/demo/websites/site-1/logs','/api/v1/tenants/demo/websites/site-1/files','/api/v1/auth/logout']);
   required=true;await p.reload();await p.getByText('API ok',{exact:false}).waitFor();
   assert.equal(await p.locator('input[autocomplete="one-time-code"][required]').count(),1);
   assert.deepEqual(errors,[]);

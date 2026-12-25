@@ -24,7 +24,7 @@ nhưng có rào chắn an toàn. Tính năng bật mặc định; `ESC_PANEL_LOG
   (không phải GET/HEAD/OPTIONS) ghi `loginas.<METHOD> <đường dẫn>` với actor = quản trị viên, target = tài khoản đích, kết quả success/denied/failure.
   Không ghi nội dung yêu cầu hay chuỗi truy vấn. Các sự kiện nghiệp vụ thông thường vẫn ghi theo tài khoản đích; dòng `loginas.*` cùng thời điểm cho biết ai thực sự thao tác.
 - **Giao diện.** Nút "Đăng nhập là khách hàng" (danh sách khách hàng) và "Đăng nhập là đại lý" (danh sách đại lý, và dòng khách hàng của đại lý khi có đúng một tài khoản)
-  mở hộp thoại nhập mã MFA. Sau khi bắt đầu, thanh đỏ cố định "Bạn đang đăng nhập với tư cách X" có đếm ngược và nút **Thoát**. Token chỉ nằm trong bộ nhớ trang
+  mở hộp thoại nhập mã MFA. Sau khi bắt đầu, thanh đỏ cố định "Bạn đang đăng nhập với tư cách X" nằm ở đầu nội dung của **mọi trang**, có đếm ngược và nút **Thoát · Trở lại quản trị viên**. Token chỉ nằm trong bộ nhớ trang
   (không lưu trữ); tải lại trang quay về quản trị viên. Hết 30 phút hoặc bị từ chối cũng tự quay về quản trị viên.
 
 ## API

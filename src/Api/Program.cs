@@ -87,6 +87,7 @@ MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
 MariaDbSubscriptionRemovalStore? subscriptionRemovals = null;
+MariaDbSubscriptionOwnerStore? subscriptionOwners = null;
 MariaDbSubscriptionPurgeStore? subscriptionPurge = null;
 MariaDbWebsiteUsageStore? websiteUsage = null;
 MariaDbMemberIntegrationStore? memberIntegration = null;
@@ -269,6 +270,8 @@ if (accountAuthentication)
     // Irreversible deletion of customer data stays OFF unless ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1 (see docs/subscription-removal.md).
     var subscriptionDataDeletion = config["ESC_PANEL_SUBSCRIPTION_DATA_DELETION"] == "1";
     subscriptionRemovals = new MariaDbSubscriptionRemovalStore(db, subscriptionDataDeletion);
+    // Catalog-only owner change; OFF unless ESC_PANEL_SUBSCRIPTION_OWNER_CHANGE=1 (see docs/subscription-owner-change.md).
+    subscriptionOwners = new MariaDbSubscriptionOwnerStore(db, config["ESC_PANEL_SUBSCRIPTION_OWNER_CHANGE"] == "1");
     subscriptionPurge = subscriptionDataDeletion ? new MariaDbSubscriptionPurgeStore(db) : null;
     if (config["ESC_PANEL_SUBSCRIPTION_REMOVAL"] != "0")
     {
@@ -515,6 +518,12 @@ app.Use(async (context,next) =>
         if (context.Response.HasStarted) throw;
         context.Response.StatusCode=StatusCodes.Status409Conflict;
         await context.Response.WriteAsJsonAsync(new { code="subscription_unavailable" });
+    }
+    catch (ResellerPlanQuotaExceededException)
+    {
+        if (context.Response.HasStarted) throw;
+        context.Response.StatusCode=StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code="reseller_plan_quota_exceeded" });
     }
     catch (SubscriptionQuotaExceededException)
     {
@@ -1129,6 +1138,40 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/logs", async (string tenantId, Guid siteId, WebLogRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.QueueWebLogAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Name, request.Range, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/logs/{operationId:guid}", async (string tenantId, Guid siteId, Guid operationId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ReadWebLogResultAsync(session.AccountId, session.SessionId, tenantId, siteId, operationId, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { state = result.State, errorCode = result.ErrorCode, contentBase64 = result.ResultBase64 }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/transfer-access", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -1406,6 +1449,24 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapDelete("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/domains/{domainId:guid}", async (string tenantId, Guid siteId, Guid domainId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var result = await websites!.RemoveDomainAsync(session.AccountId, session.SessionId, tenantId, siteId, domainId, token);
+            return result switch
+            {
+                AccountStateResult.Success => Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites", async (string tenantId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -1448,6 +1509,7 @@ if (accountAuthentication)
         catch (IdempotencyConflictException) { return Results.Conflict(new { code = "idempotency_conflict" }); }
         catch (WebsiteConflictException) { return Results.Conflict(new { code = "website_conflict" }); }
         catch (SubscriptionUnavailableException) { return Results.Conflict(new { code = "subscription_unavailable" }); }
+        catch (ResellerPlanQuotaExceededException) { return Results.Conflict(new { code = "reseller_plan_quota_exceeded" }); }
         catch (SubscriptionQuotaExceededException) { return Results.Conflict(new { code = "website_quota_exceeded" }); }
         catch (SubscriptionServerConflictException) { return Results.Conflict(new { code = "subscription_server_conflict" }); }
         catch (FtpPortUnavailableException) { return Results.Conflict(new { code = "ftp_port_unavailable" }); }
@@ -1744,6 +1806,30 @@ if (accountAuthentication)
             var grace=TimeSpan.FromMinutes(Math.Clamp(int.TryParse(cfg["ESC_PANEL_REMOVAL_GRACE_MINUTES"],out var g)?g:0,0,10080));
             var results=await subscriptionRemovals!.RequestRemovalAsync(session.AccountId,session.SessionId,request.SubscriptionIds,grace,token);
             return results is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(new{results});
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
+    app.MapGet("/api/v1/admin/subscriptions/owner-change", async (HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        context.Response.Headers.CacheControl="no-store";
+        return Results.Ok(new{enabled=subscriptionOwners!.Enabled});
+    });
+    app.MapPost("/api/v1/admin/subscriptions/{subscriptionId:guid}/change-owner", async (Guid subscriptionId, SubscriptionOwnerRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(request.Confirm!=true)return Results.BadRequest();
+        try
+        {
+            context.Response.Headers.CacheControl="no-store";
+            var result=await subscriptionOwners!.ChangeOwnerAsync(session.AccountId,session.SessionId,subscriptionId,request.TenantId,token);
+            if(result is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return result.Outcome switch
+            {
+                "changed"=>Results.Ok(result),
+                "notFound" or "tenantNotFound"=>Results.NotFound(new{code=result.Outcome}),
+                _=>Results.Conflict(new{code="owner_change_"+result.Outcome})
+            };
         }
         catch(ArgumentException){return Results.BadRequest();}
     });
@@ -2829,6 +2915,7 @@ public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,boo
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
 public record ResellerPlanRequest(Guid? PlanId);
+public record SubscriptionOwnerRequest(string? TenantId, bool? Confirm);
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
@@ -2836,6 +2923,7 @@ public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWe
 public record BackupRestoreRequest(bool Confirm);
 public record BackupCreateRequest(string? Scope, int RetentionDays);
 public record DatabaseCreateRequest(string? Engine, int QuotaMb);
+public record WebLogRequest(string? Name, string? Range);
 public record FileOperationRequest(string? Kind, string? RelativePath, string? DestinationPath, string? ContentBase64);
 public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
 public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);

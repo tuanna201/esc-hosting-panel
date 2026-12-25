@@ -53,7 +53,9 @@ test('domains page: bulk status, DNS warning and disabled remove; subscriptions 
  assert.equal(typeof compile(Subscriptions.template),'function');
  assert.match(AdminDomains.template,/data-action="set-status"/);
  assert.match(AdminDomains.template,/data-role="dns-warning"/);
- assert.match(AdminDomains.template,/data-action="remove" disabled/);
+ assert.match(AdminDomains.template,/data-action="remove" :disabled="!canRemove"/);
+ assert.match(AdminDomains.template,/data-action="confirm-remove"/);
+ assert.match(AdminDomains.template,/'DELETE'|data-role="remove-results"/);
  assert.ok(!/type="radio" name="domain-site"/.test(AdminDomains.template));
  for(const key of ['adv.name','adv.planId','adv.usage','adv.removal','adv.provider','adv.subscriber'])
   assert.ok(Subscriptions.template.includes('v-model="'+key+'"'),key);

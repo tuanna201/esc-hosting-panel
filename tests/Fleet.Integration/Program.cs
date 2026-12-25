@@ -118,6 +118,38 @@ var attempts=await Task.WhenAll(concurrentRequests.Select(Reserve));Assert(attem
 await servers.SetPlacementPolicyAsync(admin,session,ids[0],"fleet",true,5,500,80,80);
 Assert((await queue.EnqueueWebsiteAsync(request,admin,session)).JobId==first.JobId,"Idempotent retry blocked by maintenance.");
 Console.WriteLine("PASS placement assignment, maintenance, fallback, concurrent capacity and retry");
+{
+    var resellerTenant="fleet-reseller-"+Guid.NewGuid().ToString("N");
+    await Sql("INSERT INTO panel_tenants(tenant_id,display_name,created_utc) VALUES(@t,'Reseller cap tenant',UTC_TIMESTAMP(6))",("@t",resellerTenant));
+    Assert(await servers.SetAssignmentAsync(admin,session,resellerTenant,ids[1],true)==AccountStateResult.Success,"Reseller tenant assignment failed.");
+    await servers.SetPlacementPolicyAsync(admin,session,ids[1],"fleet",false,50,500,80,80);
+    var reseller=await accounts.CreateAsync("fleet-reseller-"+Guid.NewGuid().ToString("N"),"disposable-fleet-password-12345",PanelRole.Reseller,"fleet-tests");
+    await Sql("INSERT INTO account_tenants(account_id,tenant_id) VALUES(@a,@t)",("@a",reseller.ToString("D")),("@t",resellerTenant));
+    var capPlan=Guid.NewGuid();
+    await Sql(@"INSERT INTO hosting_service_plans(plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,created_utc,updated_utc)
+VALUES(@p,@code,'Reseller cap',1,10,10,10,10,10,1000,1000,1000,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",("@p",capPlan.ToString("D")),("@code","cap-"+Guid.NewGuid().ToString("N")[..12]));
+    // Without an assigned plan the reseller is unlimited, as before.
+    var cappedRequest=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant};
+    var firstCapped=await queue.EnqueueWebsiteAsync(cappedRequest,admin,session);
+    Assert(await new MariaDbTenantAdminStore(db).SetResellerPlanAsync(admin,session,reseller,capPlan)==AccountStateResult.Success,"Reseller plan assignment failed.");
+    var secondCapped=Request(await Subscription(resellerTenant)) with{TenantId=resellerTenant};
+    try{await queue.EnqueueWebsiteAsync(secondCapped,admin,session);throw new Exception("Reseller plan website limit was not enforced.");}catch(ResellerPlanQuotaExceededException){}
+    Assert((await queue.EnqueueWebsiteAsync(cappedRequest,admin,session)).JobId==firstCapped.JobId,"Idempotent retry blocked by the reseller plan.");
+    await Sql("UPDATE hosting_websites SET deprovisioned_utc=UTC_TIMESTAMP(6) WHERE site_id=@s",("@s",firstCapped.JobId.ToString("D")));
+    Assert((await queue.EnqueueWebsiteAsync(secondCapped,admin,session)).JobId!=firstCapped.JobId,"Removed website still counted against the reseller plan.");
+    Console.WriteLine("PASS reseller plan caps live websites across its customers, retries stay idempotent");
+    var ownerOn=new MariaDbSubscriptionOwnerStore(db,true);var ownerOff=new MariaDbSubscriptionOwnerStore(db,false);
+    var moving=cappedRequest.SubscriptionId!.Value;
+    Assert((await ownerOff.ChangeOwnerAsync(admin,session,moving,otherTenant))!.Outcome=="disabled","Owner change ran while switched off.");
+    Assert(await ownerOn.ChangeOwnerAsync(customer,customerSession,moving,otherTenant) is null,"Customer changed an owner.");
+    Assert((await ownerOn.ChangeOwnerAsync(admin,session,moving,resellerTenant))!.Outcome=="sameOwner","Same owner accepted.");
+    Assert((await ownerOn.ChangeOwnerAsync(admin,session,moving,"missing-"+Guid.NewGuid().ToString("N")))!.Outcome=="tenantNotFound","Unknown tenant accepted.");
+    Assert((await ownerOn.ChangeOwnerAsync(admin,session,moving,otherTenant))!.Outcome=="busy","Owner changed while the creation job was still queued.");
+    await Sql("UPDATE provisioning_jobs SET state='succeeded' WHERE job_id=@j",("@j",firstCapped.JobId.ToString("D")));
+    Assert((await ownerOn.ChangeOwnerAsync(admin,session,moving,otherTenant))!.Outcome=="changed","Owner change failed.");
+    Assert((await new MariaDbWebsiteStore(db).ListAsync(admin,session,otherTenant))!.Any(w=>w.SiteId==firstCapped.JobId),"Website and its job did not follow the new owner.");
+    Console.WriteLine("PASS subscription owner change: default-off, admin only, busy guard, website and job follow");
+}
 // Fixture a leased operation in each independent queue; no operating-system work is executed.
 var site=first.JobId;var lease=Guid.NewGuid();var backup=Guid.NewGuid();var database=Guid.NewGuid();
 await Sql("UPDATE provisioning_jobs SET state='leased',lease_token=@l,lease_until_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 5 MINUTE) WHERE job_id=@s",("@l",lease.ToString("D")),("@s",site.ToString("D")));
@@ -153,6 +185,20 @@ Assert((await servicePlans.GetUsageAsync(admin,session,tenant,request.Subscripti
 Assert(await new MariaDbMemberIntegrationStore(db).ListMappingsAsync(admin,session)is not null,"Member product mapping list failed.");
 Assert(await new MariaDbFsrmQuotaStore(db).ListAuthenticatedAsync(new(ids[1],"windows",pins[1]))is not null,"FSRM inventory failed.");
 Console.WriteLine("PASS service plans, subscriptions, usage, member mappings and FSRM read contracts");
+{
+    var websiteStore=new MariaDbWebsiteStore(db);
+    var alias=await websiteStore.ReserveDomainAsync(admin,session,tenant,site,"alias-"+Guid.NewGuid().ToString("N")[..8]+".example.test","alias");
+    Assert(alias.Result==AccountStateResult.Success,"Alias reservation failed.");
+    var primaryDomain=(await websiteStore.ListDomainsAsync(admin,session,tenant,site))!.Single(d=>d.Kind=="primary").DomainId;
+    Assert(await websiteStore.RemoveDomainAsync(customer,customerSession,tenant,site,alias.DomainId)==AccountStateResult.Forbidden,"Unassigned customer removed a domain.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,otherTenant,site,alias.DomainId)==AccountStateResult.NotFound,"Domain removed through another tenant.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,tenant,site,primaryDomain)==AccountStateResult.Conflict,"Primary domain was removed on its own.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,tenant,site,Guid.NewGuid())==AccountStateResult.NotFound,"Unknown domain removal was not NotFound.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,tenant,site,alias.DomainId)==AccountStateResult.Success,"Alias removal failed.");
+    Assert(await websiteStore.RemoveDomainAsync(admin,session,tenant,site,alias.DomainId)==AccountStateResult.NotFound,"Alias removal was not idempotent-safe.");
+    Assert((await websiteStore.ListDomainsAsync(admin,session,tenant,site))!.All(d=>d.DomainId!=alias.DomainId),"Removed alias still listed.");
+    Console.WriteLine("PASS single-domain removal: alias/subdomain only, primary kept, tenant isolated, audited");
+}
 var automation=new MariaDbBackupAutomationStore(db);
 Assert((await automation.GetStorageAsync(admin,session,ids[1]))?.Provider=="local","Default storage read failed.");
 Assert(await automation.SetStorageAsync(admin,session,ids[1],"s3","https://s3.example.invalid","test-region","fleet-bucket","fleet",true)==AccountStateResult.Success,"Storage configuration failed.");

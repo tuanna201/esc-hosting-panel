@@ -232,3 +232,10 @@ test('reseller plan: list column, detail change-plan dialog and create select ex
  assert.match(html,/dialog\.kind==='plan'/);
  assert.match(html,/data-field="plan"/);
 });
+
+test('reseller list shows live websites against the plan limit and flags a full plan',()=>{
+ const tpl=ResellersPage.template;
+ assert.match(tpl,/data-role="plan-usage"/);
+ assert.match(tpl,/data-panel="plan-usage"/);
+ assert.ok(!/tenant-field|name="tenant"/i.test(tpl));
+});

@@ -119,6 +119,42 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         return (AccountStateResult.Success, id);
     }
 
+    // Removes one reserved alias or subdomain from the catalog. Reservations never create IIS bindings, DNS records
+    // or certificates (see ReserveDomainAsync), so there is nothing to clean up on the server. The primary domain
+    // is the website's identity and can only go away with the website itself (subscription removal).
+    public async Task<AccountStateResult> RemoveDomainAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, Guid domainId, CancellationToken token = default)
+    {
+        if (!ValidId(tenantId) || siteId == Guid.Empty || domainId == Guid.Empty) throw new ArgumentException("Invalid domain.");
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return AccountStateResult.Forbidden;
+        if (await LockPrimaryAsync(conn, tx, tenantId, siteId, token) is null) return AccountStateResult.NotFound;
+        await using var find = conn.CreateCommand();
+        find.Transaction = tx;
+        find.CommandText = "SELECT domain_kind FROM hosting_domains WHERE domain_id=@id AND site_id=@site FOR UPDATE";
+        find.Parameters.AddWithValue("@id", domainId.ToString("D"));
+        find.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        if (await find.ExecuteScalarAsync(token) is not string kind) return AccountStateResult.NotFound;
+        if (kind == "primary") return AccountStateResult.Conflict;
+        await using var delete = conn.CreateCommand();
+        delete.Transaction = tx;
+        delete.CommandText = "DELETE FROM hosting_domains WHERE domain_id=@id AND site_id=@site AND domain_kind<>'primary'";
+        delete.Parameters.AddWithValue("@id", domainId.ToString("D"));
+        delete.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        if (await delete.ExecuteNonQueryAsync(token) != 1) return AccountStateResult.Conflict;
+        await using var audit = conn.CreateCommand();
+        audit.Transaction = tx;
+        audit.CommandText = "INSERT INTO audit_events (event_id,occurred_utc,actor_id,action_name,target_id,outcome,correlation_id) VALUES (@event,UTC_TIMESTAMP(6),@actor,'domain.remove',@domain,'success',@site)";
+        audit.Parameters.AddWithValue("@event", Guid.NewGuid().ToString("D"));
+        audit.Parameters.AddWithValue("@actor", accountId.ToString("D"));
+        audit.Parameters.AddWithValue("@domain", domainId.ToString("D"));
+        audit.Parameters.AddWithValue("@site", siteId.ToString("D"));
+        await audit.ExecuteNonQueryAsync(token);
+        await tx.CommitAsync(token);
+        return AccountStateResult.Success;
+    }
+
     private static async Task<string?> LockPrimaryAsync(MySqlConnection conn, MySqlTransaction tx, string tenantId, Guid siteId, CancellationToken token)
     {
         await using var site = conn.CreateCommand();
