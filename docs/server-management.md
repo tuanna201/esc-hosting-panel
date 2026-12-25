@@ -20,3 +20,9 @@ They are visible and callable only for an active **Admin** session; customers an
 * Migration `056_server_service_commands.sql` (the runner requires gapless numbers; it follows 054 reseller plans and 055 Plesk import) creates `server_service_commands`. Rolling back the panel leaves the table unused.
 
 Firewall, Windows updates and reboot remain **Sắp có** (planned, not implemented).
+
+## Admin IP allowlist (default off)
+
+Set `ESC_PANEL_ADMIN_IP_ALLOWLIST` on the API service to a list of IPv4/IPv6 addresses or CIDR ranges (comma, semicolon or space separated). When set, every `/api/v1/admin/*` request from another address gets 403 and an `admin.ip-allowlist` audit entry; customer sign-in and tenant APIs are untouched. An invalid entry stops the API at startup. Unset the variable and restart the service to switch it off. It is environment-only so it cannot be changed (or locked out) from the web UI.
+
+The address checked is the socket peer. If the API sits behind a local reverse proxy (peer is loopback), also set `ESC_PANEL_ADMIN_IP_TRUST_FORWARDED=1` to use the last `X-Forwarded-For` hop. Not yet tested behind the production proxy: confirm your own address is listed before enabling, and keep Remote Desktop access to edit the environment.
