@@ -3,7 +3,7 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
-public sealed record WebsiteSummary(Guid SiteId, string SiteName, string ServerId, string Hostname, int Port, string JobState, bool LeaseExpired, DateTime CreatedUtc, DateTime? DeprovisionedUtc);
+public sealed record WebsiteSummary(Guid SiteId, string SiteName, string ServerId, string Hostname, int Port, string JobState, bool LeaseExpired, DateTime CreatedUtc, DateTime? DeprovisionedUtc, Guid? SubscriptionId = null);
 public sealed record WebsiteServer(string ServerId, bool Enabled);
 public sealed record WebsiteRuntimeOption(string Kind, string Version);
 public sealed record WebsiteOperation(Guid OperationId, string Kind, string State, DateTime CreatedUtc, bool LeaseExpired);
@@ -21,12 +21,12 @@ public sealed class MariaDbWebsiteStore(string connectionString)
         if (!await AuthorizeAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT w.site_id,w.site_name,w.server_id,d.hostname,j.port,j.state,(j.state='leased' AND (j.lease_until_utc IS NULL OR j.lease_until_utc<=UTC_TIMESTAMP(6))),w.created_utc,w.deprovisioned_utc FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary' WHERE w.tenant_id=@tenant ORDER BY w.created_utc DESC,w.site_id DESC LIMIT 200";
+        cmd.CommandText = "SELECT w.site_id,w.site_name,w.server_id,d.hostname,j.port,j.state,(j.state='leased' AND (j.lease_until_utc IS NULL OR j.lease_until_utc<=UTC_TIMESTAMP(6))),w.created_utc,w.deprovisioned_utc,w.subscription_id FROM hosting_websites w JOIN provisioning_jobs j ON j.job_id=w.create_job_id AND j.tenant_id=w.tenant_id AND j.server_id=w.server_id JOIN hosting_domains d ON d.site_id=w.site_id AND d.domain_kind='primary' WHERE w.tenant_id=@tenant ORDER BY w.created_utc DESC,w.site_id DESC LIMIT 200";
         cmd.Parameters.AddWithValue("@tenant", tenantId);
         var result = new List<WebsiteSummary>();
         await using (var reader = await cmd.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
-                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4), reader.GetString(5), reader.GetBoolean(6), DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc), reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc)));
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4), reader.GetString(5), reader.GetBoolean(6), DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc), reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc), reader.IsDBNull(9) ? null : Guid.Parse(reader.GetString(9))));
         await tx.CommitAsync(token);
         return result;
     }

@@ -1,14 +1,16 @@
+using Esc.Panel.Core;
 using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record SessionSummary(Guid SessionId, DateTime CreatedUtc, DateTime ExpiresUtc);
+public sealed record SessionExtension(DateTime ExpiresUtc, DateTime MaxUtc);
 
 // Persistent session registry. A signed JWT alone is not sufficient for API access.
 public sealed class MariaDbSessionStore(string connectionString)
 {
     public async Task<bool> CreateAsync(Guid accountId, Guid sessionId, DateTime expiresUtc, CancellationToken token = default)
     {
-        if (accountId == Guid.Empty || sessionId == Guid.Empty || expiresUtc.Kind != DateTimeKind.Utc || expiresUtc <= DateTime.UtcNow || expiresUtc > DateTime.UtcNow.AddMinutes(15)) return false;
+        if (accountId == Guid.Empty || sessionId == Guid.Empty || expiresUtc.Kind != DateTimeKind.Utc || expiresUtc <= DateTime.UtcNow || expiresUtc > DateTime.UtcNow.Add(SessionTokenService.MaxDuration)) return false;
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
         await using var cmd = conn.CreateCommand();
@@ -29,6 +31,30 @@ public sealed class MariaDbSessionStore(string connectionString)
         cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
         cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
         return await cmd.ExecuteScalarAsync(token) is not null;
+    }
+
+    // Slides the idle window forward without ever passing the hard cap or shortening the session.
+    // Returns null when the session is not active (expired, revoked, account disabled or past the cap).
+    public async Task<SessionExtension?> ExtendAsync(Guid accountId, Guid sessionId, SessionPolicy policy, CancellationToken token = default)
+    {
+        if (accountId == Guid.Empty || sessionId == Guid.Empty) return null;
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 SET s.expires_utc=GREATEST(s.expires_utc,LEAST(DATE_ADD(UTC_TIMESTAMP(6),INTERVAL @idle SECOND),DATE_ADD(s.created_utc,INTERVAL @max SECOND))) WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6) AND DATE_ADD(s.created_utc,INTERVAL @max SECOND)>UTC_TIMESTAMP(6)";
+        cmd.Parameters.AddWithValue("@idle", (long)policy.Idle.TotalSeconds);
+        cmd.Parameters.AddWithValue("@max", (long)policy.MaxLifetime.TotalSeconds);
+        cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
+        await cmd.ExecuteNonQueryAsync(token);
+        cmd.Parameters.Clear();
+        cmd.CommandText = "SELECT s.expires_utc,s.created_utc FROM panel_sessions s JOIN panel_accounts a ON a.account_id=s.account_id AND a.enabled=1 WHERE s.account_id=@account AND s.session_id=@session AND s.revoked_utc IS NULL AND s.expires_utc>UTC_TIMESTAMP(6)";
+        cmd.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        cmd.Parameters.AddWithValue("@session", sessionId.ToString("D"));
+        await using var row = await cmd.ExecuteReaderAsync(token);
+        if (!await row.ReadAsync(token)) return null;
+        var expires = DateTime.SpecifyKind(row.GetDateTime(0), DateTimeKind.Utc);
+        return new(expires, DateTime.SpecifyKind(row.GetDateTime(1), DateTimeKind.Utc) + policy.MaxLifetime);
     }
 
     public async Task<IReadOnlyList<SessionSummary>> ListActiveAsync(Guid accountId, CancellationToken token = default)

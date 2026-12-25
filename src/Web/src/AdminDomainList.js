@@ -125,7 +125,7 @@ export default {
    <td>{{domainStatus(row)}}</td>
    <td><div class="actions"><button type="button" class="language" @click="$emit('manage',row,'websites')">{{t('Website','Website')}}</button>
    <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'files')">{{t('Tệp','Files')}}</button>
-   <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'transfer')">FTPS / SFTP</button>
+   <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'transfer')">FTP</button>
    <button type="button" class="language" :disabled="row.removed" @click="$emit('manage',row,'databases')">{{t('CSDL','Databases')}}</button></div></td>
   </tr></tbody>
  </table></div>
@@ -150,7 +150,7 @@ export default {
      <label>{{primaryTemp?t('Tên miền gốc bạn quản lý','Base domain you manage'):t('Tên miền đã đăng ký','Registered domain')}}<input v-model.trim="primaryDomain" maxlength="253" placeholder="example.com"></label>
     </fieldset>
     <label><input type="checkbox" v-model="assigned" :disabled="saving" @change="tenantId=''">{{t('Gán miền này cho khách hàng','Assign domain to a customer')}}</label>
-    <label>{{assigned?t('Chọn khách hàng','Select a customer'):t('Chọn tenant quản trị','Select an administrative tenant')}}
+    <label>{{assigned?t('Chọn khách hàng','Select a customer'):t('Chọn khách hàng quản trị','Select an administrative customer')}}
      <select v-model="tenantId" :disabled="saving"><option value="">—</option><option v-for="item in owners" :key="item.tenantId" :value="item.tenantId">{{item.customerName||item.username}} · {{item.tenantId}}</option></select>
     </label>
     <div class="actions">

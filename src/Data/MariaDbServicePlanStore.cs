@@ -10,17 +10,20 @@ public sealed record ServicePlanSummary(
 public sealed record SubscriptionSummary(
     Guid SubscriptionId,string TenantId,Guid PlanId,string PlanCode,string PlanName,string DisplayName,string Status,
     string? ExternalSource,string? ExternalServiceId,DateTime StartsUtc,DateTime? EndsUtc,int WebsiteCount,
-    string QuotaState="normal",string? ServerId=null);
+    string QuotaState="normal",string? ServerId=null,string? RemovalState=null);
 
 public sealed record AdminSubscriptionRow(Guid SubscriptionId, string TenantId, string CustomerName,
     string DisplayName, string PlanCode, string PlanName, string Status, string QuotaState,
-    DateTime CreatedUtc, DateTime? EndsUtc, string? ServerId);
+    DateTime CreatedUtc, DateTime? EndsUtc, string? ServerId, string? RemovalState = null);
 public sealed record AdminSubscriptionPage(IReadOnlyList<AdminSubscriptionRow> Items, long Total);
 
 public sealed record SubscriptionUsageSummary(
     Guid SubscriptionId,string PlanCode,string PlanName,int WebsiteCount,int MaxWebsites,int DatabaseCount,int BackupCount,
     ulong DiskBytes,int DiskQuotaMb,ulong BandwidthMonthBytes,int BandwidthQuotaMbMonth,bool DiskExceeded,bool BandwidthExceeded,DateTime? MeasuredUtc,
     string QuotaState="normal",string? ServerId=null,string? FsrmStatus=null,bool FsrmHardLimit=false,int? FsrmConfiguredQuotaMb=null,DateTime? FsrmReportedUtc=null);
+
+public sealed record PlanLimitViolation(string Resource,long Used,long Limit);
+public sealed record SubscriptionPlanChangeResult(Guid SubscriptionId,string Outcome,string? FromPlanCode,string? ToPlanCode,IReadOnlyList<PlanLimitViolation> Violations);
 
 public sealed class MariaDbServicePlanStore(string connectionString)
 {
@@ -83,7 +86,7 @@ public sealed class MariaDbServicePlanStore(string connectionString)
             FROM hosting_subscriptions s
             JOIN panel_tenants t ON t.tenant_id=s.tenant_id
             JOIN hosting_service_plans p ON p.plan_id=s.plan_id
-            WHERE (@search='' OR LOCATE(LOWER(@search),LOWER(s.display_name))>0
+            WHERE s.removed_utc IS NULL AND (@search='' OR LOCATE(LOWER(@search),LOWER(s.display_name))>0
                 OR LOCATE(LOWER(@search),LOWER(t.display_name))>0
                 OR LOCATE(LOWER(@search),LOWER(CONVERT(t.tenant_id USING utf8mb4)))>0
                 OR LOCATE(LOWER(@search),LOWER(p.display_name))>0
@@ -102,16 +105,17 @@ public sealed class MariaDbServicePlanStore(string connectionString)
         cmd.Parameters.AddWithValue("@offset", offset);
         cmd.CommandText = """
             SELECT s.subscription_id,s.tenant_id,t.display_name,s.display_name,p.plan_code,p.display_name,
-                   s.quota_state,s.created_utc,s.ends_utc,s.server_id,
+                   s.quota_state,s.created_utc,s.ends_utc,s.server_id,s.removal_state,
             """ + " " + effectiveStatus + " " + filter + " ORDER BY s.created_utc DESC,s.subscription_id LIMIT @size OFFSET @offset";
         var rows = new List<AdminSubscriptionRow>();
         await using (var reader = await cmd.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
                 rows.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-                    reader.GetString(4), reader.GetString(5), reader.GetString(10), reader.GetString(6),
+                    reader.GetString(4), reader.GetString(5), reader.GetString(11), reader.GetString(6),
                     DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
                     reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
-                    reader.IsDBNull(9) ? null : reader.GetString(9)));
+                    reader.IsDBNull(9) ? null : reader.GetString(9),
+                    reader.IsDBNull(10) ? null : reader.GetString(10)));
         await tx.CommitAsync(token);
         return new(rows, total);
     }
@@ -122,10 +126,10 @@ public sealed class MariaDbServicePlanStore(string connectionString)
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeTenantAsync(conn,tx,accountId,sessionId,tenantId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT s.subscription_id,s.tenant_id,s.plan_id,p.plan_code,p.display_name,s.display_name,s.status,s.external_source,s.external_service_id,s.starts_utc,s.ends_utc,
-(SELECT COUNT(*) FROM hosting_websites w WHERE w.subscription_id=s.subscription_id),s.quota_state,s.server_id
+(SELECT COUNT(*) FROM hosting_websites w WHERE w.subscription_id=s.subscription_id),s.quota_state,s.server_id,s.removal_state
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
-WHERE s.tenant_id=@tenant ORDER BY s.created_utc DESC";cmd.Parameters.AddWithValue("@tenant",tenantId);
-        var result=new List<SubscriptionSummary>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),Guid.Parse(r.GetString(2)),r.GetString(3),r.GetString(4),r.GetString(5),r.GetString(6),r.IsDBNull(7)?null:r.GetString(7),r.IsDBNull(8)?null:r.GetString(8),DateTime.SpecifyKind(r.GetDateTime(9),DateTimeKind.Utc),r.IsDBNull(10)?null:DateTime.SpecifyKind(r.GetDateTime(10),DateTimeKind.Utc),Convert.ToInt32(r.GetValue(11)),r.GetString(12),r.IsDBNull(13)?null:r.GetString(13)));
+WHERE s.tenant_id=@tenant AND s.removed_utc IS NULL ORDER BY s.created_utc DESC";cmd.Parameters.AddWithValue("@tenant",tenantId);
+        var result=new List<SubscriptionSummary>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),Guid.Parse(r.GetString(2)),r.GetString(3),r.GetString(4),r.GetString(5),r.GetString(6),r.IsDBNull(7)?null:r.GetString(7),r.IsDBNull(8)?null:r.GetString(8),DateTime.SpecifyKind(r.GetDateTime(9),DateTimeKind.Utc),r.IsDBNull(10)?null:DateTime.SpecifyKind(r.GetDateTime(10),DateTimeKind.Utc),Convert.ToInt32(r.GetValue(11)),r.GetString(12),r.IsDBNull(13)?null:r.GetString(13),r.IsDBNull(14)?null:r.GetString(14)));
         await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
@@ -154,13 +158,14 @@ VALUES(@id,@tenant,@plan,@name,'active',@source,@service,UTC_TIMESTAMP(6),@ends,
         {
             select.Transaction=tx;
             select.CommandText=@"SELECT s.status,
-CASE WHEN p.enabled=1 AND s.quota_state='normal' AND s.starts_utc<=UTC_TIMESTAMP(6) AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END
+CASE WHEN p.enabled=1 AND s.quota_state='normal' AND s.starts_utc<=UTC_TIMESTAMP(6) AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END,s.removal_state
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
 WHERE s.subscription_id=@id FOR UPDATE";
             select.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
             await using var r=await select.ExecuteReaderAsync(token);
             if(!await r.ReadAsync(token))return AccountStateResult.NotFound;
             current=r.GetString(0);
+            if(!r.IsDBNull(2))return AccountStateResult.Conflict; // being removed
             if(status=="active"&&!r.GetBoolean(1))return AccountStateResult.Conflict;
         }
         if(current=="cancelled"&&status!="cancelled")return AccountStateResult.Conflict;
@@ -240,6 +245,81 @@ VALUES(@id,@site,@actor,@kind,'subscription','queued',@key,UTC_TIMESTAMP(6))";
         await AuditAsync(conn,tx,accountId,"hosting.subscription.status."+status,subscriptionId.ToString("D"),correlation,token);
         await tx.CommitAsync(token);
         return AccountStateResult.Success;
+    }
+
+    /// <summary>
+    /// Moves each subscription to another enabled plan, one transaction per subscription. A plan whose limits are below
+    /// the subscription's current usage is rejected ("belowUsage") with the offending resources. With dryRun nothing is written.
+    /// Returns null when the caller is not an active administrator.
+    /// </summary>
+    public async Task<IReadOnlyList<SubscriptionPlanChangeResult>?> ChangeSubscriptionPlansAsync(Guid accountId,Guid sessionId,Guid planId,IReadOnlyList<Guid> subscriptionIds,bool dryRun,CancellationToken token=default)
+    {
+        if(planId==Guid.Empty||subscriptionIds.Count is 0 or >100||subscriptionIds.Any(x=>x==Guid.Empty))throw new ArgumentException("Invalid plan change.");
+        var results=new List<SubscriptionPlanChangeResult>();var correlation=Guid.NewGuid();
+        foreach(var id in subscriptionIds.Distinct())
+        {
+            var item=await ChangeOnePlanAsync(accountId,sessionId,planId,id,dryRun,correlation,token);
+            if(item is null)return null;
+            results.Add(item);
+        }
+        return results;
+    }
+
+    private async Task<SubscriptionPlanChangeResult?> ChangeOnePlanAsync(Guid accountId,Guid sessionId,Guid planId,Guid subscriptionId,bool dryRun,Guid correlation,CancellationToken token)
+    {
+        await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
+        if(!await AuthorizeAdminAsync(conn,tx,accountId,sessionId,token))return null;
+        SubscriptionPlanChangeResult Fail(string outcome,string? from=null,string? to=null,IReadOnlyList<PlanLimitViolation>? v=null)=>new(subscriptionId,outcome,from,to,v??[]);
+        string toCode;int maxWebsites,diskMb,bandwidthMb,maxDatabases,maxBackups;
+        await using(var plan=conn.CreateCommand())
+        {
+            plan.Transaction=tx;plan.CommandText="SELECT plan_code,max_websites,disk_quota_mb,bandwidth_quota_mb_month,max_databases_per_site,max_backup_sets_per_site FROM hosting_service_plans WHERE plan_id=@plan AND enabled=1 FOR UPDATE";
+            plan.Parameters.AddWithValue("@plan",planId.ToString("D"));
+            await using var r=await plan.ExecuteReaderAsync(token);
+            if(!await r.ReadAsync(token))return Fail("planUnavailable");
+            toCode=r.GetString(0);maxWebsites=r.GetUInt16(1);diskMb=checked((int)r.GetUInt32(2));bandwidthMb=checked((int)r.GetUInt32(3));maxDatabases=r.GetUInt16(4);maxBackups=r.GetUInt16(5);
+        }
+        string fromCode,status;Guid current;
+        await using(var sub=conn.CreateCommand())
+        {
+            sub.Transaction=tx;sub.CommandText="SELECT s.plan_id,p.plan_code,s.status,s.removal_state FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id WHERE s.subscription_id=@id FOR UPDATE";
+            sub.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
+            await using var r=await sub.ExecuteReaderAsync(token);
+            if(!await r.ReadAsync(token))return Fail("notFound");
+            current=Guid.Parse(r.GetString(0));fromCode=r.GetString(1);status=r.GetString(2);if(!r.IsDBNull(3))status="cancelled";
+        }
+        if(status=="cancelled")return Fail("conflict",fromCode,toCode);
+        if(current==planId)return Fail("unchanged",fromCode,toCode);
+        long sites,disk,bandwidth,databasesPerSite,backupsPerSite;
+        await using(var use=conn.CreateCommand())
+        {
+            use.Transaction=tx;use.CommandText=@"SELECT
+(SELECT COUNT(*) FROM hosting_websites w WHERE w.subscription_id=@id AND w.deprovisioned_utc IS NULL),
+COALESCE((SELECT SUM(u.disk_bytes) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=@id),0),
+COALESCE((SELECT SUM(CASE WHEN u.bandwidth_month=DATE_FORMAT(UTC_TIMESTAMP(),'%Y-%m') THEN u.bandwidth_month_bytes ELSE 0 END) FROM website_resource_usage u JOIN hosting_websites w ON w.site_id=u.site_id WHERE w.subscription_id=@id),0),
+COALESCE((SELECT MAX(c) FROM (SELECT COUNT(*) c FROM website_databases d JOIN hosting_websites w ON w.site_id=d.site_id WHERE w.subscription_id=@id AND d.state<>'deleted' GROUP BY d.site_id) x),0),
+COALESCE((SELECT MAX(c) FROM (SELECT COUNT(*) c FROM hosting_backup_sets b JOIN hosting_websites w ON w.site_id=b.site_id WHERE w.subscription_id=@id AND b.state<>'deleted' GROUP BY b.site_id) y),0)";
+            use.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
+            await using var r=await use.ExecuteReaderAsync(token);await r.ReadAsync(token);
+            sites=Convert.ToInt64(r.GetValue(0));disk=Convert.ToInt64(r.GetValue(1));bandwidth=Convert.ToInt64(r.GetValue(2));databasesPerSite=Convert.ToInt64(r.GetValue(3));backupsPerSite=Convert.ToInt64(r.GetValue(4));
+        }
+        var violations=new List<PlanLimitViolation>();
+        if(sites>maxWebsites)violations.Add(new("websites",sites,maxWebsites));
+        if(disk>=diskMb*1024L*1024L)violations.Add(new("diskMb",disk/(1024L*1024L),diskMb));
+        if(bandwidth>=bandwidthMb*1024L*1024L)violations.Add(new("bandwidthMbMonth",bandwidth/(1024L*1024L),bandwidthMb));
+        if(databasesPerSite>maxDatabases)violations.Add(new("databasesPerSite",databasesPerSite,maxDatabases));
+        if(backupsPerSite>maxBackups)violations.Add(new("backupSetsPerSite",backupsPerSite,maxBackups));
+        if(violations.Count>0)return Fail("belowUsage",fromCode,toCode,violations);
+        if(dryRun)return Fail("wouldChange",fromCode,toCode);
+        await using(var update=conn.CreateCommand())
+        {
+            update.Transaction=tx;update.CommandText="UPDATE hosting_subscriptions SET plan_id=@plan,updated_utc=UTC_TIMESTAMP(6) WHERE subscription_id=@id AND plan_id=@old";
+            update.Parameters.AddWithValue("@plan",planId.ToString("D"));update.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));update.Parameters.AddWithValue("@old",current.ToString("D"));
+            if(await update.ExecuteNonQueryAsync(token)!=1)return Fail("conflict",fromCode,toCode);
+        }
+        await AuditAsync(conn,tx,accountId,"hosting.subscription.plan.change",subscriptionId.ToString("D"),correlation,token);
+        await tx.CommitAsync(token);
+        return Fail("changed",fromCode,toCode);
     }
 
     public async Task<SubscriptionUsageSummary?> GetUsageAsync(Guid accountId,Guid sessionId,string tenantId,Guid subscriptionId,CancellationToken token=default)

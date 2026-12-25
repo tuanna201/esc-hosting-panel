@@ -581,7 +581,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
         if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
         using var claim = new HttpRequestMessage(HttpMethod.Post, "/agent/v1/file-operations/claim");
-        claim.Headers.Add("X-ESC-File-Operations", "2");
+        claim.Headers.Add("X-ESC-File-Operations", "3");
         using var response = await http.SendAsync(claim, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
         response.EnsureSuccessStatusCode();
@@ -597,20 +597,81 @@ public sealed partial class LocalLabAgentClient : IDisposable
             catch (FormatException) { content = null; }
         }
         ManagedFileAction.Result result;
+        ManagedFileAction.StagedUpload? staged = null;
+        if (lease.UploadSha256 is not null && lease.UploadSizeBytes is long stagedSize && lease.Kind == "upload")
+            staged = new(stagedSize, lease.UploadSha256, token => OpenStagedUploadAsync(lease, token));
+        // A staged upload can outlast the two-minute lease, so the agent keeps renewing it while it streams.
+        using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var renewer = staged is null ? Task.CompletedTask : RenewFileLeaseAsync(lease.OperationId, lease.LeaseToken, execution);
         try
         {
             var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion);
-            result = await ManagedFileAction.ExecuteAsync(lease.SiteId, siteParent, lease.DocumentRoot, lease.Kind, lease.RelativePath, lease.DestinationPath, content, cancellationToken);
+            result = await ManagedFileAction.ExecuteAsync(lease.SiteId, siteParent, lease.DocumentRoot, lease.Kind, lease.RelativePath, lease.DestinationPath, content, execution.Token, staged);
         }
         catch
         {
             result = new(false, null, "file-operation-failed");
+        }
+        finally
+        {
+            execution.Cancel();
+            try { await renewer; } catch (OperationCanceledException) { }
         }
         var resultBase64 = result.Payload is null ? null : Convert.ToBase64String(result.Payload);
         using var report = await http.PostAsJsonAsync($"/agent/v1/file-operations/{lease.OperationId:D}/complete",
             new { leaseToken = lease.LeaseToken, success = result.Success, resultBase64, errorCode = result.ErrorCode }, cancellationToken);
         report.EnsureSuccessStatusCode();
         return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
+    private async Task<Stream> OpenStagedUploadAsync(LabFileOperationLease lease, CancellationToken token)
+    {
+        // Headers only: the 10 second client timeout must not cap how long a large body takes to stream.
+        var response = await http.GetAsync($"/agent/v1/file-operations/{lease.OperationId:D}/content?leaseToken={lease.LeaseToken:D}", HttpCompletionOption.ResponseHeadersRead, token);
+        try
+        {
+            response.EnsureSuccessStatusCode();
+            if (response.Content.Headers.ContentLength != lease.UploadSizeBytes) throw new InvalidDataException("Staged upload size differs.");
+            return new ResponseBodyStream(await response.Content.ReadAsStreamAsync(token), response);
+        }
+        catch { response.Dispose(); throw; }
+    }
+
+    private async Task RenewFileLeaseAsync(Guid operationId, Guid leaseToken, CancellationTokenSource execution)
+    {
+        var failures = 0;
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), execution.Token);
+                try
+                {
+                    using var response = await http.PostAsJsonAsync($"/agent/v1/file-operations/{operationId:D}/renew", new { leaseToken }, execution.Token);
+                    if (response.StatusCode == HttpStatusCode.Conflict) { execution.Cancel(); return; }
+                    response.EnsureSuccessStatusCode();
+                    failures = 0;
+                }
+                catch (HttpRequestException) when (++failures < 3) { }
+                catch (TaskCanceledException) when (!execution.IsCancellationRequested && ++failures < 3) { }
+                catch (HttpRequestException) { execution.Cancel(); return; }
+            }
+        }
+        catch (OperationCanceledException) when (execution.IsCancellationRequested) { }
+    }
+
+    private sealed class ResponseBodyStream(Stream inner, HttpResponseMessage response) : Stream
+    {
+        public override bool CanRead => true; public override bool CanSeek => false; public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { if (disposing) { inner.Dispose(); response.Dispose(); } base.Dispose(disposing); }
     }
 
     internal async Task<LabAgentResult> RunAcmeStagingOnceAsync(string privateRoot, string accountEmail, string protectedAccountKeyFile, CancellationToken cancellationToken = default)
@@ -676,7 +737,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
     private sealed record LabBackupArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName);
     private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Scope, string DocumentRoot, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
     private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
-    private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc);
+    private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc, long? UploadSizeBytes = null, string? UploadSha256 = null);
     private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc);
     private sealed record LabWebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
     private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);

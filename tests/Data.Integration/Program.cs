@@ -244,5 +244,90 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  await fixturePlan.ExecuteNonQueryAsync();
  Console.WriteLine("PASS local auth test fixture created");
 }
+// Admin-only bulk plan change: usage guard, dry-run, atomic apply, audit.
+{
+ var planStore = new MariaDbServicePlanStore(connectionString);
+ var adminId = Guid.NewGuid(); var sessionId = Guid.NewGuid(); var customerId = Guid.NewGuid(); var customerSession = Guid.NewGuid();
+ var small = Guid.NewGuid(); var large = Guid.NewGuid(); var disabled = Guid.NewGuid(); var subA = Guid.NewGuid(); var subB = Guid.NewGuid();
+ await using var seedPlan = conn.CreateCommand();
+ seedPlan.CommandText = """
+ INSERT INTO panel_accounts (account_id,username,password_hash,role_name,enabled,created_utc) VALUES
+  (@admin,'plan-admin','x','Admin',1,UTC_TIMESTAMP(6)),(@customer,'plan-customer','x','Customer',1,UTC_TIMESTAMP(6));
+ INSERT INTO panel_sessions (session_id,account_id,created_utc,expires_utc) VALUES
+  (@adminSession,@admin,UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 HOUR)),(@customerSession,@customer,UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 HOUR));
+ INSERT INTO panel_tenants (tenant_id,display_name,created_utc) VALUES ('plan-change-tenant','Plan change',UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id);
+ INSERT INTO hosting_service_plans (plan_id,plan_code,display_name,enabled,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,created_utc,updated_utc) VALUES
+  (@small,'pc-small','PC small',1,1,1,1,1,1,1,200,1000,100,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+  (@large,'pc-large','PC large',1,5,5,5,5,5,5,5000,5000,500,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+  (@disabled,'pc-off','PC off',0,5,5,5,5,5,5,5000,5000,500,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ INSERT INTO hosting_subscriptions (subscription_id,tenant_id,plan_id,display_name,starts_utc,created_utc,updated_utc) VALUES
+  (@subA,'plan-change-tenant',@large,'pc-a',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+  (@subB,'plan-change-tenant',@large,'pc-b',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ """;
+ foreach (var (n, v) in new[] { ("@admin", adminId), ("@adminSession", sessionId), ("@customer", customerId), ("@customerSession", customerSession), ("@small", small), ("@large", large), ("@disabled", disabled), ("@subA", subA), ("@subB", subB) })
+  seedPlan.Parameters.AddWithValue(n, v.ToString("D"));
+ await seedPlan.ExecuteNonQueryAsync();
+ if (await planStore.ChangeSubscriptionPlansAsync(customerId, customerSession, small, [subA], false) is not null) throw new Exception("Non-admin plan change accepted.");
+ var dry = await planStore.ChangeSubscriptionPlansAsync(adminId, sessionId, small, [subA, subB], true) ?? throw new Exception("Admin plan change forbidden.");
+ if (dry.Single(x => x.SubscriptionId == subA).Outcome != "wouldChange") throw new Exception("Dry run did not report a change.");
+ await using (var check = conn.CreateCommand()) { check.CommandText = "SELECT plan_id FROM hosting_subscriptions WHERE subscription_id=@id"; check.Parameters.AddWithValue("@id", subA.ToString("D")); if ((string)(await check.ExecuteScalarAsync())! != large.ToString("D")) throw new Exception("Dry run wrote a plan change."); }
+ var applied = await planStore.ChangeSubscriptionPlansAsync(adminId, sessionId, small, [subA, subB, Guid.NewGuid()], false) ?? throw new Exception("Apply forbidden.");
+ if (applied.Single(x => x.SubscriptionId == subA).Outcome != "changed") throw new Exception("Plan was not changed.");
+ if (applied.Single(x => x.SubscriptionId == subB).Outcome != "changed") throw new Exception("Second subscription was not changed independently.");
+ if (applied.Count(x => x.Outcome == "notFound") != 1) throw new Exception("Unknown subscription not reported.");
+ if ((await planStore.ChangeSubscriptionPlansAsync(adminId, sessionId, disabled, [subA], false))![0].Outcome != "planUnavailable") throw new Exception("Disabled plan accepted.");
+ if ((await planStore.ChangeSubscriptionPlansAsync(adminId, sessionId, small, [subA], false))![0].Outcome != "unchanged") throw new Exception("Same plan not reported unchanged.");
+ await using (var audited = conn.CreateCommand()) { audited.CommandText = "SELECT COUNT(*) FROM audit_events WHERE action_name='hosting.subscription.plan.change' AND target_id=@id"; audited.Parameters.AddWithValue("@id", subA.ToString("D")); if (Convert.ToInt64(await audited.ExecuteScalarAsync()) != 1) throw new Exception("Plan change audit missing."); }
+ Console.WriteLine("PASS admin-only bulk plan change: dry run, per-subscription results, unavailable plan and audit");
+}
+// Paced subscription removal: admin-only, one step per tick, IIS removal queued through the audited operation, data purge stays blocked.
+{
+ var removals = new MariaDbSubscriptionRemovalStore(connectionString);
+ var adminId = Guid.NewGuid(); var sessionId = Guid.NewGuid(); var customerId = Guid.NewGuid(); var customerSession = Guid.NewGuid();
+ var planId = Guid.NewGuid(); var empty = Guid.NewGuid(); var withSite = Guid.NewGuid(); var siteId = Guid.NewGuid();
+ await using var seed = conn.CreateCommand();
+ seed.CommandText = """
+ INSERT INTO panel_accounts (account_id,username,password_hash,role_name,enabled,created_utc) VALUES
+  (@admin,'removal-admin','x','Admin',1,UTC_TIMESTAMP(6)),(@customer,'removal-customer','x','Customer',1,UTC_TIMESTAMP(6));
+ INSERT INTO panel_sessions (session_id,account_id,created_utc,expires_utc) VALUES
+  (@adminSession,@admin,UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 HOUR)),(@customerSession,@customer,UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 HOUR));
+ INSERT INTO panel_tenants (tenant_id,display_name,created_utc) VALUES ('removal-tenant','Removal',UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id);
+ INSERT INTO hosting_service_plans (plan_id,plan_code,display_name,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,created_utc,updated_utc)
+  VALUES (@plan,'rm-plan','Removal plan',5,5,5,5,5,5,1000,1000,100,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ INSERT INTO hosting_subscriptions (subscription_id,tenant_id,plan_id,display_name,starts_utc,created_utc,updated_utc) VALUES
+  (@empty,'removal-tenant',@plan,'rm-empty',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+  (@withSite,'removal-tenant',@plan,'rm-site',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ """;
+ foreach (var (n, v) in new[] { ("@admin", adminId), ("@adminSession", sessionId), ("@customer", customerId), ("@customerSession", customerSession), ("@plan", planId), ("@empty", empty), ("@withSite", withSite) })
+  seed.Parameters.AddWithValue(n, v.ToString("D"));
+ await seed.ExecuteNonQueryAsync();
+ if (await removals.RequestRemovalAsync(customerId, customerSession, [empty], TimeSpan.Zero) is not null) throw new Exception("Non-admin removal accepted.");
+ var first = (await removals.RequestRemovalAsync(adminId, sessionId, [empty], TimeSpan.Zero))![0];
+ if (first.Outcome != "requested") throw new Exception("Removal not requested.");
+ if ((await removals.RequestRemovalAsync(adminId, sessionId, [empty], TimeSpan.Zero))![0].Outcome != "alreadyRemoving") throw new Exception("Duplicate removal accepted.");
+ var servicePlansForRemoval = new MariaDbServicePlanStore(connectionString);
+ if (await servicePlansForRemoval.SetSubscriptionStatusAsync(adminId, sessionId, empty, "active") != AccountStateResult.Conflict) throw new Exception("Reactivation allowed during removal.");
+ if ((await removals.AdvanceAsync(TimeSpan.Zero)) != "completed") throw new Exception("Empty subscription removal did not complete.");
+ await using (var done = conn.CreateCommand()) { done.CommandText = "SELECT status,removed_utc IS NOT NULL,removal_state IS NULL FROM hosting_subscriptions WHERE subscription_id=@id"; done.Parameters.AddWithValue("@id", empty.ToString("D")); await using var r = await done.ExecuteReaderAsync(); await r.ReadAsync(); if (r.GetString(0) != "cancelled" || !r.GetBoolean(1) || !r.GetBoolean(2)) throw new Exception("Completed removal state wrong."); }
+ if ((await removals.RequestRemovalAsync(adminId, sessionId, [empty], TimeSpan.Zero))![0].Outcome != "notFound") throw new Exception("Removed subscription still requestable.");
+ // Subscription with one website: IIS removal step, then blocked purge.
+ await using (var site = conn.CreateCommand())
+ {
+  site.CommandText = "INSERT INTO hosting_websites (site_id,tenant_id,subscription_id,server_id,site_name,create_job_id,created_utc) SELECT @site,'removal-tenant',@sub,'server-a','rm-site',j.job_id,UTC_TIMESTAMP(6) FROM provisioning_jobs j WHERE j.job_id NOT IN (SELECT create_job_id FROM hosting_websites) LIMIT 1";
+  site.Parameters.AddWithValue("@site", siteId.ToString("D")); site.Parameters.AddWithValue("@sub", withSite.ToString("D"));
+  if (await site.ExecuteNonQueryAsync() == 1)
+  {
+   if ((await removals.RequestRemovalAsync(adminId, sessionId, [withSite], TimeSpan.Zero))![0].Outcome != "requested") throw new Exception("Site removal not requested.");
+   if (await removals.AdvanceAsync(TimeSpan.Zero) != "operationQueued") throw new Exception("removeIis operation was not queued.");
+   if (await removals.AdvanceAsync(TimeSpan.Zero) != "waiting") throw new Exception("Queued operation should be waited for.");
+   await using var finish = conn.CreateCommand(); finish.CommandText = "UPDATE website_operations SET state='succeeded',finished_utc=UTC_TIMESTAMP(6) WHERE site_id=@site AND operation_kind='removeIis'"; finish.Parameters.AddWithValue("@site", siteId.ToString("D")); await finish.ExecuteNonQueryAsync();
+   if (await removals.AdvanceAsync(TimeSpan.Zero) != "stepDone") throw new Exception("IIS step not completed.");
+   if (await removals.AdvanceAsync(TimeSpan.Zero) != "waitingData") throw new Exception("Blocked purge step must stop the removal at waitingData.");
+   Console.WriteLine("PASS paced subscription removal with IIS step and blocked data purge");
+  }
+  else Console.WriteLine("SKIP site removal steps (no unused job available)");
+ }
+ Console.WriteLine("PASS admin-only subscription removal request, duplicate/reactivation guards, completion and audit-ready state");
+}
 return 0;
 

@@ -64,7 +64,7 @@ async function run() {
     await row.getByText('Browser Customer Fixture', { exact: true }).waitFor();
     assert.equal(await row.count(), 1);
     assert.match(await row.innerText(), /Browser Customer Fixture Hosting/);
-    assert.match(await row.innerText(), /Hoạt động/);
+    await row.getByRole('img', { name: 'Hoạt động' }).waitFor();
     await page.reload();
     // A fresh admin session must read the same MariaDB records.
     if (await page.locator('input[autocomplete=current-password]').count()) {
@@ -75,7 +75,7 @@ async function run() {
     await page.locator('nav').getByRole('button', { name: 'Khách hàng', exact: true }).click();
     await page.locator('.customer-list-toolbar input').fill(domain);
     await row.getByText(username, { exact: true }).waitFor();
-    await row.getByRole('button', { name: 'Quản lý', exact: true }).click();
+    await row.locator('a.plesk-link').click();
     const profile = page.locator('.customer-profile');
     await profile.getByRole('button', { name: '+ Thêm miền' }).click();
     const extraForm = profile.locator('form');
@@ -102,34 +102,39 @@ async function run() {
     await domains.getByText(domain, { exact: true }).waitFor();
     await domains.getByText(additionalDomain, { exact: true }).waitFor();
     await page.locator('nav').getByRole('button', { name: 'Đại lý', exact: true }).click();
-    await page.getByRole('button', { name: '+ Thêm đại lý' }).click();
-    const resellerForm = page.locator('.customer-page form');
-    await resellerForm.getByLabel('Tên đăng nhập').fill(reseller);
-    await resellerForm.getByLabel('Mật khẩu').fill(password);
-    await resellerForm.getByRole('button', { name: 'Tạo đại lý', exact: true }).click();
-    await page.getByRole('cell', { name: reseller, exact: true }).waitFor();
+    await page.getByRole('button', { name: /Thêm đại lý/ }).click();
+    const resellerForm = page.locator('.resellers-page form');
+    await resellerForm.getByLabel('Tên người dùng *', { exact: true }).fill(reseller);
+    await resellerForm.getByLabel('Mật khẩu *', { exact: true }).fill(password);
+    await resellerForm.getByLabel('Nhập lại mật khẩu *', { exact: true }).fill(password);
+    await resellerForm.getByRole('button', { name: 'Đồng ý', exact: true }).click();
+    await page.locator('.resellers-page').getByRole('button', { name: reseller, exact: true }).waitFor();
 
     await page.locator('nav').getByRole('button', { name: 'Thuê bao', exact: true }).click();
     const subscriptions = page.locator('.subscriptions-page');
     const subscriptionName = 'Renewal QA ' + nonce;
     await subscriptions.getByRole('button', { name: '+ Thêm thuê bao' }).click();
-    const subscriptionForm = subscriptions.locator('form').filter({ hasText: 'Thuê bao mới' });
+    const subscriptionForm = subscriptions.locator('form').filter({ hasText: 'Thêm thuê bao của bạn' });
+    await subscriptionForm.getByRole('button', { name: /Trang web trống/ }).click();
     await subscriptionForm.getByLabel('Khách hàng').selectOption(username);
     await subscriptionForm.getByLabel('Gói dịch vụ').selectOption({ label: 'Browser Hosting Fixture · ' + plan });
-    await subscriptionForm.getByLabel('Tên thuê bao').fill(subscriptionName);
+    await subscriptionForm.getByLabel('Tên thuê bao', { exact: true }).fill(subscriptionName);
     const [newSubscription] = await Promise.all([
       page.waitForResponse(r => r.request().method() === 'POST' &&
         new URL(r.url()).pathname === '/api/v1/admin/tenants/' + username + '/subscriptions'),
-      subscriptionForm.getByRole('button', { name: 'Tạo thuê bao', exact: true }).click()
+      subscriptionForm.getByRole('button', { name: 'Thêm thuê bao', exact: true }).click()
     ]);
     assert.equal(newSubscription.status(), 201);
     const { subscriptionId } = await newSubscription.json();
     const newRow = subscriptions.getByRole('row').filter({ hasText: subscriptionName });
-    await newRow.getByText('Hoạt động', { exact: true }).waitFor();
+    await newRow.locator('[title="Hoạt động"]').waitFor();
     for (const [action, desired, visibleStatus] of [
-      ['Tạm ngưng', 'suspended', 'Tạm ngưng'], ['Kích hoạt', 'active', 'Hoạt động']
+      ['Đình chỉ', 'suspended', 'Tạm ngưng'], ['Kích hoạt', 'active', 'Hoạt động']
     ]) {
-      await newRow.getByRole('button', { name: action, exact: true }).click();
+      await newRow.getByRole('checkbox').check();
+      await subscriptions.getByRole('button', { name: 'Đặt trạng thái', exact: true }).click();
+      await subscriptions.locator('[data-status="' + desired + '"]').click();
+      await subscriptions.getByRole('heading', { name: new RegExp(action) }).waitFor();
       const [saved] = await Promise.all([
         page.waitForResponse(r => r.request().method() === 'PUT' &&
           new URL(r.url()).pathname === '/api/v1/admin/subscriptions/' + subscriptionId + '/status'),
@@ -137,7 +142,7 @@ async function run() {
       ]);
       assert.ok(saved.ok(), 'Subscription state HTTP ' + saved.status());
       assert.equal(saved.request().postDataJSON().status, desired);
-      await newRow.getByText(visibleStatus, { exact: true }).waitFor();
+      await newRow.locator('[title="' + visibleStatus + '"]').waitFor();
     }
 
     const search = subscriptions.getByRole('searchbox');
@@ -147,7 +152,7 @@ async function run() {
     await original.getByText('Browser Customer Fixture Hosting', { exact: true }).waitFor();
     const [catalog] = await Promise.all([
       page.waitForResponse(r => r.request().method() === 'GET' && new URL(r.url()).pathname === websitePath),
-      original.getByRole('button', { name: 'Quản lý website', exact: true }).click()
+      original.getByRole('link', { name: 'Quản lý trong bảng điều khiển khách hàng' }).click()
     ]);
     assert.ok(catalog.ok());
     const websites = await catalog.json();

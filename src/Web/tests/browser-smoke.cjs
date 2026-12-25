@@ -100,7 +100,8 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   assert.equal(await p.locator('.file-grid').count(),0);
   assert.equal(requests.filter(([,path])=>path.endsWith('/site-2/files/listing/result')).length,1);
   assert(requests.some(([,path])=>path.endsWith('/site-2/files/listing/result')));
-  await p.locator('nav').getByText('Website & Tên miền').click();
+  await p.locator('.nav-search input').fill('Website');
+  await p.locator('.nav-results').getByText('Website & Tên miền').click();
   await cards.nth(1).waitFor();
   assert(requests.some(([m,path])=>m==='GET'&&path.endsWith('/websites')));
   for(const width of [1440,768,390,320]){

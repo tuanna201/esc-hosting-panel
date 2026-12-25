@@ -10,7 +10,8 @@ export default {
   props: {
     lang: String, scope: String, hostname: String, listing: Object,
     busy: Boolean, notice: String, error: String, operations: Array,
-    readPath: String, readText: String, runOperation: Function, loadHistory: Function, viewResult: Function
+    readPath: String, readText: String, runOperation: Function, loadHistory: Function, viewResult: Function,
+    cancelUpload: Function, uploadProgress: Object
   },
   emits: ['close-preview'],
   setup(props) {
@@ -22,6 +23,7 @@ export default {
     const form = ref(null);
     const downloadLink = ref(null);
     const transferLimit = 1024 * 1024;
+    const uploadLimit = 1024 * 1024 * 1024;
     const hasDestination = kind => ['rename', 'copy', 'compress', 'extract'].includes(kind);
     const path = computed(() => props.listing?.path || '.');
     const entries = computed(() => props.listing?.entries || []);
@@ -157,19 +159,20 @@ export default {
       const name = form.value.name.trim();
       if (!target && !name) return;
       if (hasDestination(kind) && !name) return;
-      if (kind === 'upload' && (!file || file.size > transferLimit)) return;
+      if (kind === 'upload' && (!file || file.size > uploadLimit)) return;
 
       const scope = props.scope;
       const folder = path.value;
       const relativePath = target || joinPath(folder, name);
       let bytes = null;
-      if (kind === 'upload') {
+      // Up to 1 MiB still travels inline; bigger files are sent in verified chunks by the page.
+      if (kind === 'upload' && file.size <= transferLimit) {
         try { bytes = new Uint8Array(await file.arrayBuffer()); }
         catch { if (form.value === draft) form.value.uploadError = true; return; }
         if (scope !== props.scope || form.value !== draft || props.busy) return;
       }
       const success = await props.runOperation(kind, relativePath, {
-        destinationPath: hasDestination(kind) ? name : null, content, bytes
+        destinationPath: hasDestination(kind) ? name : null, content, bytes, file: kind === 'upload' && !bytes ? file : null
       });
       if (!success || scope !== props.scope) return;
       form.value = null;
@@ -195,7 +198,7 @@ export default {
     }
 
     return { t, path, entries, rows, selected, selectedName, search, crumbs, tree, showHistory, form,
-      contentTooLarge, namingError, actionName, hasDestination, transferLimit, downloadLink, chooseUpload, download, browse, open, begin, editText, submit, date, size, parentPath, stateLabel };
+      contentTooLarge, namingError, actionName, hasDestination, transferLimit, uploadLimit, downloadLink, chooseUpload, download, browse, open, begin, editText, submit, date, size, parentPath, stateLabel };
   },
   template:`
 <div class="file-manager">
@@ -254,10 +257,12 @@ export default {
         <h3>{{ actionName }}</h3>
         <p v-if="form.target"><code>{{ form.target }}</code></p>
         <p v-if="form.kind === 'delete'">{{ t('Xóa tệp hoặc thư mục rỗng đã chọn khỏi website?', 'Delete the selected file or empty folder from the website?') }}</p>
-        <label v-if="form.kind === 'upload'">{{ t('Chọn tệp (tối đa 1 MiB)', 'Choose file (up to 1 MiB)') }}
+        <label v-if="form.kind === 'upload'">{{ t('Chọn tệp (tối đa 1 GiB)', 'Choose file (up to 1 GiB)') }}
           <input type="file" required :disabled="busy" @change="chooseUpload">
         </label>
-        <p v-if="form.kind === 'upload' && form.file?.size > transferLimit" role="alert">{{ t('Tệp vượt quá 1 MiB.', 'File exceeds 1 MiB.') }}</p>
+        <p v-if="form.kind === 'upload' && form.file?.size > uploadLimit" role="alert">{{ t('Tệp vượt quá 1 GiB.', 'File exceeds 1 GiB.') }}</p>
+        <p v-if="form.kind === 'upload' && form.file?.size > transferLimit && !busy">{{ t('Tệp lớn được chia thành từng phần 4 MiB, kiểm tra SHA-256 rồi mới chuyển sang Windows Server. Giữ trang này mở đến khi hoàn tất.', 'Large files are sent in 4 MiB pieces, checked with SHA-256 and then copied to the Windows server. Keep this page open until it finishes.') }}</p>
+        <progress v-if="uploadProgress" :value="uploadProgress.percent" max="100" :aria-label="t('Tiến độ tải lên', 'Upload progress')"></progress>
         <p v-if="form.uploadError" role="alert">{{ t('Không đọc được tệp đã chọn.', 'Could not read the selected file.') }}</p>
         <label v-if="form.kind !== 'delete' && form.kind !== 'upload' && !(form.kind === 'write' && form.target)">
           {{ hasDestination(form.kind) ? t('Đường dẫn đích trong gốc website', 'Destination path within the website root') : t('Tên', 'Name') }}
@@ -269,7 +274,8 @@ export default {
         <p v-if="namingError" role="alert">{{ namingError }}</p>
         <p v-if="contentTooLarge" role="alert">{{ t('Nội dung vượt quá 1 MiB.', 'The content is larger than 1 MiB.') }}</p>
         <div class="file-manager-toolbar">
-          <button type="submit" class="file-manager-primary" :class="{ 'file-manager-delete': form.kind === 'delete' }" :disabled="busy || contentTooLarge || !!namingError || (form.kind === 'upload' && (!form.file || form.file.size > transferLimit))">{{ form.kind === 'delete' ? t('Xác nhận xóa', 'Confirm delete') : t('Lưu', 'Save') }}</button>
+          <button type="submit" class="file-manager-primary" :class="{ 'file-manager-delete': form.kind === 'delete' }" :disabled="busy || contentTooLarge || !!namingError || (form.kind === 'upload' && (!form.file || form.file.size > uploadLimit))">{{ form.kind === 'delete' ? t('Xác nhận xóa', 'Confirm delete') : t('Lưu', 'Save') }}</button>
+          <button v-if="uploadProgress" type="button" class="file-manager-control" @click="cancelUpload">{{ t('Hủy tải lên', 'Cancel upload') }}</button>
           <button type="button" class="file-manager-control" :disabled="busy" @click="form = null">{{ t('Hủy', 'Cancel') }}</button>
         </div>
       </form>

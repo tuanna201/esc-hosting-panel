@@ -30,5 +30,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'MariaDB integration tests failed.' }
         & dotnet run --project tests\Fleet.Integration
         if ($LASTEXITCODE -ne 0) { throw 'Fleet database integration tests failed.' }
+        & dotnet run --project tests\Upload.Integration
+        if ($LASTEXITCODE -ne 0) { throw 'Chunked upload integration tests failed.' }
     } else { Write-Host 'SKIP MariaDB integration (use -WithMariaDb with a dedicated prepared database).' }
 } finally { Pop-Location; $env:DOTNET_GENERATE_ASPNET_CERTIFICATE=$oldDevCert }

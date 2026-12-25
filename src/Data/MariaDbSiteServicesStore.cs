@@ -9,7 +9,7 @@ public sealed record TransferAccessSummary(Guid AccessId, string Protocol, strin
 public sealed record HttpRuleSummary(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode, bool Enabled);
 public sealed record ScheduledTaskSummary(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
 
-public sealed class MariaDbSiteServicesStore(string connectionString)
+public sealed partial class MariaDbSiteServicesStore(string connectionString)
 {
     public async Task<(AccountStateResult Result, Guid OperationId)> QueueFileOperationAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId,
         string? kind, string? relativePath, string? destinationPath, string? contentBase64, CancellationToken token = default)
@@ -316,7 +316,7 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         return result;
     }
 
-    private static async Task<(AccountStateResult Result, string? ServerId)> AuthorizeSiteAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token)
+    private static async Task<(AccountStateResult Result, string? ServerId)> AuthorizeSiteAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, Guid sessionId, string tenantId, Guid siteId, CancellationToken token, bool sessionMayHaveExpired = false)
     {
         if (!ValidId(tenantId) || siteId == Guid.Empty || accountId == Guid.Empty || sessionId == Guid.Empty) return (AccountStateResult.Forbidden, null);
         await using var account = conn.CreateCommand();
@@ -327,7 +327,8 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         if (role is not ("Admin" or "Reseller" or "Customer")) return (AccountStateResult.Forbidden, null);
         await using var session = conn.CreateCommand();
         session.Transaction = tx;
-        session.CommandText = "SELECT session_id FROM panel_sessions WHERE account_id=@account AND session_id=@session AND revoked_utc IS NULL AND expires_utc>UTC_TIMESTAMP(6) FOR UPDATE";
+        session.CommandText = "SELECT session_id FROM panel_sessions WHERE account_id=@account AND session_id=@session AND revoked_utc IS NULL AND (expires_utc>UTC_TIMESTAMP(6) OR @lapsed=1) FOR UPDATE";
+        session.Parameters.AddWithValue("@lapsed", sessionMayHaveExpired);
         session.Parameters.AddWithValue("@account", accountId.ToString("D"));
         session.Parameters.AddWithValue("@session", sessionId.ToString("D"));
         if (await session.ExecuteScalarAsync(token) is null) return (AccountStateResult.Forbidden, null);
