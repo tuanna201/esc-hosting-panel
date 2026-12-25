@@ -42,7 +42,7 @@ export default {
   const planError = ref(''), planResults = ref([]), planList = ref([]);
   const ownerOpen = ref(false), ownerChoice = ref(''), ownerSearch = ref(''), ownerBusy = ref(false), ownerError = ref(''), ownerList = ref([]);
   const removeOpen = ref(false), removeConfirm = ref(false), removeBusy = ref(false), removeError = ref(''), removeSites = ref({});
-  const removeSupported = false; // no delete API: the final action stays disabled until a safe design is approved
+  const removeResults = ref([]);
   const scope = new AbortController();
   let listRequest;
   onUnmounted(() => { scope.abort(); listRequest?.abort(); });
@@ -131,6 +131,9 @@ export default {
   const newPlan = computed(() => planList.value.find(p => p.planId===planChoice.value) ?? null);
   const hasSelection = computed(() => admin.value && selectedRows.value.length>0);
   const applicable = computed(() => planResults.value.filter(r => r.outcome==='wouldChange').length);
+  const removalLabels = {queued:['Đang xóa (đã xếp lịch)','Removing (scheduled)'],running:['Đang xóa','Removing'],
+   waitingData:['Đang xóa: chờ xóa dữ liệu','Removing: waiting for data deletion'],needsAttention:['Xóa lỗi, cần xử lý','Removal needs attention']};
+  function removalText(row) { return t(...(removalLabels[row.removalState]??['Đang xóa','Removing'])); }
   function rowName(id) { return rows.value.find(r => r.subscriptionId===id)?.displayName ?? id; }
   function outcomeText(r) { return t(...(outcomeLabel[r.outcome] ?? outcomeLabel.error)); }
   function violationText(v) { return t(...violationLabel[v.resource] ?? [v.resource,v.resource])+': '+v.used+' > '+v.limit; }
@@ -181,7 +184,7 @@ export default {
   });
   async function openRemoveDialog() {
    if (!hasSelection.value||removeBusy.value) return;
-   removeOpen.value=true; removeConfirm.value=false; removeError.value=''; removeSites.value={}; removeBusy.value=true;
+   removeOpen.value=true; removeConfirm.value=false; removeError.value=''; removeSites.value={}; removeResults.value=[]; removeBusy.value=true;
    try {
     const byTenant={};
     for (const r of selectedRows.value) {
@@ -194,7 +197,25 @@ export default {
    finally { removeBusy.value=false; }
   }
   function closeRemoveDialog() { removeOpen.value=false; removeConfirm.value=false; }
-  const canRemove = computed(() => removeSupported && removeConfirm.value && !removeBusy.value);
+  const canRemove = computed(() => removeConfirm.value && !removeBusy.value && !removeResults.value.length && selectedRows.value.length>0);
+  const removeOutcome = {
+   requested:['Đã xếp lịch xóa','Removal scheduled'], alreadyRemoving:['Đang được xóa','Already being removed'],
+   notFound:['Không tìm thấy thuê bao','Subscription not found'], conflict:['Đang có tác vụ chạy, thử lại sau','Jobs are running, try again later']
+  };
+  async function removeSubscriptions() {
+   if (!canRemove.value) return;
+   removeBusy.value=true; removeError.value='';
+   try {
+    const data=await request('/api/v1/admin/subscriptions/remove',{method:'POST',
+     body:{subscriptionIds:selectedRows.value.map(r=>r.subscriptionId),confirm:true}});
+    removeResults.value=data.results.map(r=>({...r,name:rows.value.find(x=>x.subscriptionId===r.subscriptionId)?.displayName??r.subscriptionId,
+     message:t(...(removeOutcome[r.outcome]??['Lỗi','Error']))}));
+    const ok=removeResults.value.filter(r=>r.outcome==='requested').length;
+    notice.value=t('Đã xếp lịch xóa ','Scheduled removal of ')+ok+'/'+removeResults.value.length+t(' thuê bao. Việc xóa chạy từng bước, theo dõi cột trạng thái.',' subscriptions. Removal runs step by step; watch the status column.');
+    await load();
+   } catch(e) { if (!scope.signal.aborted) removeError.value=explain(e,props.lang); }
+   finally { removeBusy.value=false; }
+  }
   function toggleAll(event) {
    selected.value = event.target.checked ? rows.value.map(r => r.subscriptionId) : [];
   }
@@ -305,8 +326,8 @@ export default {
   return {admin,rows,total,page,size,search,filter,pagination,listBusy,saving,optionsBusy,
    error,formError,notice,statusError,formOpen,dialog,usage,tenants,plans,target,planId,name,expiration,
    externalSource,externalId,method,customize,domainName,selected,detail,tab,sites,sitesBusy,sitesError,siteTools,pendingTabs,allSelected,selectedRows,toggleAll,openDetail,closeDetail,detailStatus,stateLabel,t,state,date,effectiveStatus,statuses,load,browse,move,openForm,create,chooseStatus,changeStatus,statusMenu,statusResults,closeStatusDialog,
-   planOpen,planStep,planChoice,planBusy,planError,planResults,planList,newPlan,hasSelection,applicable,rowName,outcomeText,violationText,openPlanDialog,closePlanDialog,reviewPlan,applyPlan,
-   removeOpen,removeConfirm,removeBusy,removeError,removeSites,removeSupported,canRemove,openRemoveDialog,closeRemoveDialog,
+   planOpen,planStep,planChoice,planBusy,planError,planResults,planList,newPlan,hasSelection,applicable,rowName,removalText,outcomeText,violationText,openPlanDialog,closePlanDialog,reviewPlan,applyPlan,
+   removeOpen,removeConfirm,removeBusy,removeError,removeSites,removeResults,canRemove,removeSubscriptions,openRemoveDialog,closeRemoveDialog,
    ownerOpen,ownerChoice,ownerSearch,ownerBusy,ownerError,ownerOptions,openOwnerDialog};
  },
 template:`<section class="customer-page subscriptions-page">
@@ -377,10 +398,11 @@ template:`<section class="customer-page subscriptions-page">
    </template>
    <p>⚠ {{t('Nếu xóa một thuê bao, bạn sẽ không thể khôi phục lại được, do đó chúng tôi cần bạn xác nhận để tiến hành.','A removed subscription cannot be restored, so we need your confirmation.')}}</p>
    <label class="check"><input type="checkbox" v-model="removeConfirm" :disabled="removeBusy"> {{t('Tôi xác nhận tôi muốn xóa các thuê bao được chọn.','I confirm I want to delete the selected subscriptions.')}}</label>
-   <p v-if="!removeSupported" data-role="remove-note" role="status">{{t('Chưa thể gỡ bỏ: hệ thống chưa có API xóa thuê bao an toàn (xóa website IIS, CSDL, tập tin, sao lưu cần quy trình riêng có sao lưu trước và nhật ký). Hộp thoại này chỉ để xem trước.','Removal is not available yet: there is no safe delete API (IIS sites, databases, files and backups need a dedicated flow with a backup first and an audit trail). This dialog is a preview only.')}}</p>
+   <p data-role="remove-note">{{t('Thuê bao bị đình chỉ ngay, sau đó hệ thống gỡ IIS từng website theo lịch (mỗi lần một bước, cách nhau vài phút). Việc xóa dữ liệu (tập tin, CSDL, FTP, sao lưu) chưa được bật nên thuê bao sẽ dừng ở trạng thái "chờ xóa dữ liệu".','The subscription is suspended at once, then IIS is removed per website on a schedule (one step at a time, minutes apart). Deleting data (files, databases, FTP, backups) is not enabled yet, so the subscription stops at "waiting for data deletion".')}}</p>
+   <div v-if="removeResults.length" class="table-wrap"><table><tbody><tr v-for="r in removeResults" :key="r.subscriptionId" :data-outcome="r.outcome"><td>{{r.name}}</td><td>{{r.message}}</td></tr></tbody></table></div>
    <p v-if="removeError" role="alert">{{removeError}}</p>
-   <div class="actions"><button type="button" data-action="confirm-remove" :disabled="!canRemove">{{t('Có, gỡ bỏ','Yes, remove')}}</button>
-    <button type="button" class="language" autofocus @click="closeRemoveDialog">{{t('Không','No')}}</button></div>
+   <div class="actions"><button type="button" data-action="confirm-remove" :disabled="!canRemove" @click="removeSubscriptions">{{t('Có, gỡ bỏ','Yes, remove')}}</button>
+    <button type="button" class="language" autofocus @click="closeRemoveDialog">{{removeResults.length?t('Đóng','Close'):t('Không','No')}}</button></div>
   </form></div>
   <div v-if="ownerOpen" class="plesk-drawer-backdrop" data-dialog="change-owner" @click.self="ownerOpen=false">
   <form class="plesk-drawer onboarding-step" @submit.prevent>
@@ -455,8 +477,9 @@ template:`<section class="customer-page subscriptions-page">
     <th>{{t('Ngày cài đặt','Setup date')}}</th><th>{{t('Ngày hết hạn','Expiry date')}}</th><th></th></tr></thead>
    <tbody><tr v-for="row in rows" :key="row.subscriptionId">
     <td><input type="checkbox" v-model="selected" :value="row.subscriptionId" :aria-label="row.displayName"></td>
-    <td><span class="status" :class="effectiveStatus(row)==='active'&&row.quotaState==='normal'?'status-ok':'status-offline'" :title="state(row)"><span class="status-dot" aria-hidden="true"></span></span>
+    <td><span class="status" :class="effectiveStatus(row)==='active'&&row.quotaState==='normal'?'status-ok':'status-offline'" :title="row.removalState?removalText(row):state(row)"><span class="status-dot" aria-hidden="true"></span></span>
      <a href="#" @click.prevent="openDetail(row)"><strong>{{row.displayName}}</strong></a> <small>({{row.planName}})</small>
+     <small v-if="row.removalState" class="subscription-removing" data-role="removing">{{removalText(row)}}</small>
      <small v-if="row.quotaState&&row.quotaState!=='normal'" class="subscription-quota">{{t('Cần kiểm tra hạn mức','Review quotas')}}</small></td>
     <td>{{row.customerName||row.tenantId}}</td><td>{{date(row.createdUtc||row.startsUtc)}}</td>
     <td>{{row.endsUtc?date(row.endsUtc):t('Chưa đặt','Not set')}}</td>
