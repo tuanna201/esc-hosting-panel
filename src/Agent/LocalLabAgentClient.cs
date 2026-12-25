@@ -614,7 +614,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
         response.EnsureSuccessStatusCode();
         var lease = await response.Content.ReadFromJsonAsync<LabFileOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing file operation.");
         if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.SiteId == Guid.Empty ||
-            (lease.Kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") && !FileOperationLimits.IsExtended(lease.Kind)) ||
+            (lease.Kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") && !FileOperationLimits.IsExtended(lease.Kind) && !WebLogs.IsLogKind(lease.Kind)) ||
             lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(15))
             throw new InvalidOperationException("Invalid file operation lease.");
         byte[]? content = null;
@@ -632,8 +632,13 @@ public sealed partial class LocalLabAgentClient : IDisposable
         var renewer = staged is null ? Task.CompletedTask : RenewFileLeaseAsync(lease.OperationId, lease.LeaseToken, execution);
         try
         {
+            if (WebLogs.IsLogKind(lease.Kind))
+                result = WebLogAction.Execute(lease.SiteId, lease.Kind, lease.RelativePath, lease.DestinationPath);
+            else
+            {
             var siteParent=ManagedStorageLayout.SiteParent(privateRoot,lease.SubscriptionId,lease.StorageLayoutVersion);
             result = await ManagedFileAction.ExecuteAsync(lease.SiteId, siteParent, lease.DocumentRoot, lease.Kind, lease.RelativePath, lease.DestinationPath, content, execution.Token, staged);
+            }
         }
         catch
         {

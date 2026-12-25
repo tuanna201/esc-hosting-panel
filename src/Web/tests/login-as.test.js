@@ -123,7 +123,21 @@ test('dialog and banner templates: step-up code, rules, exit button, no stored t
   const banner = LoginAsBanner.template;
   assert.match(banner, /data-role="login-as-banner"/);
   assert.match(banner, /data-action="exit-login-as"/);
-  assert.match(banner, />\{\{lang==='vi'\?'Thoát':'Exit'\}\}</);
+  assert.match(banner, /\{\{lang==='vi'\?'Thoát':'Exit'\}\}<span class="login-as-back"> · \{\{lang==='vi'\?'Trở lại quản trị viên':'Back to administrator'\}\}<\/span><\/button>/);
+});
+
+test('the banner is shown at the top of every page, not inside one page section', async () => {
+  const { readFileSync } = await import('node:fs');
+  const main = readFileSync(new URL('../src/main.js', import.meta.url), 'utf8');
+  const tag = '<LoginAsBanner v-if="impersonation"';
+  assert.equal(main.split(tag).length - 1, 1, 'rendered exactly once');
+  const at = main.indexOf(tag);
+  // It opens the page content (before the title and every page section) ...
+  assert.ok(main.slice(main.lastIndexOf('<div class="panel-content">', at), at).replace('<div class="panel-content">', '') === '');
+  assert.ok(at < main.indexOf('<h1>{{navGroups'), 'before the page title');
+  assert.ok(at < main.indexOf("<section v-if=\"page==='audit'"), 'before the first page section');
+  // ... and its exit handler is the same one that restores the administrator.
+  assert.match(main.slice(at, at + 200), /@exit="exitLoginAs"/);
 });
 
 test('the module never persists a token', async () => {

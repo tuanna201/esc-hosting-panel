@@ -1138,6 +1138,40 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/logs", async (string tenantId, Guid siteId, WebLogRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.QueueWebLogAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Name, request.Range, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/logs/{operationId:guid}", async (string tenantId, Guid siteId, Guid operationId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await siteServices!.ReadWebLogResultAsync(session.AccountId, session.SessionId, tenantId, siteId, operationId, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { state = result.State, errorCode = result.ErrorCode, contentBase64 = result.ResultBase64 }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/transfer-access", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2889,6 +2923,7 @@ public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWe
 public record BackupRestoreRequest(bool Confirm);
 public record BackupCreateRequest(string? Scope, int RetentionDays);
 public record DatabaseCreateRequest(string? Engine, int QuotaMb);
+public record WebLogRequest(string? Name, string? Range);
 public record FileOperationRequest(string? Kind, string? RelativePath, string? DestinationPath, string? ContentBase64);
 public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
 public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);

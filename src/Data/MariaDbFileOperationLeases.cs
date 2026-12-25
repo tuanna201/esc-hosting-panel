@@ -51,7 +51,7 @@ AND (@extended=1 OR f.operation_kind IN ('list','read','write','delete','mkdir',
 AND (f.upload_id IS NULL OR (@staged=1 AND u.state='queued'))
 AND (w.subscription_id IS NULL OR
  (sub.status='active' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6))
-  AND p.enabled=1 AND sub.server_id=w.server_id AND (sub.quota_state='normal' OR f.operation_kind IN('list','read','delete'))))
+  AND p.enabled=1 AND sub.server_id=w.server_id AND (sub.quota_state='normal' OR f.operation_kind IN('list','read','delete','logs-list','logs-read'))))
 ORDER BY f.created_utc,f.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server", identity.ServerId);
