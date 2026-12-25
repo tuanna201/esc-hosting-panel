@@ -183,7 +183,7 @@ not_before_utc=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL @delay MICROSECOND) WHERE remo
     private static async Task SetRemovalStateAsync(MySqlConnection conn,MySqlTransaction tx,string removal,string subscription,string state,string? error,CancellationToken token)
     {
         await using var c=conn.CreateCommand();c.Transaction=tx;
-        c.CommandText=@"UPDATE subscription_removals SET state=@s,error_code=@e,updated_utc=UTC_TIMESTAMP(6),finished_utc=CASE WHEN @s='completed' THEN UTC_TIMESTAMP(6) ELSE finished_utc END WHERE removal_id=@r;
+        c.CommandText=@"UPDATE subscription_removals SET state=@s,error_code=@e,updated_utc=UTC_TIMESTAMP(6),is_active=CASE WHEN @s='completed' THEN NULL ELSE 1 END,finished_utc=CASE WHEN @s='completed' THEN UTC_TIMESTAMP(6) ELSE finished_utc END WHERE removal_id=@r;
 UPDATE hosting_subscriptions SET removal_state=CASE WHEN @s='completed' THEN NULL ELSE @s END,
  status=CASE WHEN @s='completed' THEN 'cancelled' ELSE status END,removed_utc=CASE WHEN @s='completed' THEN UTC_TIMESTAMP(6) ELSE removed_utc END,updated_utc=UTC_TIMESTAMP(6) WHERE subscription_id=@sub";
         c.Parameters.AddWithValue("@s",state);c.Parameters.AddWithValue("@e",(object?)error??DBNull.Value);c.Parameters.AddWithValue("@r",removal);c.Parameters.AddWithValue("@sub",subscription);

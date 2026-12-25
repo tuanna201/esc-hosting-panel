@@ -15,10 +15,9 @@ CREATE TABLE IF NOT EXISTS subscription_removals (
  updated_utc DATETIME(6) NOT NULL,
  finished_utc DATETIME(6) NULL,
  error_code VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NULL,
- active_subscription CHAR(36) CHARACTER SET ascii COLLATE ascii_bin
- GENERATED ALWAYS AS (CASE WHEN state IN ('queued','running','waitingData','needsAttention') THEN subscription_id ELSE NULL END) PERSISTENT,
+ is_active TINYINT NULL DEFAULT 1,
  PRIMARY KEY (removal_id),
- UNIQUE KEY ux_subscription_removal_active (active_subscription),
+ UNIQUE KEY ux_subscription_removal_active (subscription_id,is_active),
  KEY ix_subscription_removal_due (state,not_before_utc),
  CONSTRAINT fk_removal_subscription FOREIGN KEY (subscription_id) REFERENCES hosting_subscriptions(subscription_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
