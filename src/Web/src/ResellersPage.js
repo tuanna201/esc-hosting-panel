@@ -9,7 +9,7 @@ import { applyCustomerStatus, convertRequest, moveRequest, ownershipError, planC
 // backend cannot do safely yet (contact profile, suspend, delete, impersonation) stay disabled.
 export default {
  props: { token: String, lang: String, principal: Object },
- emits: ['assign-access'],
+ emits: ['assign-access', 'login-as'],
  setup(props, { emit }) {
   const t = (vi, en) => props.lang === 'vi' ? vi : en;
   const admin = computed(() => props.principal?.role === 'Admin');
@@ -190,10 +190,11 @@ export default {
    else await loadList();
   }
   function assignAccess(row) { emit('assign-access', row.accountId); }
+  function loginAs(row, role) { if (row?.accountId) emit('login-as', { accountId: row.accountId, username: row.username, role }); }
 
   return { t, admin, view, rows, detail, tab, busy, error, notice, search, size, sizes, page, sortKey, sortDesc, selected, selectedRows, menu,
    draft, showPassword, fieldErrors, FIELD_ERRORS, filtered, pageView: view_, allChosen, date, statusText, loadList, sortBy, chooseAll, setSize,
-   openDetail, backToList, openCreate, generate, create, assignAccess,
+   openDetail, backToList, openCreate, generate, create, assignAccess, loginAs,
    accounts, tenantSel, cSearch, cSize, cPage, sSearch, customerRows, cFiltered, cView, selectedTenants, cAllChosen, subRows, chooseAllTenants, setCSize, label,
    dialog, dialogBusy, dialogError, results, moveOwner, owners, closeDialog, openResellerStatus, openCustomerStatus, confirmStatus, openToCustomer, confirmToCustomer,
    openToReseller, confirmToReseller, accountsOfSelected, statusHint, subHint, planHint, openMove, confirmMove, openRemove, confirmRemove, resellerPlanSupported, resellerRemoveSupported, resellerSubscriptionActionsSupported };
@@ -238,7 +239,7 @@ export default {
      <button type="button" class="linklike plesk-link" @click="openDetail(row)">{{row.username}}</button></td>
     <td>—</td><td>{{date(row.createdUtc)}}</td>
     <td><button type="button" class="linklike plesk-link" @click="openDetail(row)">{{row.customerCount}}</button></td>
-    <td><span class="plesk-link disabled" :title="t('Chưa bật: đăng nhập thay đại lý cần thiết kế impersonation an toàn (MFA, nhật ký, thời hạn).','Disabled: impersonation needs a safe design (MFA, audit trail, time limit).')">{{t('Đăng nhập là đại lý','Log in as reseller')}}</span></td>
+    <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="!row.enabled" :title="row.enabled?'':t('Tài khoản đang bị đình chỉ.','This account is suspended.')" @click="loginAs(row,'Reseller')">{{t('Đăng nhập là đại lý','Log in as reseller')}}</button></td>
    </tr></tbody></table></div>
   <p v-else-if="!busy&&!error">{{t('Chưa có đại lý phù hợp.','No matching resellers.')}}</p>
   <div v-if="pageView.pages>1" class="domain-pagination"><button type="button" class="language" :disabled="pageView.page<=1" @click="page=pageView.page-1">‹</button>
@@ -313,7 +314,7 @@ export default {
       <tbody><tr v-for="c in cView.rows" :key="c.tenantId">
        <td class="chk"><input type="checkbox" v-model="tenantSel" :value="c.tenantId" :disabled="!c.accounts.length" :aria-label="c.displayName" :title="c.accounts.length?'':t('Khách hàng chưa có tài khoản đăng nhập nên chưa thể thao tác.','This customer has no login account yet, so account actions are unavailable.')"></td>
        <td>{{c.displayName}}<small class="muted"> · {{c.tenantId}}</small></td><td>{{c.subscriptionCount}}</td><td>{{date(c.createdUtc)}}</td>
-       <td><span class="plesk-link disabled" :title="t('Chưa bật: đăng nhập thay khách hàng cần thiết kế impersonation an toàn (MFA, nhật ký, thời hạn).','Disabled: impersonation needs a safe design (MFA, audit trail, time limit).')">{{t('Đăng nhập là khách hàng','Log in as customer')}}</span></td>
+       <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="c.accounts.length!==1||!c.accounts[0].enabled" :title="c.accounts.length===1?'':t('Cần đúng một tài khoản đăng nhập; xem trang Khách hàng.','Needs exactly one login account; use the Customers page.')" @click="loginAs(c.accounts[0],'Customer')">{{t('Đăng nhập là khách hàng','Log in as customer')}}</button></td>
       </tr></tbody></table>
       <p v-else>{{t('Không có mục nào.','No items.')}}</p></div>
      <div v-if="cView.pages>1" class="domain-pagination"><button type="button" class="language" :disabled="cView.page<=1" @click="cPage=cView.page-1">‹</button>

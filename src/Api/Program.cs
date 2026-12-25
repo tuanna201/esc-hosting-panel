@@ -23,6 +23,7 @@ builder.Services.AddRateLimiter(options => {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddFixedWindowLimiter("password-reset", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("local-login", limiter => { limiter.PermitLimit = 5; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
+    options.AddFixedWindowLimiter("login-as", limiter => { limiter.PermitLimit = 20; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("device-resume", limiter => { limiter.PermitLimit = 30; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
     options.AddFixedWindowLimiter("partner-api", limiter => { limiter.PermitLimit = 120; limiter.Window = TimeSpan.FromMinutes(1); limiter.QueueLimit = 0; });
 });
@@ -74,6 +75,8 @@ MariaDbSessionStore? sessions = null;
 MariaDbTrustedDeviceStore? devices = null;
 var sessionPolicy = SessionPolicy.FromConfiguration(name => builder.Configuration[name]);
 MariaDbTotpStore? totp = null;
+MariaDbImpersonationStore? impersonation = null;
+var loginAsPolicy = LoginAsPolicy.FromConfiguration(name => builder.Configuration[name]);
 TotpSecretProtector? totpProtector = null;
 TransferSecretProtector? transferProtector = null;
 MariaDbTransferSecretStore? transferSecrets = null;
@@ -247,6 +250,7 @@ if (accountAuthentication)
     windowsServers = new MariaDbWindowsServerStore(db);
     loginLimiter = new MariaDbLoginLimiter(db);
     sessions = new MariaDbSessionStore(db);
+    impersonation = new MariaDbImpersonationStore(db);
     devices = new MariaDbTrustedDeviceStore(db);
     principals = new MariaDbPrincipalStore(db);
     audit = new MariaDbAuditStore(db);
@@ -472,6 +476,30 @@ app.Use(async (context, next) =>
     }
     await next();
 });
+// "Log in as" sessions: refuse credential/key routes and audit every state-changing request with both identities.
+app.Use(async (context, next) =>
+{
+    var authorization = context.Request.Headers.Authorization.ToString();
+    var actor = impersonation is not null && context.Request.Path.StartsWithSegments("/api") && authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+        ? tokens?.ValidateSession(authorization[7..]) : null;
+    if (actor?.ImpersonatorId is not { } admin) { await next(); return; }
+    var method = context.Request.Method;
+    var path = context.Request.Path.Value ?? "";
+    var target = actor.AccountId.ToString("D");
+    if (LoginAsPolicy.IsBlocked(method, path))
+    {
+        await LoginAsAudit(admin, target, method, path, "denied", context.RequestAborted);
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsJsonAsync(new { code = LoginAsPolicy.BlockedCode });
+        return;
+    }
+    await next();
+    if (LoginAsPolicy.IsAudited(method) && !path.Equals(LoginAsPolicy.StopPath, StringComparison.OrdinalIgnoreCase))
+    {
+        var status = context.Response.StatusCode;
+        await LoginAsAudit(admin, target, method, path, status < 400 ? "success" : status is 401 or 403 ? "denied" : "failure", CancellationToken.None);
+    }
+});
 app.UseRateLimiter();
 app.Use(async (context,next) =>
 {
@@ -590,6 +618,60 @@ if (accountAuthentication)
         var extended = await sessions!.ExtendAsync(session.AccountId, session.SessionId, sessionPolicy, token);
         if (extended is null) return Results.Unauthorized();
         return Results.Ok(new { expiresIn = (int)Math.Max(0, (extended.ExpiresUtc - DateTime.UtcNow).TotalSeconds), expiresUtc = extended.ExpiresUtc, maxExpiresUtc = extended.MaxUtc, canExtend = extended.ExpiresUtc < extended.MaxUtc });
+    });
+    // Log in as customer/reseller. Admin only; needs a fresh authenticator code (step-up) on every start. The new
+    // session belongs to the target (so the target's tenant isolation applies), lasts a fixed time, is never extended
+    // and is not a trusted device. Nested use is impossible: an impersonation session cannot reach this route.
+    app.MapPost(LoginAsPolicy.StartPath, async (LoginAsRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var adminId = session.AccountId.ToString("D");
+        var targetText = request.TargetAccountId?.ToString("D") ?? "unknown";
+        if (!loginAsPolicy.Enabled || session.ImpersonatorId is not null || request.TargetAccountId is not { } targetId)
+        {
+            await LogDecision(adminId, "loginas.start", "denied", token, targetText);
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+        var admin = await principals!.LoadAsync(session.AccountId, token);
+        var targetPrincipal = await principals.LoadAsync(targetId, token);
+        if (admin is null || targetPrincipal is null || !LoginAsPolicy.CanImpersonate(admin.Role, targetPrincipal.Role, session.AccountId, targetId))
+        {
+            await LogDecision(adminId, "loginas.start", "denied", token, targetText);
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+        // Step-up: the administrator must have MFA and prove it again now. Code guesses share the sign-in attempt budget.
+        var adminName = await impersonation!.UsernameAsync(session.AccountId, token);
+        if (adminName is null || !await loginLimiter!.TryReserveAsync(adminName, token))
+        {
+            await LogDecision(adminId, "loginas.start", "denied", token, targetText);
+            return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+        }
+        if (!await totp!.ConsumeStepUpAsync(session.AccountId, request.TotpCode, token))
+        {
+            await LogDecision(adminId, "loginas.start", "denied", token, targetText);
+            return Results.Json(new { code = "mfa_required" }, statusCode: StatusCodes.Status403Forbidden);
+        }
+        var issued = tokens!.IssueSession(targetId, loginAsPolicy.Lifetime, impersonatorId: session.AccountId);
+        var grant = await impersonation.StartAsync(session.AccountId, session.SessionId, targetId, issued, token);
+        if (grant is null)
+        {
+            await LogDecision(adminId, "loginas.start", "denied", token, targetText);
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+        await LogDecision(adminId, "loginas.start", "success", token, targetText);
+        return Results.Ok(new { session = SessionResponse(issued, targetId, null), target = new { id = grant.TargetId, username = grant.TargetUsername, role = grant.TargetRole.ToString() }, administrator = new { id = session.AccountId, username = grant.AdminUsername } });
+    }).RequireRateLimiting("login-as");
+    // "Thoát": ends only the impersonation session; the administrator's own session and device cookie are untouched.
+    app.MapPost(LoginAsPolicy.StopPath, async (HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token);
+        if (session?.ImpersonatorId is not { } adminId) return Results.Unauthorized();
+        await impersonation!.StopAsync(session.AccountId, session.SessionId, token);
+        await LogDecision(adminId.ToString("D"), "loginas.stop", "success", token, session.AccountId.ToString("D"));
+        return Results.NoContent();
     });
     app.MapGet("/api/v1/auth/devices", async (HttpContext context, CancellationToken token) =>
     {
@@ -2048,6 +2130,8 @@ if (accountAuthentication)
             await LogDecision(session.AccountId.ToString("D"), "auth.device.forget", "success", token);
         }
         await sessions!.RevokeAsync(session.AccountId, session.SessionId, token);
+        if (await impersonation!.RevokeForAdminSessionAsync(session.SessionId, token) > 0)
+            await LogDecision(session.AccountId.ToString("D"), "loginas.stop", "success", token);
         await LogDecision(session.AccountId.ToString("D"), "auth.logout", "success", token);
         return Results.NoContent();
     });
@@ -2568,7 +2652,7 @@ async Task<ValidatedSession?> ActiveSession(HttpContext context, CancellationTok
 {
     var authorization = context.Request.Headers.Authorization.ToString();
     var session = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? tokens!.ValidateSession(authorization[7..]) : null;
-    return session is not null && await sessions!.IsActiveAsync(session.AccountId, session.SessionId, token) ? session : null;
+    return session is not null && await sessions!.IsActiveAsync(session.AccountId, session.SessionId, session.ImpersonatorId is not null, token) ? session : null;
 }
 async Task<PartnerApiPrincipal?> PartnerPrincipal(HttpContext context,CancellationToken token)
 {
@@ -2592,7 +2676,13 @@ async Task<AgentIdentity?> FindAgent(HttpContext context, CancellationToken toke
     if (identity is null) await LogDecision("anonymous", "agent.auth", "denied", token);
     return identity;
 }
-async Task LogDecision(string actor, string action, string outcome, CancellationToken token) => await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, actor, action, null, outcome, Guid.NewGuid()), token);
+async Task LogDecision(string actor, string action, string outcome, CancellationToken token, string? target = null) => await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, actor, action, target, outcome, Guid.NewGuid()), token);
+// Audit row for a request made through a "log in as" session: actor = the administrator, target = the account acted as.
+async Task LoginAsAudit(Guid admin, string target, string method, string path, string outcome, CancellationToken token)
+{
+    var text = new string(("loginas." + method.ToUpperInvariant() + " " + path).Where(c => !char.IsControl(c)).ToArray());
+    await audit!.AppendAsync(new AuditEvent(Guid.NewGuid(), DateTimeOffset.UtcNow, admin.ToString("D"), text.Length > 96 ? text[..96] : text, target, outcome, Guid.NewGuid()), token);
+}
 static IResult ServerStateResponse(AccountStateResult result) => result switch
 {
     AccountStateResult.Success => Results.NoContent(),
@@ -2648,6 +2738,7 @@ public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateT
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);
 public record PasswordResetRequest(string? Username, string? RecoveryCode, string? TotpCode, string? NewPassword);
+public record LoginAsRequest(Guid? TargetAccountId, string? TotpCode = null);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null, bool RememberBrowser = false);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
 public record AgentGithubDeployCompletion(Guid LeaseToken,bool Success,string? CommitSha,string? ErrorCode);

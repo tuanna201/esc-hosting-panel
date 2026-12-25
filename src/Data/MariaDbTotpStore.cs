@@ -116,6 +116,27 @@ public sealed class MariaDbTotpStore(string connectionString, TotpSecretProtecto
         return true;
     }
 
+    // Step-up check for a sensitive action (log in as customer): a fresh authenticator code, never a recovery code.
+    // The code is consumed with the same counter rule as sign-in, so it cannot be replayed.
+    public async Task<bool> ConsumeStepUpAsync(Guid accountId, string? code, CancellationToken token = default)
+    {
+        if (protector is null || code is not { Length: 6 } || !code.All(char.IsAsciiDigit)) return false;
+        await using var conn = MariaDbConnections.Create(connectionString);
+        await conn.OpenAsync(token);
+        await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await LockAccountAsync(conn, tx, accountId, token)) return false;
+        var row = await ReadAsync(conn, tx, accountId, token);
+        if (row?.Enabled != true || Match(accountId, row, code) is not long counter) return false;
+        await using var consume = conn.CreateCommand();
+        consume.Transaction = tx;
+        consume.CommandText = "UPDATE account_totp SET last_counter=@counter WHERE account_id=@account AND enabled=1 AND last_counter<@counter";
+        consume.Parameters.AddWithValue("@counter", counter);
+        consume.Parameters.AddWithValue("@account", accountId.ToString("D"));
+        if (await consume.ExecuteNonQueryAsync(token) != 1) return false;
+        await tx.CommitAsync(token);
+        return true;
+    }
+
     private static async Task<IReadOnlyList<string>> GenerateRecoveryCodesAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, CancellationToken token)
     {
         await using var delete = conn.CreateCommand();
