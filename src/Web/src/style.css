@@ -347,3 +347,5 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 .session-warning { position:sticky; top:0; z-index:50; display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:10px 16px; color:#5c3b00; background:#fff3cd; border:1px solid #f0c36d; border-radius:3px; margin-bottom:12px; }
 .session-warning span { flex:1 1 280px; font-weight:600; }
 @media (prefers-color-scheme: dark) { .session-warning { background:#473a1d; color:#ffe6a6; border-color:#846b36; } }
+
+.nav-count {margin-left:auto;min-width:22px;padding:1px 7px;border-radius:10px;background:#3d4f60;color:#fff;font-size:11px;font-weight:600;text-align:center;line-height:16px}
