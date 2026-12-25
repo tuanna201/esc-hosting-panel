@@ -315,6 +315,12 @@ if (accountAuthentication)
         builder.Services.AddSingleton(automaticSsl);
         builder.Services.AddHostedService<SslRenewalScheduler>();
     }
+    // Expiry notices are database-only and on by default; ESC_PANEL_SSL_EXPIRY_NOTICES=0 turns the worker off.
+    if (config["ESC_PANEL_SSL_EXPIRY_NOTICES"] != "0")
+    {
+        builder.Services.AddSingleton(new MariaDbSslNotices(db));
+        builder.Services.AddHostedService<SslExpiryNoticeService>();
+    }
     recovery = new MariaDbJobRecoveryStore(db);
 }
 var agentMtls = config["ESC_PANEL_EXPERIMENTAL_AGENT_MTLS"] == "1" || productionAgentMtls;
@@ -1449,6 +1455,22 @@ if (accountAuthentication)
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/admin/ssl-notices", async (bool? all, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var rows = await tenantAdmin!.ListSslNoticesAsync(session.AccountId, session.SessionId, all == true, token);
+        return rows is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(rows);
+    });
+    app.MapPost("/api/v1/admin/ssl-notices/{noticeId:guid}/acknowledge", async (Guid noticeId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var result = await tenantAdmin!.AcknowledgeSslNoticeAsync(session.AccountId, session.SessionId, noticeId, token);
+        if (result == AccountStateResult.Success) await LogDecision(session.AccountId.ToString("D"), "ssl.notice.acknowledge", "success", token, noticeId.ToString("D"));
+        return result switch { AccountStateResult.Success => Results.NoContent(), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), _ => Results.NotFound() };
     });
     app.MapGet("/api/v1/admin/ssl-overview", async (HttpContext context, CancellationToken token) =>
     {

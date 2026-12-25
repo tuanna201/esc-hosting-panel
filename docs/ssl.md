@@ -32,3 +32,9 @@ Not tested: the IIS rewrite rule on a real Windows Server (the code compiles for
 * The Agent's ACME loop itself is still the lab-gated one (`ESC_AGENT_LAB_ACME_STAGING=DISPOSABLE_VM_ONLY`); this change adds the environment switch, it does not enable issuance on the production service.
 * Rate-limit awareness (production only): before sending an order to the Agent the panel counts its own recent orders for the hostname and fails the order locally (`acme-rate-limit-guard-weekly` / `-hourly`) at 4 issued certificates in 7 days or 4 failed orders in an hour (Let's Encrypt allows 5 of each). Limits shared per registered domain (50/week) or used by other ACME clients are not visible to the panel.
 * Not flipped on any server by this change. Untested against the real Let's Encrypt production directory.
+
+## Expiry notices (30/14/7/1 days)
+* Worker (`SslExpiryNoticeService`, hourly, database only, ON by default; `ESC_PANEL_SSL_EXPIRY_NOTICES=0` turns it off) looks at the newest issued certificate of each active website and creates **one notice per certificate and threshold**: <=30, <=14, <=7, <=1 day left, and expired. The unique key `(site, certificate expiry, threshold)` makes repeats impossible; a certificate first seen at 5 days gets only the 7-day notice.
+* Admins see the notices in the Alert Center page ("SSL certificates about to expire") and can acknowledge them. A renewal (newer issued certificate) retires the old certificate's notices. Existing server-level alerts (`ssl-expiry-record`) are unchanged.
+* Customers see a warning in the website SSL tool using the same thresholds, computed from the orders they can already read.
+* No email: notices are in-panel only. Migration `057_ssl_expiry_notices.sql` (renumber at merge: PR 60 also uses 057).
