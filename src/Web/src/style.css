@@ -349,3 +349,31 @@ section.home-overview {background:transparent;border:0;padding:0;box-shadow:none
 @media (prefers-color-scheme: dark) { .session-warning { background:#473a1d; color:#ffe6a6; border-color:#846b36; } }
 
 .nav-count {margin-left:auto;min-width:22px;padding:1px 7px;border-radius:10px;background:#3d4f60;color:#fff;font-size:11px;font-weight:600;text-align:center;line-height:16px}
+
+/* Plesk-style domain tool pages (FTP accounts, databases) */
+.plesk-tool-page .plesk-crumbs { color:#1565c0; font-size:14px; margin:0 0 6px; }
+.plesk-tool-page .plesk-crumbs a { color:#1565c0; }
+.plesk-tool-page .plesk-search { margin-left:auto; }
+.plesk-tool-page .plesk-search input { min-width:220px; }
+.plesk-tool-page .plesk-total { color:var(--muted); }
+.plesk-tool-page .primary-button { background:#1c73d0; color:#fff; border:0; }
+.plesk-tool-page .plesk-add { border:1px solid #d3d9e0; padding:12px; margin:8px 0; }
+.plesk-tool-page .customer-table table { min-width:560px; }
+.plesk-tool-page .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }
+.plesk-tabs { display:flex; flex-wrap:wrap; justify-content:space-between; border-bottom:1px solid #d3d9e0; margin:8px 0 12px; }
+.plesk-tabs [role=tab] { border:0; background:none; padding:10px 8px; font-size:16px; border-bottom:2px solid transparent; }
+.plesk-tabs [role=tab].active { border-bottom-color:#1c73d0; }
+.plesk-tab-links { display:flex; gap:16px; align-items:center; }
+.plesk-tool-page .linklike { background:none; border:0; color:#1565c0; cursor:pointer; padding:4px; }
+.plesk-tool-page .linklike:disabled { color:#9aa5b1; cursor:not-allowed; }
+.plesk-db-head, .plesk-db-row { display:grid; grid-template-columns:32px 1fr 1fr auto; gap:8px; align-items:center; padding:8px; }
+.plesk-db-head { grid-template-columns:1fr 1fr; padding-left:44px; color:#475467; }
+.plesk-db { border:1px solid transparent; }
+.plesk-db.open { border-color:#5b9bd5; }
+.plesk-db.open .plesk-db-row { background:#f2f4f6; }
+.plesk-tiles { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:14px; padding:16px; }
+.plesk-tiles .tile { display:flex; align-items:center; gap:10px; background:none; border:0; text-align:left; font-size:15px; }
+.plesk-tiles .tile:disabled { opacity:.5; cursor:not-allowed; }
+.plesk-tiles .tile-icon { display:inline-flex; width:44px; height:44px; border:1px solid #d3d9e0; border-radius:4px; align-items:center; justify-content:center; }
+.plesk-db-foot { display:flex; flex-wrap:wrap; gap:24px; color:#667085; border-top:1px solid #e4e7ec; margin:0 16px 12px; padding-top:10px; }
+.plesk-conn { margin:0 16px; display:grid; grid-template-columns:120px 1fr; gap:4px; }
