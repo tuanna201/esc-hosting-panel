@@ -60,6 +60,7 @@ if (productionSignIn &&
 var accountAuthentication = experimentalAuth || productionSignIn || productionAgentMtls;
 MariaDbAccountStore? accounts = null;
 MariaDbAccountAdminStore? accountAdmin = null;
+MariaDbSubUserStore? subUsers = null;
 MariaDbMailSettingsStore? mailSettings = null;
 MariaDbPasswordResetStore? passwordResets = null;
 SecretBox? settingsBox = null;
@@ -261,6 +262,7 @@ if (accountAuthentication)
     finally { CryptographicOperations.ZeroMemory(key); }
     accounts = new MariaDbAccountStore(db);
     accountAdmin = new MariaDbAccountAdminStore(db);
+    subUsers = new MariaDbSubUserStore(db);
     tenantAdmin = new MariaDbTenantAdminStore(db);
     contactProfiles = new MariaDbContactProfileStore(db);
     alerts = new MariaDbAlertStore(db);
@@ -596,6 +598,28 @@ app.Use(async (context, next) =>
         var status = context.Response.StatusCode;
         await LoginAsAudit(admin, target, method, path, status < 400 ? "success" : status is 401 or 403 ? "denied" : "failure", CancellationToken.None);
     }
+});
+// Sub-user gate: a sub-user's access level (readonly / manager) is enforced on every API call. Owners and admins are not affected.
+var subUserLevels = new System.Collections.Concurrent.ConcurrentDictionary<Guid, (string? Level, DateTime At)>();
+app.Use(async (context, next) =>
+{
+    var authorization = context.Request.Headers.Authorization.ToString();
+    var actor = subUsers is not null && context.Request.Path.StartsWithSegments("/api") && authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+        ? tokens?.ValidateSession(authorization[7..]) : null;
+    if (actor is null) { await next(); return; }
+    if (!subUserLevels.TryGetValue(actor.AccountId, out var cached) || DateTime.UtcNow - cached.At > TimeSpan.FromSeconds(10))
+    {
+        cached = (await subUsers!.LevelAsync(actor.AccountId, context.RequestAborted), DateTime.UtcNow);
+        if (subUserLevels.Count > 5000) subUserLevels.Clear();
+        subUserLevels[actor.AccountId] = cached;
+    }
+    if (SubUserPolicy.Blocks(cached.Level, context.Request.Method, context.Request.Path.Value ?? ""))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsJsonAsync(new { code = "sub_user_restricted" });
+        return;
+    }
+    await next();
 });
 app.UseRateLimiter();
 app.Use(async (context,next) =>
@@ -1658,6 +1682,55 @@ if (accountAuthentication)
         var result = await tenantAdmin!.AcknowledgeSslNoticeAsync(session.AccountId, session.SessionId, noticeId, token);
         if (result == AccountStateResult.Success) await LogDecision(session.AccountId.ToString("D"), "ssl.notice.acknowledge", "success", token, noticeId.ToString("D"));
         return result switch { AccountStateResult.Success => Results.NoContent(), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), _ => Results.NotFound() };
+    });
+    // Customer sub-users: only the owning customer may list, create, change or remove them.
+    app.MapGet("/api/v1/tenants/{tenantId}/sub-users", async (string tenantId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try { var rows = await subUsers!.ListAsync(session.AccountId, session.SessionId, tenantId, token); return rows is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(rows); }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/sub-users", async (string tenantId, SubUserCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await subUsers!.CreateAsync(session.AccountId, session.SessionId, tenantId, request.Username, request.Password, request.AccessLevel, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { accountId = result.AccountId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/sub-users/{accountId:guid}", async (string tenantId, Guid accountId, SubUserUpdateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await subUsers!.UpdateAsync(session.AccountId, session.SessionId, tenantId, accountId, request.AccessLevel, request.Enabled, request.NewPassword, token);
+            subUserLevels.TryRemove(accountId, out _);
+            return result switch { AccountStateResult.Success => Results.NoContent(), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), _ => Results.NotFound() };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/tenants/{tenantId}/sub-users/{accountId:guid}", async (string tenantId, Guid accountId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await subUsers!.RemoveAsync(session.AccountId, session.SessionId, tenantId, accountId, token);
+            subUserLevels.TryRemove(accountId, out _);
+            return result switch { AccountStateResult.Success => Results.NoContent(), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), _ => Results.NotFound() };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
     });
     app.MapGet("/api/v1/admin/plan-expiry-notices", async (bool? all, HttpContext context, CancellationToken token) =>
     {
@@ -3721,6 +3794,8 @@ public record UploadStartRequest(string? RelativePath, long SizeBytes);
 public record AgentLeaseRenewal(Guid LeaseToken);
 public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultBase64, string? ErrorCode);
 public record SslUploadRequest(string? PfxBase64, string? PfxPassword, string? CertificatePem, string? PrivateKeyPem, string? ChainPem);
+public record SubUserCreateRequest(string? Username, string? Password, string? AccessLevel);
+public record SubUserUpdateRequest(string? AccessLevel, bool? Enabled, string? NewPassword);
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);

@@ -22,6 +22,6 @@ export default {
  },
  template:`<div class="tools-hub" data-page="tools-hub"><p class="notice">{{lang==='vi'?'Công cụ & Cài đặt quản trị máy chủ, chia nhóm như Plesk. Mục "Sắp có" chưa được triển khai.':'Server administration tools grouped like Plesk. Items marked "Planned" are not implemented yet.'}}</p>
  <section v-for="g in groups" :key="g.id" :data-group="g.id" class="hub-group"><h3>{{g[lang]}}</h3><ul>
- <li v-for="i in g.items" :key="i.vi"><button v-if="i.id" type="button" class="linklike" @click="$emit('navigate',i.id)">{{i[lang]}}</button><a v-else-if="i.anchor" :href="'#'+i.anchor" class="plesk-link">{{i[lang]}}</a><span v-else class="planned">{{i[lang]}}</span><small v-if="i.ipStatus&&ipText" data-role="ip-status">{{ipText}}</small><small v-if="i.planned" class="planned-tag">{{lang==='vi'?'Sắp có':'Planned'}}</small></li></ul></section>
+ <li v-for="i in g.items" :key="i.vi"><button v-if="i.id" type="button" class="linklike" @click="$emit('navigate',i.id)">{{i[lang]}}</button><a v-else-if="i.anchor" :href="'#'+i.anchor" class="plesk-link">{{i[lang]}}</a><span v-else class="planned">{{i[lang]}}</span><small v-if="i.ipStatus&&ipText" style="display:block;overflow-wrap:anywhere" data-role="ip-status">{{ipText}}</small><small v-if="i.planned" class="planned-tag">{{lang==='vi'?'Sắp có':'Planned'}}</small></li></ul></section>
  <p class="notice">ESC Hosting Panel · {{version||'—'}} · API {{status}}</p></div>`
 };
