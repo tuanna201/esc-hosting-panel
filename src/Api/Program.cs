@@ -414,6 +414,26 @@ if (memberWebhookKey is { } memberKeyToClear) app.Lifetime.ApplicationStopped.Re
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
 var expected = PanelSecretSource.Read(config, "ESC_PANEL_DEV_KEY");
 var publicHealthHost = config["ESC_PANEL_PUBLIC_HEALTH_HOST"];
+// Optional administrator IP allowlist. Off unless ESC_PANEL_ADMIN_IP_ALLOWLIST is set. Env-only on purpose: a wrong value is fixed by
+// editing the environment and restarting, never locked in through the web UI. An invalid value stops startup rather than guessing.
+if (!AdminIpAllowlist.TryParse(config["ESC_PANEL_ADMIN_IP_ALLOWLIST"], out var adminIpAllowlist))
+    throw new InvalidOperationException("ESC_PANEL_ADMIN_IP_ALLOWLIST contains an invalid address or range.");
+// Behind a local reverse proxy the socket peer is loopback; only then, and only when asked for, the last X-Forwarded-For hop is used.
+var adminIpTrustForwarded = config["ESC_PANEL_ADMIN_IP_TRUST_FORWARDED"] == "1";
+if (adminIpAllowlist is not null)
+{
+    app.Use(async (context, next) =>
+    {
+        if (!AdminIpAllowlist.IsAdminPath(context.Request.Path.Value) || (productionAgentMtls && context.Connection.LocalPort == 18576)) { await next(); return; }
+        var client = context.Connection.RemoteIpAddress;
+        if (adminIpTrustForwarded && client is not null && IPAddress.IsLoopback(client) &&
+            context.Request.Headers["X-Forwarded-For"].ToString().Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).LastOrDefault() is { } hop &&
+            IPAddress.TryParse(hop, out var forwarded)) client = forwarded;
+        if (adminIpAllowlist.Allows(client)) { await next(); return; }
+        try { await LogDecision("anonymous", "admin.ip-allowlist", "denied", context.RequestAborted); } catch { /* denial must not depend on the audit store */ }
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+    });
+}
 app.Use(async (context, next) =>
 {
     var remote = context.Connection.RemoteIpAddress;
@@ -1963,6 +1983,13 @@ if (accountAuthentication)
         return Results.Ok(new{controlEnabled=config["ESC_PANEL_SERVICE_CONTROL"]=="1",services=ServerServiceCatalog.All.Select(x=>new{name=x.Name,display=x.Display,start=x.AllowStart,stop=x.AllowStop,restart=x.AllowRestart})});
     });
     // Read-only view of how alert notifications are configured (environment settings). No secrets are returned.
+    app.MapGet("/api/v1/admin/ip-allowlist", async (HttpContext context,CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(await windowsServers!.FleetAsync(session.AccountId,session.SessionId,token) is null)return Results.StatusCode(StatusCodes.Status403Forbidden);
+        context.Response.Headers.CacheControl="no-store";
+        return Results.Ok(new{enabled=adminIpAllowlist is not null,entries=adminIpAllowlist?.Count??0,trustForwarded=adminIpTrustForwarded});
+    });
     app.MapGet("/api/v1/admin/server-notifications", async (HttpContext context,CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
