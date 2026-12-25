@@ -351,4 +351,5 @@ Console.WriteLine("PASS site alert inventory, policy windows and new-reason noti
 await SessionDeviceSmoke.RunAsync(db,accounts,admin,session);
 await LoginAsSmoke.RunAsync(db,accounts);
 await CustomerOwnershipSmoke.RunAsync(db,accounts,admin,session);
+await ContactProfileSmoke.RunAsync(db,accounts,admin,session);
 return 0;
