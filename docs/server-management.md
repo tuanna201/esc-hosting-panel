@@ -26,3 +26,7 @@ Firewall, Windows updates and reboot remain **Sắp có** (planned, not implemen
 Set `ESC_PANEL_ADMIN_IP_ALLOWLIST` on the API service to a list of IPv4/IPv6 addresses or CIDR ranges (comma, semicolon or space separated). When set, every `/api/v1/admin/*` request from another address gets 403 and an `admin.ip-allowlist` audit entry; customer sign-in and tenant APIs are untouched. An invalid entry stops the API at startup. Unset the variable and restart the service to switch it off. It is environment-only so it cannot be changed (or locked out) from the web UI.
 
 The address checked is the socket peer. If the API sits behind a local reverse proxy (peer is loopback), also set `ESC_PANEL_ADMIN_IP_TRUST_FORWARDED=1` to use the last `X-Forwarded-For` hop. Not yet tested behind the production proxy: confirm your own address is listed before enabling, and keep Remote Desktop access to edit the environment.
+
+## DNS check (read-only)
+
+The Domains page has a "Check DNS" link per domain. The API resolves A/AAAA for the hostname (4 second limit, 30 requests per minute, admin only) and, if `ESC_PANEL_DNS_EXPECTED_IPS` lists the public addresses of the hosting servers (comma separated), says whether the domain points to them. It never writes DNS. DNS and mail remain with an external provider by decision; DNS records are not edited here.

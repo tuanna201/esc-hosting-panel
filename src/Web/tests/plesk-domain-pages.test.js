@@ -53,6 +53,7 @@ test('domains page: bulk status, DNS warning and disabled remove; subscriptions 
  assert.equal(typeof compile(Subscriptions.template),'function');
  assert.match(AdminDomains.template,/data-action="set-status"/);
  assert.match(AdminDomains.template,/data-role="dns-warning"/);
+ assert.match(AdminDomains.template,/data-action="dns-check"/);
  assert.match(AdminDomains.template,/data-action="remove" :disabled="!canRemove"/);
  assert.match(AdminDomains.template,/data-action="confirm-remove"/);
  assert.match(AdminDomains.template,/'DELETE'|data-role="remove-results"/);
