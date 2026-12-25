@@ -86,6 +86,7 @@ MariaDbWebsiteDatabaseStore? websiteDatabases = null;
 MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
+MariaDbPleskImportStore? pleskImport = null; // OFF unless ESC_PANEL_PLESK_IMPORT=1 (docs/plesk-migration.md)
 MariaDbSubscriptionRemovalStore? subscriptionRemovals = null;
 MariaDbSubscriptionPurgeStore? subscriptionPurge = null;
 MariaDbWebsiteUsageStore? websiteUsage = null;
@@ -266,6 +267,7 @@ if (accountAuthentication)
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
     servicePlans = new MariaDbServicePlanStore(db);
+    if (config["ESC_PANEL_PLESK_IMPORT"] == "1") pleskImport = new MariaDbPleskImportStore(db);
     // Irreversible deletion of customer data stays OFF unless ESC_PANEL_SUBSCRIPTION_DATA_DELETION=1 (see docs/subscription-removal.md).
     var subscriptionDataDeletion = config["ESC_PANEL_SUBSCRIPTION_DATA_DELETION"] == "1";
     subscriptionRemovals = new MariaDbSubscriptionRemovalStore(db, subscriptionDataDeletion);
@@ -2070,6 +2072,72 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    // Plesk import (admin only, OFF unless ESC_PANEL_PLESK_IMPORT=1). The Plesk API key is read from the request body, used once and dropped.
+    async Task<IResult> PleskImportCall(HttpContext context, PleskImportRequest request, string action, bool apply, CancellationToken token)
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (pleskImport is null) return Results.NotFound(new { code = "plesk_import_disabled" });
+        context.Response.Headers.CacheControl = "no-store";
+        var actor = session.AccountId.ToString("D");
+        try
+        {
+            if (apply && request.Confirm != true) return Results.BadRequest(new { code = "confirm_required" });
+            var target = PleskTarget.Parse(request.Host, request.Port, request.Https, app.Configuration);
+            using var client = new PleskReadClient(target, request.ApiKey ?? "", app.Configuration["ESC_PANEL_PLESK_TLS_SHA256"]);
+            if (action == "plesk.import.test")
+            {
+                var platform = await client.TestAsync(token);
+                await LogDecision(actor, action, "success", token);
+                return Results.Ok(new { ok = true, platform });
+            }
+            var existing = await pleskImport.LoadExistingAsync(session.AccountId, session.SessionId, token);
+            if (existing is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            var snapshot = await client.ReadSnapshotAsync(token);
+            var plan = PleskImportPlanner.Plan(snapshot, existing, PleskImportPlanner.HostKey(target.Host));
+            if (!apply)
+            {
+                await LogDecision(actor, action, "success", token);
+                return Results.Ok(new { dryRun = true, summary = plan.Summary, items = plan.Items.Select(PleskItemView).ToList() });
+            }
+            var result = await pleskImport.ApplyAsync(session.AccountId, session.SessionId, PleskImportPlanner.HostKey(target.Host), plan, token);
+            if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return Results.Ok(new { dryRun = false, runId = result.Value.RunId, created = result.Value.Created, failed = result.Value.Failed, summary = plan.Summary, items = plan.Items.Select(PleskItemView).ToList() });
+        }
+        catch (PleskImportException ex)
+        {
+            await LogDecision(actor, action, "failure", token);
+            return Results.Json(new { code = ex.Code }, statusCode: StatusCodes.Status422UnprocessableEntity);
+        }
+    }
+    static object PleskItemView(PleskImportItem i) => new { kind = i.Kind, pleskRef = i.PleskRef, name = i.Name, action = i.Action, reason = i.Reason, warning = i.Warning, username = i.Username };
+    app.MapPost("/api/v1/admin/plesk-import/test", (PleskImportRequest request, HttpContext context, CancellationToken token) => PleskImportCall(context, request, "plesk.import.test", false, token));
+    app.MapPost("/api/v1/admin/plesk-import/preview", (PleskImportRequest request, HttpContext context, CancellationToken token) => PleskImportCall(context, request, "plesk.import.preview", false, token));
+    app.MapPost("/api/v1/admin/plesk-import/run", (PleskImportRequest request, HttpContext context, CancellationToken token) => PleskImportCall(context, request, "plesk.import.run", true, token));
+    app.MapGet("/api/v1/admin/plesk-import/runs", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (pleskImport is null) return Results.NotFound(new { code = "plesk_import_disabled" });
+        context.Response.Headers.CacheControl = "no-store";
+        var runs = await pleskImport.ListRunsAsync(session.AccountId, session.SessionId, token);
+        return runs is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(runs);
+    });
+    app.MapPost("/api/v1/admin/plesk-import/runs/{runId:guid}/rollback", async (Guid runId, PleskRollbackRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (pleskImport is null) return Results.NotFound(new { code = "plesk_import_disabled" });
+        if (request.Confirm != true) return Results.BadRequest(new { code = "confirm_required" });
+        context.Response.Headers.CacheControl = "no-store";
+        var (result, items) = await pleskImport.RollbackAsync(session.AccountId, session.SessionId, runId, token);
+        return result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Ok(new { items }),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            _ => Results.NotFound()
+        };
+    });
     app.MapGet("/api/v1/admin/resellers", async (HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2829,6 +2897,8 @@ public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,boo
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
 public record ResellerPlanRequest(Guid? PlanId);
+public record PleskImportRequest(string? Host,int? Port,bool? Https,string? ApiKey,bool? Confirm);
+public record PleskRollbackRequest(bool? Confirm);
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);

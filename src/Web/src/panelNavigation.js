@@ -60,6 +60,7 @@ export function helpText(page,lang) {
     accounts:['Xem danh sách tài khoản và vai trò; thay đổi quyền có thể thu hồi phiên.','Review accounts and roles; permission changes may revoke sessions.'],
     tenants:['Chọn khách hàng để xem và quản lý thành viên.','Select a customer to inspect and manage membership.'],
     audit:['Dùng lọc hành động/kết quả để kiểm tra nhật ký, sau đó làm mới.','Filter action/outcome to inspect audit records; refresh after changes.'],
+    pleskImport:['Nhập khách hàng, đại lý, gói và thuê bao từ Plesk (chỉ đọc). Luôn Xem trước trước khi nhập; có thể Rollback.','Import customers, resellers, plans and subscriptions from Plesk (read only). Always preview first; a run can be rolled back.'],
     migrations:['Kiểm tra backup nguồn, tài nguyên đích và staging; không chuyển DNS trước kiểm chứng.','Verify source backup, destination capacity and staging before DNS cutover.'],
     recovery:['Kiểm tra tác vụ cần xử lý trước khi cách ly; không tự chạy lại.','Review affected jobs before quarantine; do not replay automatically.'],
     plans:['Đối chiếu quota và quyền gói trước khi lưu hoặc thay đổi giá.','Review quotas and plan permissions before saving.'],
