@@ -244,5 +244,41 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  await fixturePlan.ExecuteNonQueryAsync();
  Console.WriteLine("PASS local auth test fixture created");
 }
+// Admin-only bulk plan change: usage guard, dry-run, atomic apply, audit.
+{
+ var planStore = new MariaDbServicePlanStore(connectionString);
+ var adminId = Guid.NewGuid(); var sessionId = Guid.NewGuid(); var customerId = Guid.NewGuid(); var customerSession = Guid.NewGuid();
+ var small = Guid.NewGuid(); var large = Guid.NewGuid(); var disabled = Guid.NewGuid(); var subA = Guid.NewGuid(); var subB = Guid.NewGuid();
+ await using var seedPlan = conn.CreateCommand();
+ seedPlan.CommandText = """
+ INSERT INTO panel_accounts (account_id,username,password_hash,role_name,enabled,created_utc) VALUES
+  (@admin,'plan-admin','x','Admin',1,UTC_TIMESTAMP(6)),(@customer,'plan-customer','x','Customer',1,UTC_TIMESTAMP(6));
+ INSERT INTO panel_sessions (session_id,account_id,created_utc,expires_utc) VALUES
+  (@adminSession,@admin,UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 HOUR)),(@customerSession,@customer,UTC_TIMESTAMP(6),DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 1 HOUR));
+ INSERT INTO panel_tenants (tenant_id,display_name,created_utc) VALUES ('plan-change-tenant','Plan change',UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id);
+ INSERT INTO hosting_service_plans (plan_id,plan_code,display_name,enabled,max_websites,max_domains_per_site,max_databases_per_site,max_backup_sets_per_site,max_scheduled_tasks_per_site,max_transfer_accounts_per_site,disk_quota_mb,bandwidth_quota_mb_month,database_quota_mb,backup_retention_days,cpu_limit_percent,private_memory_mb,created_utc,updated_utc) VALUES
+  (@small,'pc-small','PC small',1,1,1,1,1,1,1,200,1000,100,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+  (@large,'pc-large','PC large',1,5,5,5,5,5,5,5000,5000,500,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+  (@disabled,'pc-off','PC off',0,5,5,5,5,5,5,5000,5000,500,7,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ INSERT INTO hosting_subscriptions (subscription_id,tenant_id,plan_id,display_name,starts_utc,created_utc,updated_utc) VALUES
+  (@subA,'plan-change-tenant',@large,'pc-a',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+  (@subB,'plan-change-tenant',@large,'pc-b',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+ """;
+ foreach (var (n, v) in new[] { ("@admin", adminId), ("@adminSession", sessionId), ("@customer", customerId), ("@customerSession", customerSession), ("@small", small), ("@large", large), ("@disabled", disabled), ("@subA", subA), ("@subB", subB) })
+  seedPlan.Parameters.AddWithValue(n, v.ToString("D"));
+ await seedPlan.ExecuteNonQueryAsync();
+ if (await planStore.ChangeSubscriptionPlansAsync(customerId, customerSession, small, [subA], false) is not null) throw new Exception("Non-admin plan change accepted.");
+ var dry = await planStore.ChangeSubscriptionPlansAsync(adminId, sessionId, small, [subA, subB], true) ?? throw new Exception("Admin plan change forbidden.");
+ if (dry.Single(x => x.SubscriptionId == subA).Outcome != "wouldChange") throw new Exception("Dry run did not report a change.");
+ await using (var check = conn.CreateCommand()) { check.CommandText = "SELECT plan_id FROM hosting_subscriptions WHERE subscription_id=@id"; check.Parameters.AddWithValue("@id", subA.ToString("D")); if ((string)(await check.ExecuteScalarAsync())! != large.ToString("D")) throw new Exception("Dry run wrote a plan change."); }
+ var applied = await planStore.ChangeSubscriptionPlansAsync(adminId, sessionId, small, [subA, subB, Guid.NewGuid()], false) ?? throw new Exception("Apply forbidden.");
+ if (applied.Single(x => x.SubscriptionId == subA).Outcome != "changed") throw new Exception("Plan was not changed.");
+ if (applied.Single(x => x.SubscriptionId == subB).Outcome != "changed") throw new Exception("Second subscription was not changed independently.");
+ if (applied.Count(x => x.Outcome == "notFound") != 1) throw new Exception("Unknown subscription not reported.");
+ if ((await planStore.ChangeSubscriptionPlansAsync(adminId, sessionId, disabled, [subA], false))![0].Outcome != "planUnavailable") throw new Exception("Disabled plan accepted.");
+ if ((await planStore.ChangeSubscriptionPlansAsync(adminId, sessionId, small, [subA], false))![0].Outcome != "unchanged") throw new Exception("Same plan not reported unchanged.");
+ await using (var audited = conn.CreateCommand()) { audited.CommandText = "SELECT COUNT(*) FROM audit_events WHERE action_name='hosting.subscription.plan.change' AND target_id=@id"; audited.Parameters.AddWithValue("@id", subA.ToString("D")); if (Convert.ToInt64(await audited.ExecuteScalarAsync()) != 1) throw new Exception("Plan change audit missing."); }
+ Console.WriteLine("PASS admin-only bulk plan change: dry run, per-subscription results, unavailable plan and audit");
+}
 return 0;
 

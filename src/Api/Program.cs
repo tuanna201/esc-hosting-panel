@@ -1636,6 +1636,18 @@ if (accountAuthentication)
         try{return ServerStateResponse(await servicePlans!.SetSubscriptionStatusAsync(session.AccountId,session.SessionId,subscriptionId,request.Status,token));}
         catch(ArgumentException){return Results.BadRequest();}
     });
+    app.MapPost("/api/v1/admin/subscriptions/change-plan", async (SubscriptionPlanChangeRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(request.SubscriptionIds is null)return Results.BadRequest();
+        try
+        {
+            context.Response.Headers.CacheControl="no-store";
+            var results=await servicePlans!.ChangeSubscriptionPlansAsync(session.AccountId,session.SessionId,request.PlanId,request.SubscriptionIds,request.DryRun,token);
+            return results is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(new{dryRun=request.DryRun,results});
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapGet("/api/v1/admin/servers/{serverId}/backup-storage", async (string serverId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2586,6 +2598,7 @@ public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,boo
 }
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
+public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
 public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);
 public record BackupRestoreRequest(bool Confirm);

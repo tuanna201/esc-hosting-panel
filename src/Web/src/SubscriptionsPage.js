@@ -9,6 +9,18 @@ const statuses = {
 const effectiveStatus = row => row.status === 'active' && row.endsUtc &&
  Date.parse(row.endsUtc) <= Date.now() ? 'expired' : row.status;
 
+export const violationLabel = {
+ websites:['Số website','Websites'], diskMb:['Dung lượng đĩa (MB)','Disk (MB)'],
+ bandwidthMbMonth:['Băng thông tháng (MB)','Monthly bandwidth (MB)'],
+ databasesPerSite:['CSDL mỗi website','Databases per site'], backupSetsPerSite:['Bản sao lưu mỗi website','Backup sets per site']
+};
+export const outcomeLabel = {
+ wouldChange:['Sẽ được đổi','Will change'], changed:['Đã đổi gói','Plan changed'], unchanged:['Đã dùng gói này','Already on this plan'],
+ belowUsage:['Từ chối: giới hạn gói mới thấp hơn mức đang dùng','Rejected: new plan limits are below current usage'],
+ planUnavailable:['Gói không còn khả dụng','Plan is no longer available'], notFound:['Không tìm thấy thuê bao','Subscription not found'],
+ conflict:['Xung đột (thuê bao đã hủy hoặc vừa thay đổi)','Conflict (cancelled or just changed)'], error:['Lỗi','Error']
+};
+
 export default {
  components:{UsagePanel},
  props:{token:String,lang:String,principal:Object,tenant:String},
@@ -26,6 +38,9 @@ export default {
   const method = ref(''), customize = ref(false), domainName = ref('');
   const selected = ref([]), detail = ref(null), tab = ref('websites');
   const sites = ref([]), sitesBusy = ref(false), sitesError = ref('');
+  const planOpen = ref(false), planStep = ref('form'), planChoice = ref(''), planBusy = ref(false);
+  const planError = ref(''), planResults = ref([]), planList = ref([]);
+  const ownerOpen = ref(false), ownerChoice = ref(''), ownerSearch = ref(''), ownerBusy = ref(false), ownerError = ref(''), ownerList = ref([]);
   const scope = new AbortController();
   let listRequest;
   onUnmounted(() => { scope.abort(); listRequest?.abort(); });
@@ -110,8 +125,58 @@ export default {
    ['wordpress','WordPress','WordPress'],['seo','SEO','SEO']];
   const allSelected = computed(() => rows.value.length>0 && rows.value.every(r => selected.value.includes(r.subscriptionId)));
   const selectedRows = computed(() => rows.value.filter(r => selected.value.includes(r.subscriptionId)));
-  const canSetStatus = computed(() => admin.value && selectedRows.value.length===1 &&
-   ['active','suspended'].includes(effectiveStatus(selectedRows.value[0])));
+
+  const newPlan = computed(() => planList.value.find(p => p.planId===planChoice.value) ?? null);
+  const hasSelection = computed(() => admin.value && selectedRows.value.length>0);
+  const applicable = computed(() => planResults.value.filter(r => r.outcome==='wouldChange').length);
+  function rowName(id) { return rows.value.find(r => r.subscriptionId===id)?.displayName ?? id; }
+  function outcomeText(r) { return t(...(outcomeLabel[r.outcome] ?? outcomeLabel.error)); }
+  function violationText(v) { return t(...violationLabel[v.resource] ?? [v.resource,v.resource])+': '+v.used+' > '+v.limit; }
+  async function openPlanDialog() {
+   if (!hasSelection.value||planBusy.value) return;
+   planOpen.value=true; planStep.value='form'; planChoice.value=''; planError.value=''; planResults.value=[]; notice.value='';
+   planBusy.value=true;
+   try { planList.value=(await request('/api/v1/admin/service-plans')).filter(item=>item.enabled); }
+   catch(e) { if (!scope.signal.aborted) planError.value=explain(e,props.lang); }
+   finally { planBusy.value=false; }
+  }
+  function closePlanDialog() { if (!planBusy.value) planOpen.value=false; }
+  async function callChangePlan(dryRun) {
+   planBusy.value=true; planError.value='';
+   try {
+    const data = await request('/api/v1/admin/subscriptions/change-plan',{method:'POST',
+     body:{planId:planChoice.value,subscriptionIds:selectedRows.value.map(r=>r.subscriptionId),dryRun}});
+    planResults.value = data.results;
+    return true;
+   } catch(e) {
+    if (!scope.signal.aborted) planError.value=explain(e,props.lang);
+    return false;
+   } finally { planBusy.value=false; }
+  }
+  async function reviewPlan() {
+   if (!planChoice.value||!hasSelection.value||planBusy.value) return;
+   if (await callChangePlan(true)) planStep.value='confirm';
+  }
+  async function applyPlan() {
+   if (planStep.value!=='confirm'||!applicable.value||planBusy.value) return;
+   if (await callChangePlan(false)) {
+    planStep.value='result';
+    const done=planResults.value.filter(r=>r.outcome==='changed').length;
+    notice.value=t('Đã đổi gói cho ','Changed plan for ')+done+'/'+planResults.value.length+t(' thuê bao.',' subscriptions.');
+    await load();
+   }
+  }
+  async function openOwnerDialog() {
+   if (!hasSelection.value||ownerBusy.value) return;
+   ownerOpen.value=true; ownerChoice.value=''; ownerSearch.value=''; ownerError.value=''; ownerBusy.value=true;
+   try { ownerList.value=await request('/api/v1/admin/tenants'); }
+   catch(e) { if (!scope.signal.aborted) ownerError.value=explain(e,props.lang); }
+   finally { ownerBusy.value=false; }
+  }
+  const ownerOptions = computed(() => {
+   const q=ownerSearch.value.trim().toLocaleLowerCase();
+   return ownerList.value.filter(o => !q||[o.displayName,o.tenantId].some(v=>String(v||'').toLocaleLowerCase().includes(q)));
+  });
   function toggleAll(event) {
    selected.value = event.target.checked ? rows.value.map(r => r.subscriptionId) : [];
   }
@@ -174,33 +239,56 @@ export default {
    } finally { saving.value=false; }
   }
   async function loadFirst() { appliedSearch.value=search.value.trim(); page.value=1; await load(); }
-  function chooseStatus(row) {
-   if (!admin.value || saving.value || !['active','suspended'].includes(effectiveStatus(row))) return;
-   dialog.value=row; statusError.value='';
+  const statusMenu = ref(false), statusResults = ref([]);
+  function chooseStatus(next) {
+   statusMenu.value=false;
+   if (!hasSelection.value||saving.value||!['active','suspended'].includes(next)) return;
+   dialog.value={next,rows:selectedRows.value.map(r=>({subscriptionId:r.subscriptionId,displayName:r.displayName,status:effectiveStatus(r)}))};
+   statusError.value=''; statusResults.value=[];
+  }
+  function statusFailure(e) {
+   return e.message==='HTTP 409'
+    ? t('Chưa thể đổi trạng thái. Kiểm tra tác vụ đang chạy, ngày hết hạn và hạn mức.','Cannot change yet. Check running jobs, expiry and quotas.')
+    : explain(e,props.lang);
   }
   async function changeStatus() {
-   if (!dialog.value||saving.value) return;
-   const row=dialog.value;
-   const next=row.status==='active'?'suspended':'active';
+   if (!dialog.value||saving.value||statusResults.value.length) return;
+   const {next,rows:targets}=dialog.value;
    saving.value=true;statusError.value='';notice.value='';
+   const results=[];
    try {
-    await request('/api/v1/admin/subscriptions/'+encodeURIComponent(row.subscriptionId)+'/status',{
-     method:'PUT',body:{status:next}
-    });
-    dialog.value=null;
-    notice.value=t('Đã cập nhật trạng thái thuê bao. Theo dõi tác vụ IIS ở mục Website.','Subscription status updated. Track IIS jobs under Websites.');
+    for (const row of targets) {
+     if (!['active','suspended'].includes(row.status)) {
+      results.push({subscriptionId:row.subscriptionId,displayName:row.displayName,outcome:'skipped',
+       message:t('Bỏ qua: thuê bao đã hết hạn hoặc đã hủy','Skipped: expired or cancelled')}); continue;
+     }
+     if (row.status===next) {
+      results.push({subscriptionId:row.subscriptionId,displayName:row.displayName,outcome:'unchanged',
+       message:t('Đã ở trạng thái này','Already in this status')}); continue;
+     }
+     try {
+      await request('/api/v1/admin/subscriptions/'+encodeURIComponent(row.subscriptionId)+'/status',{method:'PUT',body:{status:next}});
+      results.push({subscriptionId:row.subscriptionId,displayName:row.displayName,outcome:'changed',message:t('Thành công','Success')});
+      const live=rows.value.find(r=>r.subscriptionId===row.subscriptionId);
+      if (live) live.status=next;
+     } catch(e) {
+      if (scope.signal.aborted) return;
+      results.push({subscriptionId:row.subscriptionId,displayName:row.displayName,outcome:'failed',message:statusFailure(e)});
+     }
+    }
+    statusResults.value=results;
+    const ok=results.filter(r=>r.outcome==='changed').length;
+    notice.value=t('Đã đổi trạng thái ','Changed status of ')+ok+'/'+results.length+t(' thuê bao. Theo dõi tác vụ IIS ở mục Website.',' subscriptions. Track IIS jobs under Websites.');
     await load();
-   } catch(e) {
-    if (!scope.signal.aborted) statusError.value=e.message==='HTTP 409'
-     ? t('Thuê bao chưa thể đổi trạng thái. Kiểm tra tác vụ đang chạy, ngày hết hạn và hạn mức.',
-        'The status cannot change yet. Check running jobs, expiry and quotas.')
-     : explain(e,props.lang);
    } finally { saving.value=false; }
   }
+  function closeStatusDialog() { if (!saving.value) { dialog.value=null; statusResults.value=[]; } }
 
   return {admin,rows,total,page,size,search,filter,pagination,listBusy,saving,optionsBusy,
    error,formError,notice,statusError,formOpen,dialog,usage,tenants,plans,target,planId,name,expiration,
-   externalSource,externalId,method,customize,domainName,selected,detail,tab,sites,sitesBusy,sitesError,siteTools,pendingTabs,allSelected,selectedRows,canSetStatus,toggleAll,openDetail,closeDetail,detailStatus,stateLabel,t,state,date,effectiveStatus,statuses,load,browse,move,openForm,create,chooseStatus,changeStatus};
+   externalSource,externalId,method,customize,domainName,selected,detail,tab,sites,sitesBusy,sitesError,siteTools,pendingTabs,allSelected,selectedRows,toggleAll,openDetail,closeDetail,detailStatus,stateLabel,t,state,date,effectiveStatus,statuses,load,browse,move,openForm,create,chooseStatus,changeStatus,statusMenu,statusResults,closeStatusDialog,
+   planOpen,planStep,planChoice,planBusy,planError,planResults,planList,newPlan,hasSelection,applicable,rowName,outcomeText,violationText,openPlanDialog,closePlanDialog,reviewPlan,applyPlan,
+   ownerOpen,ownerChoice,ownerSearch,ownerBusy,ownerError,ownerOptions,openOwnerDialog};
  },
 template:`<section class="customer-page subscriptions-page">
   <template v-if="!detail">
@@ -210,12 +298,71 @@ template:`<section class="customer-page subscriptions-page">
   </div>
   <div class="plesk-toolbar actions">
    <button v-if="admin" type="button" :disabled="saving||optionsBusy||formOpen||listBusy" @click="openForm">+ {{t('Thêm thuê bao','Add subscription')}}</button>
-   <button type="button" class="language" disabled :title="t('Chưa có API đổi gói','Plan change API not available')">{{t('Thay đổi gói dịch vụ','Change plan')}}</button>
-   <button type="button" class="language" disabled :title="t('Chưa có API đổi người đăng ký','Subscriber change API not available')">{{t('Thay đổi người đăng ký','Change subscriber')}}</button>
-   <button v-if="admin" type="button" class="language" :disabled="saving||!canSetStatus" :title="t('Chọn đúng một thuê bao','Select exactly one subscription')" @click="chooseStatus(selectedRows[0])">{{t('Đặt trạng thái','Set status')}}</button>
+   <button v-if="admin" type="button" class="language" data-action="change-plan" :disabled="saving||planBusy||!hasSelection" :title="hasSelection?'':t('Chọn ít nhất một thuê bao','Select at least one subscription')" @click="openPlanDialog">{{t('Thay đổi gói dịch vụ','Change plan')}}</button>
+   <button v-else type="button" class="language" disabled :title="t('Chỉ quản trị viên','Administrators only')">{{t('Thay đổi gói dịch vụ','Change plan')}}</button>
+   <button type="button" class="language" data-action="change-owner" :disabled="!admin||saving||ownerBusy||!hasSelection" :title="admin?(hasSelection?'':t('Chọn ít nhất một thuê bao','Select at least one subscription')):t('Chỉ quản trị viên','Administrators only')" @click="openOwnerDialog">{{t('Thay đổi người đăng ký','Change subscriber')}}</button>
+   <span v-if="admin" class="status-menu" style="position:relative;display:inline-block">
+    <button type="button" class="language" data-action="set-status" aria-haspopup="menu" :aria-expanded="statusMenu" :disabled="saving||!hasSelection" :title="hasSelection?t('Thay đổi trạng thái của thuê bao thành Hoạt động hoặc Đã đình chỉ','Change the subscription status to Active or Suspended'):t('Chọn ít nhất một thuê bao','Select at least one subscription')" @click="statusMenu=!statusMenu">{{t('Đặt trạng thái','Set status')}} ▾</button>
+    <ul v-if="statusMenu" role="menu" class="status-menu-list" style="position:absolute;z-index:5;margin:0;padding:4px 0;list-style:none;background:#fff;border:1px solid #ccc">
+     <li role="none"><button type="button" role="menuitem" class="language" data-status="suspended" @click="chooseStatus('suspended')">{{t('Đã đình chỉ','Suspended')}}</button></li>
+     <li role="none"><button type="button" role="menuitem" class="language" data-status="active" @click="chooseStatus('active')">{{t('Hoạt động','Active')}}</button></li>
+    </ul></span>
    <button type="button" class="language" disabled :title="t('Chưa có API gỡ bỏ','Remove API not available')">{{t('Gỡ bỏ','Remove')}}</button>
    <button type="button" class="language" :disabled="listBusy||saving" @click="load">{{t('Làm mới','Refresh')}}</button>
   </div>
+  <div v-if="planOpen" class="plesk-drawer-backdrop" data-dialog="change-plan" @click.self="closePlanDialog">
+  <form class="plesk-drawer onboarding-step" @submit.prevent="planStep==='form'?reviewPlan():planStep==='confirm'?applyPlan():closePlanDialog()">
+   <nav class="plesk-crumb">{{t('Trang chủ','Home')}} &gt; {{t('Thuê bao','Subscriptions')}}</nav>
+   <h3>{{t('Thay đổi gói dịch vụ và các phần mở rộng liên quan đến thuê bao','Change service plan and related add-ons for subscriptions')}}</h3>
+   <template v-if="planStep==='form'">
+    <p>{{t('Thuê bao đã chọn','Selected subscriptions')}}: <strong>{{selectedRows.map(r=>r.displayName).join(', ')}}</strong></p>
+    <fieldset :disabled="planBusy"><legend>{{t('Gói dịch vụ','Service plan')}}</legend>
+     <p>{{t('Chọn gói khác để chuyển thuê bao sang gói đó. Chọn "Không có" để tách thuê bao khỏi gói và chuyển sang "Tùy biến".','Choose another plan to switch the subscriptions to it. "None" detaches them from plans and makes them Custom.')}}</p>
+     <label>{{t('Gói dịch vụ mới','New service plan')}} *<select v-model="planChoice" data-field="plan">
+      <option value="">{{t('không có thay đổi','no change')}}</option>
+      <option v-for="p in planList" :key="p.planId" :value="p.planId">{{p.displayName}} · {{p.planCode}}</option>
+      <option value="__none" disabled>{{t('Không có (chưa hỗ trợ)','None (not supported yet)')}}</option>
+     </select></label>
+     <small>{{t('"Không có"/Tùy biến chưa hỗ trợ: mỗi thuê bao luôn gắn với một gói để áp dụng hạn mức.','"None"/Custom is not supported: every subscription stays tied to a plan so quotas apply.')}}</small>
+    </fieldset>
+    <fieldset disabled><legend>{{t('Các gói mở rộng','Add-on plans')}}</legend>
+     <p>{{t('Thêm hoặc hủy gói mở rộng (ví dụ Presence Builder) chưa được hỗ trợ vì chưa có API.','Adding or cancelling add-on plans (e.g. Presence Builder) is not supported yet: there is no API.')}}</p>
+    </fieldset>
+   </template>
+   <template v-else>
+    <div v-if="newPlan" data-role="plan-limits"><h4>{{t('Giới hạn của gói mới','New plan limits')}}: {{newPlan.displayName}}</h4>
+     <p>{{t('Website','Websites')}}: {{newPlan.maxWebsites}} · {{t('Đĩa','Disk')}}: {{newPlan.diskQuotaMb}} MB · {{t('Băng thông','Bandwidth')}}: {{newPlan.bandwidthQuotaMbMonth}} MB/{{t('tháng','month')}} · {{t('CSDL/website','DB/site')}}: {{newPlan.maxDatabasesPerSite}} · {{t('Sao lưu/website','Backups/site')}}: {{newPlan.maxBackupSetsPerSite}}</p>
+     <p v-if="planStep==='confirm'">{{t('Hạn mức đĩa và băng thông áp dụng cho các thuê bao được đổi; hạn mức đĩa (FSRM) được đồng bộ lại ở lần báo cáo kế tiếp của máy chủ.','Disk and bandwidth quotas apply to changed subscriptions; the FSRM disk quota is re-synced at the next server report.')}}</p></div>
+    <div class="table-wrap"><table><thead><tr><th>{{t('Thuê bao','Subscription')}}</th><th>{{t('Gói','Plan')}}</th><th>{{t('Kết quả','Result')}}</th></tr></thead>
+     <tbody><tr v-for="r in planResults" :key="r.subscriptionId" :data-outcome="r.outcome">
+      <td>{{rowName(r.subscriptionId)}}</td><td>{{r.fromPlanCode||'—'}} → {{r.toPlanCode||'—'}}</td>
+      <td>{{outcomeText(r)}}<ul v-if="r.violations&&r.violations.length"><li v-for="v in r.violations" :key="v.resource">{{violationText(v)}}</li></ul></td></tr></tbody></table></div>
+   </template>
+   <p v-if="planError" role="alert">{{planError}}</p>
+   <p v-if="planBusy" role="status">{{t('Đang xử lý…','Working…')}}</p>
+   <p><small>* {{t('Các trường bắt buộc','Required fields')}}</small></p>
+   <div class="actions">
+    <button v-if="planStep==='form'" :disabled="planBusy||!planChoice">OK</button>
+    <button v-else-if="planStep==='confirm'" :disabled="planBusy||!applicable">{{t('Xác nhận đổi gói','Confirm plan change')}} ({{applicable}})</button>
+    <button type="button" class="language" :disabled="planBusy" @click="planStep==='confirm'?planStep='form':closePlanDialog()">{{planStep==='result'?t('Đóng','Close'):planStep==='confirm'?t('Quay lại','Back'):t('Hủy','Cancel')}}</button>
+   </div>
+  </form></div>
+  <div v-if="ownerOpen" class="plesk-drawer-backdrop" data-dialog="change-owner" @click.self="ownerOpen=false">
+  <form class="plesk-drawer onboarding-step" @submit.prevent>
+   <h3>{{t('Gán lại cho thuê bao được chọn','Reassign selected subscriptions')}}</h3>
+   <h4>{{t('Chủ sở hữu mới','New owner')}}</h4>
+   <input v-model="ownerSearch" type="search" :aria-label="t('Tìm chủ sở hữu','Search owners')" :placeholder="t('Tìm kiếm…','Search…')" :disabled="ownerBusy">
+   <label>{{t('Chủ sở hữu','Owner')}} *<select v-model="ownerChoice" :disabled="ownerBusy"><option value="">—</option>
+    <option v-for="o in ownerOptions" :key="o.tenantId" :value="o.tenantId">{{o.displayName}} · {{o.tenantId}}</option></select></label>
+   <h4>{{t('Thuê bao đã chọn','Selected subscriptions')}}</h4>
+   <p>{{t('Tổng cộng','Total')}} {{selectedRows.length}} {{t('mục','items')}}</p>
+   <div class="table-wrap"><table><thead><tr><th>{{t('Thuê bao','Subscription')}}</th><th>{{t('Chủ sở hữu hiện tại','Current owner')}}</th><th>{{t('Địa chỉ IP hiện tại','Current IP address')}}</th><th>{{t('Địa chỉ IP mới','New IP address')}}</th></tr></thead>
+    <tbody><tr v-for="r in selectedRows" :key="r.subscriptionId"><td>{{r.displayName}}</td><td>{{r.customerName||r.tenantId}}</td><td>—</td><td>—</td></tr></tbody></table></div>
+   <p data-role="owner-note">{{t('Chưa thể chỉ định lại: website, tập tin, CSDL, FTP và bản sao lưu của thuê bao đang gắn với khách hàng hiện tại (thư mục và quyền NTFS theo khách hàng), nên việc chuyển chủ cần một quy trình di chuyển riêng. Chưa có API an toàn.','Reassignment is not available yet: the websites, files, databases, FTP and backups are bound to the current customer (per-customer folders and NTFS permissions), so moving owner needs a dedicated migration flow. There is no safe API yet.')}}</p>
+   <p v-if="ownerError" role="alert">{{ownerError}}</p>
+   <div class="actions"><button type="button" disabled :title="t('Chưa hỗ trợ','Not supported yet')">{{t('Chỉ định lại','Reassign')}}</button>
+    <button type="button" class="language" @click="ownerOpen=false">{{t('Hủy','Cancel')}}</button></div>
+  </form></div>
   <div v-if="formOpen" class="plesk-drawer-backdrop" @click.self="!saving&&(formOpen=false)">
   <form class="plesk-drawer onboarding-step" @submit.prevent="create">
    <h3>{{t('Thêm thuê bao của bạn','Add your subscription')}}</h3>
@@ -287,12 +434,18 @@ template:`<section class="customer-page subscriptions-page">
    <button type="button" class="language" :disabled="listBusy||page===1" @click="move(-1)">{{t('Trước','Previous')}}</button>
    <button type="button" class="language" :disabled="listBusy||page>=pagination" @click="move(1)">{{t('Sau','Next')}}</button>
   </div>
-  <div v-if="dialog" class="onboarding-step">
-   <h3>{{dialog.status==='active'?t('Tạm ngưng thuê bao','Suspend subscription'):t('Kích hoạt thuê bao','Activate subscription')}} · {{dialog.displayName}}</h3>
-   <p>{{t('Thao tác có thể xếp hàng thay đổi trạng thái IIS cho các website thuộc thuê bao này.','This can queue IIS state changes for websites in this subscription.')}}</p>
+  <div v-if="dialog" class="onboarding-step" data-dialog="set-status" role="alertdialog">
+   <h3>{{dialog.next==='suspended'?t('Đình chỉ các thuê bao đã chọn','Suspend selected subscriptions'):t('Kích hoạt các thuê bao đã chọn','Activate selected subscriptions')}} ({{dialog.rows.length}})</h3>
+   <template v-if="!statusResults.length">
+    <p v-if="dialog.next==='suspended'">{{t('Đình chỉ sẽ dừng các website thuộc các thuê bao này (xếp hàng tác vụ IIS) và các tác vụ đang chờ sẽ chuyển sang cần xử lý. Khách hàng sẽ không truy cập được website cho tới khi kích hoạt lại.','Suspending stops the websites of these subscriptions (IIS jobs are queued) and queued jobs move to needs-attention. Visitors lose access until reactivated.')}}</p>
+    <p v-else>{{t('Kích hoạt có thể xếp hàng tác vụ IIS để khởi động lại website của các thuê bao này.','Activating can queue IIS jobs to start the websites of these subscriptions.')}}</p>
+    <ul><li v-for="r in dialog.rows" :key="r.subscriptionId">{{r.displayName}}</li></ul>
+   </template>
+   <div v-else class="table-wrap"><table><thead><tr><th>{{t('Thuê bao','Subscription')}}</th><th>{{t('Kết quả','Result')}}</th></tr></thead>
+    <tbody><tr v-for="r in statusResults" :key="r.subscriptionId" :data-outcome="r.outcome"><td>{{r.displayName}}</td><td>{{r.message}}</td></tr></tbody></table></div>
    <p v-if="statusError" role="alert">{{statusError}}</p>
-   <div class="actions"><button type="button" :disabled="saving" @click="changeStatus">{{t('Xác nhận','Confirm')}}</button>
-   <button type="button" class="language" :disabled="saving" @click="dialog=null">{{t('Hủy','Cancel')}}</button></div>
+   <div class="actions"><button v-if="!statusResults.length" type="button" :disabled="saving" @click="changeStatus">{{t('Xác nhận','Confirm')}}</button>
+   <button type="button" class="language" :disabled="saving" @click="closeStatusDialog">{{statusResults.length?t('Đóng','Close'):t('Hủy','Cancel')}}</button></div>
   </div>
   </template>
   <template v-else>
