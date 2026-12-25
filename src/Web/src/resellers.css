@@ -37,4 +37,8 @@
 .resellers-page .plesk-form label.check { display:flex; gap:8px; align-items:center; }
 .resellers-page .plesk-locked { opacity:.6; }
 .resellers-page .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+.resellers-page .plan-links, .resellers-page .muted { display:block; color:var(--muted); font-size:13px; }
+.resellers-page .plan-links { margin-top:4px; }
+.resellers-page .muted { display:inline; }
+.resellers-page button.danger { background:#c62828; border-color:#c62828; color:#fff; } .resellers-page button.danger:disabled { opacity:.55; cursor:not-allowed; }
 @media (max-width:860px) { .resellers-page .reseller-detail { grid-template-columns:1fr; } .resellers-page .plesk-search { margin-left:0; } }
