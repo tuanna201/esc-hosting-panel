@@ -73,6 +73,8 @@ UploadStaging? uploadStaging = null;
 var uploadSweepLock = new SemaphoreSlim(1, 1);
 MariaDbServerRuntimeStore? serverRuntimes = null;
 MariaDbAutomaticSslStore? automaticSsl = null;
+MariaDbSslUploadStore? sslUploads = null;
+SslUploadProtector? sslUploadProtector = null;
 MariaDbJobRecoveryStore? recovery = null;
 SessionTokenService? tokens = null;
 MariaDbSessionStore? sessions = null;
@@ -310,6 +312,18 @@ if (accountAuthentication)
     }
     serverRuntimes = new MariaDbServerRuntimeStore(db);
     automaticSsl = new MariaDbAutomaticSslStore(db);
+    // Customer certificate upload: OFF unless ESC_PANEL_SSL_UPLOAD=1 and a dedicated 32-byte key (base64) protects the transient bundle.
+    if (config["ESC_PANEL_SSL_UPLOAD"] == "1")
+    {
+        var uploadKeyConfig = PanelSecretSource.Read(config, "ESC_PANEL_SSL_UPLOAD_KEY");
+        byte[] uploadKey;
+        try { uploadKey = Convert.FromBase64String(uploadKeyConfig ?? ""); }
+        catch (FormatException) { throw new InvalidOperationException("Invalid ESC_PANEL_SSL_UPLOAD_KEY encoding."); }
+        if (uploadKey.Length != 32) throw new InvalidOperationException("ESC_PANEL_SSL_UPLOAD_KEY must decode to 32 bytes.");
+        sslUploadProtector = new SslUploadProtector(uploadKey, 1);
+        CryptographicOperations.ZeroMemory(uploadKey);
+        sslUploads = new MariaDbSslUploadStore(db, sslUploadProtector);
+    }
     if (config["ESC_PANEL_SSL_RENEWAL_SCHEDULER"] == "1")
     {
         builder.Services.AddSingleton(automaticSsl);
@@ -418,6 +432,7 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 if (totpProtector is not null) app.Lifetime.ApplicationStopped.Register(totpProtector.Dispose);
 if (transferProtector is not null) app.Lifetime.ApplicationStopped.Register(transferProtector.Dispose);
+if (sslUploadProtector is not null) app.Lifetime.ApplicationStopped.Register(sslUploadProtector.Dispose);
 if (databaseProtector is not null) app.Lifetime.ApplicationStopped.Register(databaseProtector.Dispose);
 if (memberWebhookKey is { } memberKeyToClear) app.Lifetime.ApplicationStopped.Register(() => CryptographicOperations.ZeroMemory(memberKeyToClear));
 if (agentMtls) _ = app.Services.GetRequiredService<LabCertificates>();
@@ -1415,6 +1430,68 @@ if (accountAuthentication)
             return result.Result switch
             {
                 AccountStateResult.Success => (IResult)Results.Ok(new { enabled = request.Enabled, orderId = result.OrderId }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    // Customer certificate upload. Everything is refused (501) unless ESC_PANEL_SSL_UPLOAD=1. The private key is validated, re-sealed with a random
+    // password, stored encrypted for at most an hour, and deleted when the Agent claims it. Nothing from the body is ever logged or audited.
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl-upload", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        return Results.Ok(new { available = sslUploads is not null, maxBytes = CertificateUploadValidator.MaxPfxBytes });
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl-upload", async (string tenantId, Guid siteId, SslUploadRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        if (sslUploads is null) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        if (context.Request.ContentLength is null or > 262144) return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+        try
+        {
+            var target = await sslUploads.GetTargetAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            if (target is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            byte[]? pfx = null;
+            if (!string.IsNullOrEmpty(request.PfxBase64))
+            {
+                if (request.PfxBase64.Length > CertificateUploadValidator.MaxPfxBytes * 4 / 3 + 8) return Results.BadRequest(new { error = "too-large" });
+                try { pfx = Convert.FromBase64String(request.PfxBase64); }
+                catch (FormatException) { return Results.BadRequest(new { error = "invalid-format" }); }
+            }
+            var checkedBundle = CertificateUploadValidator.Validate(pfx, request.PfxPassword, request.CertificatePem, request.PrivateKeyPem, request.ChainPem, target.Hostname, DateTime.UtcNow);
+            if (!checkedBundle.Ok)
+            {
+                await LogDecision(session.AccountId.ToString("D"), "ssl.upload.validate", "denied:" + checkedBundle.Error, token, siteId.ToString("D"));
+                return Results.BadRequest(new { error = checkedBundle.Error });
+            }
+            var queued = await sslUploads.QueueAsync(session.AccountId, session.SessionId, tenantId, siteId, target.Hostname, checkedBundle.Pfx!, checkedBundle.PfxPassword!, token);
+            return queued.Result switch
+            {
+                AccountStateResult.Success => Results.Json(new { orderId = queued.OrderId, hostname = target.Hostname, sha256 = checkedBundle.Sha256, notAfterUtc = checkedBundle.NotAfterUtc }, statusCode: StatusCodes.Status202Accepted),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapDelete("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl-upload", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (sslUploads is null) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            return await sslUploads.CancelAsync(session.AccountId, session.SessionId, tenantId, siteId, token) switch
+            {
+                AccountStateResult.Success => Results.NoContent(),
                 AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
                 AccountStateResult.NotFound => Results.NotFound(),
                 _ => Results.Conflict()
@@ -2725,9 +2802,18 @@ if (agentMtls)
         }
         return Results.Ok(lease with { AcmeDirectory = acmeDirectory });
     });
+    app.MapPost("/agent/v1/ssl-uploads/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (sslUploads is null) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var lease = await sslUploads.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
     app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/complete", async (Guid orderId, AgentSslComplete request, HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY" && sslUploads is null) return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         if (request.LeaseToken == Guid.Empty || string.IsNullOrWhiteSpace(request.CertificateSha256) || request.NotAfterUtc.Kind != DateTimeKind.Utc)
@@ -2737,7 +2823,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/fail", async (Guid orderId, AgentSslFailure request, HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY" && sslUploads is null) return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         return await automaticSsl!.FailAuthenticatedAsync(identity, orderId, request.LeaseToken, request.ErrorCode ?? "acme-failed", token)
@@ -3274,6 +3360,7 @@ public record AgentTransferCredential(Guid OperationId, Guid LeaseToken, string?
 public record UploadStartRequest(string? RelativePath, long SizeBytes);
 public record AgentLeaseRenewal(Guid LeaseToken);
 public record AgentFileCompletion(Guid LeaseToken, bool Success, string? ResultBase64, string? ErrorCode);
+public record SslUploadRequest(string? PfxBase64, string? PfxPassword, string? CertificatePem, string? PrivateKeyPem, string? ChainPem);
 public record AgentSslComplete(Guid LeaseToken, string? CertificateSha256, DateTime NotAfterUtc);
 public record AgentSslFailure(Guid LeaseToken, string? ErrorCode);
 public record AgentCompletion(Guid LeaseToken, bool VerifiedSuccess);

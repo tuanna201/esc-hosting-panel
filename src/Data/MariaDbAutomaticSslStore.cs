@@ -102,10 +102,17 @@ FOR UPDATE";
         {
             await using var existing = conn.CreateCommand();
             existing.Transaction = tx;
-            existing.CommandText = "SELECT order_id FROM website_ssl_orders WHERE (hostname=@host OR site_id=@site) AND state IN ('queued','validating','finalizing','installing','needsAttention') ORDER BY (state='needsAttention') DESC LIMIT 1 FOR UPDATE";
+            existing.CommandText = "SELECT order_id,provider FROM website_ssl_orders WHERE (hostname=@host OR site_id=@site) AND state IN ('queued','validating','finalizing','installing','needsAttention') ORDER BY (state='needsAttention') DESC LIMIT 1 FOR UPDATE";
             existing.Parameters.AddWithValue("@host", hostname.ToLowerInvariant());
             existing.Parameters.AddWithValue("@site", siteId.ToString("D"));
-            var value = await existing.ExecuteScalarAsync(token) as string;
+            string? value = null;
+            await using (var found = await existing.ExecuteReaderAsync(token))
+                if (await found.ReadAsync(token))
+                {
+                    value = found.GetString(0);
+                    // A pending customer certificate upload must finish (or expire) before automatic issuance can take over the hostname.
+                    if (found.GetString(1) == "upload") return (AccountStateResult.Conflict, null);
+                }
             if (value is not null) orderId = Guid.Parse(value);
             else
             {
@@ -143,7 +150,7 @@ FOR UPDATE";
         await using (var select = conn.CreateCommand())
         {
             select.Transaction = tx;
-            select.CommandText = "SELECT order_id,site_id,hostname,provider FROM website_ssl_orders WHERE state='queued' AND (lease_until_utc IS NULL OR lease_until_utc<=UTC_TIMESTAMP(6)) ORDER BY created_utc,order_id LIMIT 1 FOR UPDATE SKIP LOCKED";
+            select.CommandText = "SELECT order_id,site_id,hostname,provider FROM website_ssl_orders WHERE state='queued' AND provider='acme-http01' AND (lease_until_utc IS NULL OR lease_until_utc<=UTC_TIMESTAMP(6)) ORDER BY created_utc,order_id LIMIT 1 FOR UPDATE SKIP LOCKED";
             await using var reader = await select.ExecuteReaderAsync(token);
             if (!await reader.ReadAsync(token)) return null;
             orderId = Guid.Parse(reader.GetString(0));
@@ -189,7 +196,7 @@ JOIN website_hosting_settings s ON s.site_id=w.site_id
 JOIN tenant_servers t ON t.tenant_id=w.tenant_id AND t.server_id=w.server_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
 LEFT JOIN hosting_service_plans plan ON plan.plan_id=sub.plan_id
-WHERE o.state='queued'
+WHERE o.state='queued' AND o.provider='acme-http01'
 AND (w.subscription_id IS NULL OR (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND plan.enabled=1 AND plan.allow_ssl=1 AND sub.server_id=w.server_id)) AND (o.lease_until_utc IS NULL OR o.lease_until_utc<=UTC_TIMESTAMP(6))
 ORDER BY o.created_utc,o.order_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
@@ -365,7 +372,7 @@ FOR UPDATE";
         return count;
     }
 
-    private static async Task<bool> SiteExistsAsync(MySqlConnection conn, MySqlTransaction tx, string tenantId, Guid siteId, CancellationToken token)
+    internal static async Task<bool> SiteExistsAsync(MySqlConnection conn, MySqlTransaction tx, string tenantId, Guid siteId, CancellationToken token)
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -375,9 +382,9 @@ FOR UPDATE";
         return await cmd.ExecuteScalarAsync(token) is not null;
     }
 
-    private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+    internal static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 
-    private static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, Guid sessionId, string tenantId, CancellationToken token)
+    internal static async Task<bool> AuthorizeAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, Guid sessionId, string tenantId, CancellationToken token)
     {
         await using var account = conn.CreateCommand();
         account.Transaction = tx;

@@ -6,10 +6,13 @@ namespace Esc.Panel.Agent;
 
 internal static class IisSslBindingAction
 {
-    internal static (string Sha256, DateTime NotAfterUtc) Install(Guid siteId, string hostname, byte[] pfx, string pfxPassword)
+    // uploaded=true is the customer-certificate path: it has its own gate (ESC_AGENT_SSL_UPLOAD=1) and matches the hostname against the
+    // certificate's SAN names (wildcards included) instead of the single CN an ACME order produces.
+    internal static (string Sha256, DateTime NotAfterUtc) Install(Guid siteId, string hostname, byte[] pfx, string pfxPassword, bool uploaded = false)
     {
-        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") != "DISPOSABLE_VM_ONLY")
-            throw new InvalidOperationException("ACME staging gate is disabled.");
+        if (uploaded ? Environment.GetEnvironmentVariable("ESC_AGENT_SSL_UPLOAD") != "1"
+                     : Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") != "DISPOSABLE_VM_ONLY")
+            throw new InvalidOperationException(uploaded ? "Certificate upload gate is disabled." : "ACME staging gate is disabled.");
         if (siteId == Guid.Empty || string.IsNullOrWhiteSpace(hostname) || pfx is not { Length: > 0 and <= 131072 })
             throw new ArgumentException("Invalid certificate installation request.");
 
@@ -17,7 +20,8 @@ internal static class IisSslBindingAction
             pfx, pfxPassword,
             X509KeyStorageFlags.EphemeralKeySet);
         if (!certificate.HasPrivateKey || certificate.NotAfter.ToUniversalTime() <= DateTime.UtcNow.AddDays(1) ||
-            !string.Equals(certificate.GetNameInfo(X509NameType.DnsName, false), hostname, StringComparison.OrdinalIgnoreCase))
+            !(uploaded ? Esc.Panel.Core.CertificateUploadValidator.NameMatches(certificate, hostname)
+                       : string.Equals(certificate.GetNameInfo(X509NameType.DnsName, false), hostname, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("Issued certificate does not match the requested hostname.");
 
         var sha256 = Convert.ToHexString(SHA256.HashData(certificate.RawData));

@@ -38,3 +38,18 @@ Not tested: the IIS rewrite rule on a real Windows Server (the code compiles for
 * Admins see the notices in the Alert Center page ("SSL certificates about to expire") and can acknowledge them. A renewal (newer issued certificate) retires the old certificate's notices. Existing server-level alerts (`ssl-expiry-record`) are unchanged.
 * Customers see a warning in the website SSL tool using the same thresholds, computed from the orders they can already read.
 * No email: notices are in-panel only. Migration `058_ssl_expiry_notices.sql`.
+* No email: notices are in-panel only. Migration `057_ssl_expiry_notices.sql` (renumber at merge: PR 60 also uses 057).
+
+## Customer certificate upload (default OFF)
+
+A customer can install a certificate they bought elsewhere (PFX, or PEM certificate + unencrypted key + optional CA bundle).
+
+**Switches.** Panel: `ESC_PANEL_SSL_UPLOAD=1` and `ESC_PANEL_SSL_UPLOAD_KEY` (base64 of 32 random bytes, different from every other key). Without both the API answers 501 and the panel starts normally; with the flag but a bad key the panel refuses to start. Agent: `ESC_AGENT_SSL_UPLOAD=1` on an execution-enabled Agent (production or lab). Both sides are needed; a mismatch just leaves the order queued until it expires.
+
+**Validation (in the API, before anything is stored).** Size limits (PFX 64 KB, each PEM field 32 KB, password 256 chars, request body 256 KB); the private key must match the certificate (sign/verify probe); the leaf must be a server certificate (not a CA, `serverAuth` or no EKU); RSA at least 2048 bits or ECDSA at least 256 bits, no MD5/SHA-1 signatures; not before/after dates (at least one day must remain); the website's primary hostname must be in the SAN list (one `*.` label wildcard allowed, CN ignored when SAN exists); the chain must build to a trusted root using the intermediates supplied (revocation is not checked: the panel makes no outbound calls). Errors are short codes (`key-mismatch`, `domain-mismatch`, `chain-untrusted`, ...) and never echo the upload.
+
+**Handling of the key.** The validated bundle is re-exported as a PFX with a new random password, so the customer's file and password are dropped immediately. That PFX and its password are sealed with AES-256-GCM (order id as associated data) into `ssl_upload_secrets`, kept at most one hour, and deleted when the Agent claims the order, when the request is cancelled, or when it expires. The body is never logged; audit records hold only the site id, order id and error code. The Agent decrypts nothing from disk: it receives the PFX over its pinned mTLS channel, installs it via the same SNI-binding action as ACME (store add, binding switch, verify, rollback on failure), and zeroes the bytes.
+
+**Flow.** `POST /api/v1/tenants/{t}/websites/{s}/ssl-upload` queues an order with provider `upload` (409 if automatic SSL is on, another order is active, or the hostname changed). The Agent claims it at `/agent/v1/ssl-uploads/claim` and reports through the existing `ssl-orders/{id}/complete|fail` endpoints, so the order list, expiry overview and notices treat it like any certificate. `DELETE` cancels a pending request. ACME claims ignore `upload` orders and automatic SSL cannot be switched on while one is pending.
+
+**Not tested here.** No real PFX has been installed into IIS; the Agent path compiles and the Windows store/binding code is the same as for ACME, which is also lab-only. Test on a disposable Windows lab with `ESC_AGENT_SSL_UPLOAD=1` before enabling anywhere real. Uploaded certificates are not renewed automatically: expiry notices (30/14/7/1 days) are the reminder.

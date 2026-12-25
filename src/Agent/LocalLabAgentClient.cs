@@ -784,6 +784,49 @@ public sealed partial class LocalLabAgentClient : IDisposable
         }
     }
 
+    private sealed record LabSslUploadLease(Guid OrderId, Guid LeaseToken, Guid SiteId, string Hostname, string PfxBase64, string PfxPassword, DateTime ExpiresUtc);
+
+    // Customer-uploaded certificate: claim (the panel deletes its sealed copy on claim), install through the SNI binding action, report.
+    // Gated by ESC_AGENT_SSL_UPLOAD=1 in the loop and again inside Install. The PFX bytes and password are never logged or written to disk here.
+    internal async Task<LabAgentResult> RunSslUploadOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var response = await http.PostAsync("/agent/v1/ssl-uploads/claim", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NoContent || response.StatusCode == HttpStatusCode.NotFound) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabSslUploadLease>(cancellationToken) ?? throw new InvalidOperationException("Missing upload order.");
+        byte[]? pfx = null;
+        try
+        {
+            if (lease.OrderId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.SiteId == Guid.Empty ||
+                SiteValidator.Validate(new SiteRequest("ssl", lease.Hostname, 80)).Count != 0 ||
+                lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddMinutes(1))
+            {
+                await ReportSslFailureAsync(lease.OrderId, lease.LeaseToken, "invalid-upload-lease", cancellationToken);
+                return LabAgentResult.NeedsAttention;
+            }
+            pfx = Convert.FromBase64String(lease.PfxBase64);
+            var installed = IisSslBindingAction.Install(lease.SiteId, lease.Hostname, pfx, lease.PfxPassword, uploaded: true);
+            using var report = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{lease.OrderId:D}/complete",
+                new { leaseToken = lease.LeaseToken, certificateSha256 = installed.Sha256, notAfterUtc = installed.NotAfterUtc }, cancellationToken);
+            report.EnsureSuccessStatusCode();
+            return LabAgentResult.Succeeded;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            try { await ReportSslFailureAsync(lease.OrderId, lease.LeaseToken, "upload-install-failed", CancellationToken.None); } catch { }
+            return LabAgentResult.NeedsAttention;
+        }
+        finally { if (pfx is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(pfx); }
+    }
+
+    private async Task ReportSslFailureAsync(Guid orderId, Guid leaseToken, string code, CancellationToken cancellationToken)
+    {
+        using var fail = await http.PostAsJsonAsync($"/agent/v1/ssl-orders/{orderId:D}/fail", new { leaseToken, errorCode = code }, cancellationToken);
+        fail.EnsureSuccessStatusCode();
+    }
+
     private sealed record LabServiceCommandLease(Guid CommandId,Guid LeaseToken,string Service,string Action,DateTime ExpiresUtc);
     private sealed record LabGithubDeployLease(Guid JobId,Guid LeaseToken,Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string RepoOwner,string RepoName,string BranchName,string? RequestedCommit,string DocumentRoot,DateTime ExpiresUtc);
     private sealed record LabUsageSite(Guid SiteId,Guid? SubscriptionId,int StorageLayoutVersion,string DocumentRoot);
