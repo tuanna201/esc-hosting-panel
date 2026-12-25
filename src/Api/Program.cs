@@ -77,7 +77,10 @@ MariaDbTrustedDeviceStore? devices = null;
 var sessionPolicy = SessionPolicy.FromConfiguration(name => builder.Configuration[name]);
 MariaDbTotpStore? totp = null;
 MariaDbImpersonationStore? impersonation = null;
-var loginAsPolicy = LoginAsPolicy.FromConfiguration(name => builder.Configuration[name]);
+var mfaPolicy = MfaPolicy.FromConfiguration(name => builder.Configuration[name]);
+var mfaDisabled = mfaPolicy.Disabled;
+// Log in as customer needs a fresh authenticator code, so it stays off while MFA is switched off.
+var loginAsPolicy = mfaPolicy.Apply(LoginAsPolicy.FromConfiguration(name => builder.Configuration[name]));
 TotpSecretProtector? totpProtector = null;
 TransferSecretProtector? transferProtector = null;
 MariaDbTransferSecretStore? transferSecrets = null;
@@ -397,6 +400,8 @@ if (agentMtls)
     });
 }
 var app = builder.Build();
+if (mfaDisabled && accountAuthentication)
+    app.Logger.LogCritical("SECURITY WARNING: {Setting}=1. Two-factor authentication is switched OFF; every account, administrators included, signs in with the password alone and log in as customer is disabled. Remove the setting to restore MFA (stored authenticator secrets are untouched).", MfaPolicy.Setting);
 // The public IIS deployment serves the compiled Panel SPA from wwwroot.  API
 // routes remain explicit below; this only handles static assets and client-side
 // navigation after a successful production sign-in deployment.
@@ -426,7 +431,7 @@ app.Use(async (context, next) =>
             context.Request.Host.Host, context.Request.Host.Port, context.Request.Method, context.Request.Path.Value))
         {
             context.Response.Headers.CacheControl = "no-store";
-            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin, deviceTrustDays = (int)sessionPolicy.DeviceTrust.TotalDays }, context.RequestAborted);
+            await context.Response.WriteAsJsonAsync(new { status = "ok", signInOnly = !productionAdmin, mfaDisabled, deviceTrustDays = (int)sessionPolicy.DeviceTrust.TotalDays }, context.RequestAborted);
             return;
         }
         // Include early denials and responses from endpoints without a cache policy.
@@ -547,7 +552,7 @@ app.Use(async (context,next) =>
 app.UseDefaultFiles();
 app.UseStaticFiles();
 var labFirewallEnabled = agentMtls && config["ESC_PANEL_LAB_FIREWALL"] == "DISPOSABLE_VM_ONLY";
-app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "1.1.0", provisioning = false, websiteFirewall = labFirewallEnabled, signInOnly = productionSignIn && !productionAdmin, mfaRequired = productionSignIn }));
+app.MapGet("/api/v1/health", () => Results.Ok(new { status = "ok", version = "1.1.0", provisioning = false, websiteFirewall = labFirewallEnabled, signInOnly = productionSignIn && !productionAdmin, mfaRequired = productionSignIn && !mfaDisabled, mfaDisabled }));
 app.MapGet("/api/v1/metrics/services", () => Results.Ok(WindowsServiceStatus.Collect()));
 app.MapGet("/api/v1/metrics/host", async (CancellationToken token) => Results.Ok(await HostMetrics.CollectAsync(token)));
 app.MapPost("/api/v1/validate/site", (SiteRequest request, HttpContext context, ILogger<Program> log) =>
@@ -587,13 +592,19 @@ if (accountAuthentication)
         var issued = tokens!.IssueSession(account.Id, sessionPolicy.MaxLifetime, sessionPolicy.Idle);
         var trustedHost = productionSignIn && context.Request.IsHttps;
         long? counter = null;
-        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode, requireMfa: productionSignIn,
+        if (!await totp!.CreateLoginSessionAsync(account.Id, issued, request.TotpCode, token, request.RecoveryCode, requireMfa: productionSignIn && !mfaDisabled, skipMfa: mfaDisabled,
             login: account, verified: (step, _) => counter = step))
         {
             await LogDecision(account.Id.ToString("D"), "auth.login", "denied", token);
             return Results.Unauthorized();
         }
         await LogDecision(account.Id.ToString("D"), "auth.login", "success", token);
+        if (mfaDisabled && (await principals!.LoadAsync(account.Id, token))?.Role == PanelRole.Admin)
+        {
+            // Loud trail for the temporary switch: one security event and one warning per password-only administrator sign-in.
+            await LogDecision(account.Id.ToString("D"), "auth.login.mfa_bypassed", "success", token);
+            app.Logger.LogWarning("SECURITY: administrator {AccountId} signed in with the password only because {Setting}=1.", account.Id, MfaPolicy.Setting);
+        }
         // Only a full password + authenticator-code login (not a recovery code) can start the MFA window of a trusted device.
         DateTimeOffset? deviceUntil = null;
         if (trustedHost && request.RememberBrowser && counter.HasValue && SameOrigin(context))
@@ -721,6 +732,7 @@ if (accountAuthentication)
             context.Response.Headers.CacheControl = "no-store";
             var session = await ActiveSession(context, token);
             if (session is null) return Results.Unauthorized();
+            if (mfaDisabled) return Results.Json(new { code = "mfa_disabled" }, statusCode: StatusCodes.Status409Conflict);
             if (!await loginLimiter!.TryReserveAsync(request.Username, token))
         {
             await LogDecision("anonymous", "auth.attempt.limit", "denied", token);
@@ -738,6 +750,7 @@ if (accountAuthentication)
             context.Response.Headers.CacheControl = "no-store";
             var session = await ActiveSession(context, token);
             if (session is null) return Results.Unauthorized();
+            if (mfaDisabled) return Results.Json(new { code = "mfa_disabled" }, statusCode: StatusCodes.Status409Conflict);
             if (!await loginLimiter!.TryReserveAsync(request.Username, token))
         {
             await LogDecision("anonymous", "auth.attempt.limit", "denied", token);
@@ -2436,7 +2449,7 @@ if (accountAuthentication)
         var id = (await ActiveSession(context, token))?.AccountId;
         if (id is null) return Results.Unauthorized();
         var principal = await principals!.LoadAsync(id.Value, token);
-        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds, signInOnly = productionSignIn && !productionAdmin });
+        return principal is null ? Results.Unauthorized() : Results.Ok(new { id = principal.SubjectId, role = principal.Role.ToString(), tenants = principal.TenantIds, signInOnly = productionSignIn && !productionAdmin, mfaDisabled });
     });
 }
 if (agentMtls)

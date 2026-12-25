@@ -69,7 +69,10 @@ async function run() {
     await row.getByRole('img', { name: 'Hoạt động' }).waitFor();
     await page.reload();
     // A fresh admin session must read the same MariaDB records.
-    if (await page.locator('input[autocomplete=current-password]').count()) {
+    // A reload now keeps the session, so wait until the panel either shows the signed-in menu or the sign-in form.
+    await page.locator('nav').getByRole('button', { name: 'Khách hàng', exact: true })
+      .or(page.locator('input[autocomplete=current-password]:visible')).first().waitFor();
+    if (await page.locator('input[autocomplete=current-password]:visible').count()) {
       await page.locator('input[autocomplete=username]').fill(admin);
       await page.locator('input[autocomplete=current-password]').fill(password);
       await page.locator('.account-panel form button:not([type])').click();
