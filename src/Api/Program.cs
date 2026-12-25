@@ -82,6 +82,7 @@ MariaDbWebsiteDatabaseStore? websiteDatabases = null;
 MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
+MariaDbSubscriptionRemovalStore? subscriptionRemovals = null;
 MariaDbWebsiteUsageStore? websiteUsage = null;
 MariaDbMemberIntegrationStore? memberIntegration = null;
 MariaDbPartnerApiStore? partnerApi = null;
@@ -258,6 +259,12 @@ if (accountAuthentication)
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
     servicePlans = new MariaDbServicePlanStore(db);
+    subscriptionRemovals = new MariaDbSubscriptionRemovalStore(db);
+    if (config["ESC_PANEL_SUBSCRIPTION_REMOVAL"] != "0")
+    {
+        builder.Services.AddSingleton(subscriptionRemovals);
+        builder.Services.AddHostedService<SubscriptionRemovalService>();
+    }
     websiteUsage = new MariaDbWebsiteUsageStore(db);
     memberIntegration = new MariaDbMemberIntegrationStore(db);
     partnerApi = new MariaDbPartnerApiStore(db);
@@ -1636,6 +1643,19 @@ if (accountAuthentication)
         try{return ServerStateResponse(await servicePlans!.SetSubscriptionStatusAsync(session.AccountId,session.SessionId,subscriptionId,request.Status,token));}
         catch(ArgumentException){return Results.BadRequest();}
     });
+    app.MapPost("/api/v1/admin/subscriptions/remove", async (SubscriptionRemoveRequest request, HttpContext context, IConfiguration cfg, CancellationToken token) =>
+    {
+        var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
+        if(request.SubscriptionIds is null||request.Confirm!=true)return Results.BadRequest();
+        try
+        {
+            context.Response.Headers.CacheControl="no-store";
+            var grace=TimeSpan.FromMinutes(Math.Clamp(int.TryParse(cfg["ESC_PANEL_REMOVAL_GRACE_MINUTES"],out var g)?g:0,0,10080));
+            var results=await subscriptionRemovals!.RequestRemovalAsync(session.AccountId,session.SessionId,request.SubscriptionIds,grace,token);
+            return results is null?Results.StatusCode(StatusCodes.Status403Forbidden):Results.Ok(new{results});
+        }
+        catch(ArgumentException){return Results.BadRequest();}
+    });
     app.MapPost("/api/v1/admin/subscriptions/change-plan", async (SubscriptionPlanChangeRequest request, HttpContext context, CancellationToken token) =>
     {
         var session=await ActiveSession(context,token);if(session is null)return Results.Unauthorized();
@@ -2598,6 +2618,7 @@ public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,boo
 }
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
+public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
 public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);

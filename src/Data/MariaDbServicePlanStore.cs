@@ -10,11 +10,11 @@ public sealed record ServicePlanSummary(
 public sealed record SubscriptionSummary(
     Guid SubscriptionId,string TenantId,Guid PlanId,string PlanCode,string PlanName,string DisplayName,string Status,
     string? ExternalSource,string? ExternalServiceId,DateTime StartsUtc,DateTime? EndsUtc,int WebsiteCount,
-    string QuotaState="normal",string? ServerId=null);
+    string QuotaState="normal",string? ServerId=null,string? RemovalState=null);
 
 public sealed record AdminSubscriptionRow(Guid SubscriptionId, string TenantId, string CustomerName,
     string DisplayName, string PlanCode, string PlanName, string Status, string QuotaState,
-    DateTime CreatedUtc, DateTime? EndsUtc, string? ServerId);
+    DateTime CreatedUtc, DateTime? EndsUtc, string? ServerId, string? RemovalState = null);
 public sealed record AdminSubscriptionPage(IReadOnlyList<AdminSubscriptionRow> Items, long Total);
 
 public sealed record SubscriptionUsageSummary(
@@ -86,7 +86,7 @@ public sealed class MariaDbServicePlanStore(string connectionString)
             FROM hosting_subscriptions s
             JOIN panel_tenants t ON t.tenant_id=s.tenant_id
             JOIN hosting_service_plans p ON p.plan_id=s.plan_id
-            WHERE (@search='' OR LOCATE(LOWER(@search),LOWER(s.display_name))>0
+            WHERE s.removed_utc IS NULL AND (@search='' OR LOCATE(LOWER(@search),LOWER(s.display_name))>0
                 OR LOCATE(LOWER(@search),LOWER(t.display_name))>0
                 OR LOCATE(LOWER(@search),LOWER(CONVERT(t.tenant_id USING utf8mb4)))>0
                 OR LOCATE(LOWER(@search),LOWER(p.display_name))>0
@@ -105,16 +105,17 @@ public sealed class MariaDbServicePlanStore(string connectionString)
         cmd.Parameters.AddWithValue("@offset", offset);
         cmd.CommandText = """
             SELECT s.subscription_id,s.tenant_id,t.display_name,s.display_name,p.plan_code,p.display_name,
-                   s.quota_state,s.created_utc,s.ends_utc,s.server_id,
+                   s.quota_state,s.created_utc,s.ends_utc,s.server_id,s.removal_state,
             """ + " " + effectiveStatus + " " + filter + " ORDER BY s.created_utc DESC,s.subscription_id LIMIT @size OFFSET @offset";
         var rows = new List<AdminSubscriptionRow>();
         await using (var reader = await cmd.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
                 rows.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-                    reader.GetString(4), reader.GetString(5), reader.GetString(10), reader.GetString(6),
+                    reader.GetString(4), reader.GetString(5), reader.GetString(11), reader.GetString(6),
                     DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
                     reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
-                    reader.IsDBNull(9) ? null : reader.GetString(9)));
+                    reader.IsDBNull(9) ? null : reader.GetString(9),
+                    reader.IsDBNull(10) ? null : reader.GetString(10)));
         await tx.CommitAsync(token);
         return new(rows, total);
     }
@@ -125,10 +126,10 @@ public sealed class MariaDbServicePlanStore(string connectionString)
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         if(!await AuthorizeTenantAsync(conn,tx,accountId,sessionId,tenantId,token))return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"SELECT s.subscription_id,s.tenant_id,s.plan_id,p.plan_code,p.display_name,s.display_name,s.status,s.external_source,s.external_service_id,s.starts_utc,s.ends_utc,
-(SELECT COUNT(*) FROM hosting_websites w WHERE w.subscription_id=s.subscription_id),s.quota_state,s.server_id
+(SELECT COUNT(*) FROM hosting_websites w WHERE w.subscription_id=s.subscription_id),s.quota_state,s.server_id,s.removal_state
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
-WHERE s.tenant_id=@tenant ORDER BY s.created_utc DESC";cmd.Parameters.AddWithValue("@tenant",tenantId);
-        var result=new List<SubscriptionSummary>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),Guid.Parse(r.GetString(2)),r.GetString(3),r.GetString(4),r.GetString(5),r.GetString(6),r.IsDBNull(7)?null:r.GetString(7),r.IsDBNull(8)?null:r.GetString(8),DateTime.SpecifyKind(r.GetDateTime(9),DateTimeKind.Utc),r.IsDBNull(10)?null:DateTime.SpecifyKind(r.GetDateTime(10),DateTimeKind.Utc),Convert.ToInt32(r.GetValue(11)),r.GetString(12),r.IsDBNull(13)?null:r.GetString(13)));
+WHERE s.tenant_id=@tenant AND s.removed_utc IS NULL ORDER BY s.created_utc DESC";cmd.Parameters.AddWithValue("@tenant",tenantId);
+        var result=new List<SubscriptionSummary>();await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))result.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),Guid.Parse(r.GetString(2)),r.GetString(3),r.GetString(4),r.GetString(5),r.GetString(6),r.IsDBNull(7)?null:r.GetString(7),r.IsDBNull(8)?null:r.GetString(8),DateTime.SpecifyKind(r.GetDateTime(9),DateTimeKind.Utc),r.IsDBNull(10)?null:DateTime.SpecifyKind(r.GetDateTime(10),DateTimeKind.Utc),Convert.ToInt32(r.GetValue(11)),r.GetString(12),r.IsDBNull(13)?null:r.GetString(13),r.IsDBNull(14)?null:r.GetString(14)));
         await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
@@ -157,13 +158,14 @@ VALUES(@id,@tenant,@plan,@name,'active',@source,@service,UTC_TIMESTAMP(6),@ends,
         {
             select.Transaction=tx;
             select.CommandText=@"SELECT s.status,
-CASE WHEN p.enabled=1 AND s.quota_state='normal' AND s.starts_utc<=UTC_TIMESTAMP(6) AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END
+CASE WHEN p.enabled=1 AND s.quota_state='normal' AND s.starts_utc<=UTC_TIMESTAMP(6) AND (s.ends_utc IS NULL OR s.ends_utc>UTC_TIMESTAMP(6)) THEN 1 ELSE 0 END,s.removal_state
 FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id
 WHERE s.subscription_id=@id FOR UPDATE";
             select.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
             await using var r=await select.ExecuteReaderAsync(token);
             if(!await r.ReadAsync(token))return AccountStateResult.NotFound;
             current=r.GetString(0);
+            if(!r.IsDBNull(2))return AccountStateResult.Conflict; // being removed
             if(status=="active"&&!r.GetBoolean(1))return AccountStateResult.Conflict;
         }
         if(current=="cancelled"&&status!="cancelled")return AccountStateResult.Conflict;
@@ -280,11 +282,11 @@ VALUES(@id,@site,@actor,@kind,'subscription','queued',@key,UTC_TIMESTAMP(6))";
         string fromCode,status;Guid current;
         await using(var sub=conn.CreateCommand())
         {
-            sub.Transaction=tx;sub.CommandText="SELECT s.plan_id,p.plan_code,s.status FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id WHERE s.subscription_id=@id FOR UPDATE";
+            sub.Transaction=tx;sub.CommandText="SELECT s.plan_id,p.plan_code,s.status,s.removal_state FROM hosting_subscriptions s JOIN hosting_service_plans p ON p.plan_id=s.plan_id WHERE s.subscription_id=@id FOR UPDATE";
             sub.Parameters.AddWithValue("@id",subscriptionId.ToString("D"));
             await using var r=await sub.ExecuteReaderAsync(token);
             if(!await r.ReadAsync(token))return Fail("notFound");
-            current=Guid.Parse(r.GetString(0));fromCode=r.GetString(1);status=r.GetString(2);
+            current=Guid.Parse(r.GetString(0));fromCode=r.GetString(1);status=r.GetString(2);if(!r.IsDBNull(3))status="cancelled";
         }
         if(status=="cancelled")return Fail("conflict",fromCode,toCode);
         if(current==planId)return Fail("unchanged",fromCode,toCode);
