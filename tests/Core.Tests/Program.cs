@@ -293,4 +293,15 @@ else Console.WriteLine("PASS public panel sign-in route boundary");
     if (!transferVerified) { failed++; Console.Error.WriteLine("FAIL transferVerified stream copy"); } else Console.WriteLine("PASS verified stream copy rejects oversize, short and corrupted transfers");
 }
 
+{
+    var ok=ContactProfile.Normalize(new(" Tuấn ","  a@esc.vn ","  ESC  ","+84 (24) 3999-0000","1 Hue\r\nHN","Ha Noi",null,"10000","vn","note","admin"));
+    if(ok.ContactName!="Tuấn"||ok.Email!="a@esc.vn"||ok.Country!="VN"||ok.Address!="1 Hue\nHN"||ok.StateProvince is not null)throw new Exception("Contact profile not normalized.");
+    foreach(var bad in new[]{"","a@b","a b@c.vn","a@@c.vn","a@c..vn","<a>@c.vn","a@c.vn,b@c.vn",new string('a',250)+"@c.vn"})
+        if(ContactProfile.ValidEmail(bad))throw new Exception("Bad e-mail accepted: "+bad);
+    void Reject(ContactProfile p){var r=false;try{ContactProfile.Normalize(p);}catch(ArgumentException){r=true;}if(!r)throw new Exception("Invalid contact accepted.");}
+    var good=new ContactProfile("N","a@esc.vn",null,null,null,null,null,null,null,null,null);
+    Reject(good with{ContactName=null!});Reject(good with{Email="x"});Reject(good with{Phone="abc"});Reject(good with{Country="USA"});
+    Reject(good with{Company="a\nb"});Reject(good with{ExtraInfo="a\u0000b"});Reject(good with{City=new string('c',101)});
+    Console.WriteLine("PASS contact profile validation, normalization and plain-text limits");
+}
 return failed == 0 ? 0 : 1;

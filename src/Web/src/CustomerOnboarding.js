@@ -1,16 +1,19 @@
 import {ref, onMounted, computed} from 'vue';
 import {explain} from './feedback.js';
+import ContactFields from './ContactFields.js';
+import {contactPayload,emptyContact,validateContact} from './contactProfile.js';
 
 // Keep completed steps in memory so a failed request can be retried without
 // creating a second account, subscription, or website.
 export default {
+ components:{ContactFields},
  props:{token:String,lang:String,initialDomain:String,initialTemporary:Boolean},
  emits:['created'],
  setup(props,{emit}) {
   const username=ref(''), password=ref(''), tenantId=ref(''), customerName=ref('');
   const planId=ref(''), hostname=ref(props.initialTemporary?'':props.initialDomain||''), siteName=ref(''), serverId=ref('');
   const createWebsite=ref(true), plans=ref([]), servers=ref([]), busy=ref(false), error=ref(''), progress=ref('');
-  const completed=ref({}), outcome=ref(null);
+  const completed=ref({}), outcome=ref(null), contact=ref(emptyContact()), contactErrors=ref({});
   const t=(vi,en)=>props.lang==='vi'?vi:en;
   const hosting=ref(true), temporary=ref(!!props.initialTemporary), zone=ref(props.initialTemporary?props.initialDomain||'':''), visible=ref(false);
   const domain=computed(()=> (temporary.value ? username.value.replace(/[^a-z0-9]+/g,'-').slice(0,50)+'-'+suffix+'.'+zone.value.trim() : hostname.value.trim()).toLowerCase());
@@ -46,7 +49,9 @@ export default {
   onMounted(loadOptions);
   async function submit(){
    if(busy.value||outcome.value)return;
-   if(!customerName.value.trim()){error.value=t('Nhập tên liên hệ','Enter a contact name');return;}
+   if(!customerName.value.trim()){error.value=t('Nhập tên khách hàng','Enter a customer name');return;}
+   contactErrors.value=completed.value.contact?{}:validateContact(contact.value);
+   if(Object.keys(contactErrors.value).length){error.value=t('Kiểm tra thông tin liên hệ.','Check the contact information.');return;}
    busy.value=true;error.value='';
    const user=username.value.trim(), id=tenantId.value.trim()||user, host=domain.value;
    if(hosting.value && (!serverId.value || !planId.value || (createWebsite.value &&
@@ -56,6 +61,7 @@ export default {
    try {
     if(!completed.value.accountId){progress.value='Tạo tài khoản khách hàng';const a=await request('/api/v1/admin/accounts','POST',{username:user,password:password.value,role:'Customer'});completed.value.accountId=a.accountId;password.value='';visible.value=false;}
     if(!completed.value.tenant){progress.value='Tạo hồ sơ khách hàng';await request('/api/v1/admin/tenants','POST',{tenantId:id,displayName:customerName.value.trim()});completed.value.tenant=true;}
+    if(!completed.value.contact){progress.value='Lưu thông tin liên hệ';await request('/api/v1/admin/accounts/'+encodeURIComponent(completed.value.accountId)+'/contact','PUT',contactPayload(contact.value));completed.value.contact=true;}
     if(!completed.value.member){progress.value='Cấp quyền cho khách hàng';await request('/api/v1/admin/tenants/'+encodeURIComponent(id)+'/members/'+encodeURIComponent(completed.value.accountId),'PUT',{assigned:true});completed.value.member=true;}
     if(hosting.value){
     if(!completed.value.subscriptionId){progress.value='Cấp gói hosting';const s=await request('/api/v1/admin/tenants/'+encodeURIComponent(id)+'/subscriptions','POST',{planId:planId.value,displayName:customerName.value.trim()+' Hosting',externalSource:null,externalServiceId:null,endsUtc:null});completed.value.subscriptionId=s.subscriptionId;}
@@ -70,7 +76,7 @@ export default {
    }catch(e){error.value=(props.lang==='vi'?'Dừng ở bước “':'Stopped at “')+progress.value+'”: '+explain(e,props.lang);}
    finally{busy.value=false;}
   }
-  return {t,hosting,temporary,zone,domain,visible,generate,username,password,tenantId,customerName,planId,hostname,siteName,serverId,createWebsite,plans,servers,busy,error,progress,completed,outcome,loadOptions,submit};
+  return {contact,contactErrors,t,hosting,temporary,zone,domain,visible,generate,username,password,tenantId,customerName,planId,hostname,siteName,serverId,createWebsite,plans,servers,busy,error,progress,completed,outcome,loadOptions,submit};
  },
  template:`<section class="onboarding onboarding-simple">
  <h3>{{t('Tạo host mới','Create hosting')}}</h3>
@@ -82,6 +88,7 @@ export default {
    <label>{{t('Tên khách hàng','Customer name')}} *<input v-model.trim="customerName" required maxlength="200" :disabled="busy||!!completed.tenant"></label>
    <label>{{t('Tên đăng nhập','Username')}} *<input v-model.trim="username" required minlength="3" maxlength="64" pattern="[a-z0-9._\\-]+" autocomplete="off" :disabled="busy||!!completed.accountId"></label>
   </div>
+  <contact-fields v-model="contact" :lang="lang" :errors="contactErrors" :disabled="busy||!!completed.contact"/>
   <div v-if="!completed.accountId" class="password-row">
    <label>{{t('Mật khẩu','Password')}} *<input :type="visible?'text':'password'" v-model="password" minlength="12" required autocomplete="new-password"></label>
    <button type="button" class="secondary-button" @click="generate">{{t('Tạo mật khẩu','Generate password')}}</button>

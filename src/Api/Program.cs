@@ -55,6 +55,7 @@ var accountAuthentication = experimentalAuth || productionSignIn || productionAg
 MariaDbAccountStore? accounts = null;
 MariaDbAccountAdminStore? accountAdmin = null;
 MariaDbTenantAdminStore? tenantAdmin = null;
+MariaDbContactProfileStore? contactProfiles = null;
 MariaDbWindowsServerStore? windowsServers = null;
 MariaDbAlertStore? alerts = null;
 MariaDbLoginLimiter? loginLimiter = null;
@@ -226,6 +227,7 @@ if (accountAuthentication)
     accounts = new MariaDbAccountStore(db);
     accountAdmin = new MariaDbAccountAdminStore(db);
     tenantAdmin = new MariaDbTenantAdminStore(db);
+    contactProfiles = new MariaDbContactProfileStore(db);
     alerts = new MariaDbAlertStore(db);
     if(config["ESC_PANEL_ALERT_CENTER"]=="1")
     {
@@ -1996,6 +1998,36 @@ if (accountAuthentication)
         var (authorized, detail) = await tenantAdmin!.GetResellerAsync(session.AccountId, session.SessionId, accountId, token);
         if (!authorized) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return detail is null ? Results.NotFound() : Results.Ok(detail);
+    });
+    // Contact details of a customer or reseller account. Admin-only; values are never written to logs or audit rows.
+    app.MapGet("/api/v1/admin/accounts/{accountId:guid}/contact", async (Guid accountId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var (result, profile) = await contactProfiles!.GetAsync(session.AccountId, session.SessionId, accountId, token);
+        return result switch
+        {
+            AccountStateResult.Success => profile is null ? Results.NoContent() : (IResult)Results.Ok(profile),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            _ => Results.NotFound()
+        };
+    });
+    app.MapPut("/api/v1/admin/accounts/{accountId:guid}/contact", async (Guid accountId, ContactProfile request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var result = await contactProfiles!.PutAsync(session.AccountId, session.SessionId, accountId, request, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                _ => Results.NotFound()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
     });
     app.MapGet("/api/v1/admin/accounts", async (HttpContext context, CancellationToken token) =>
     {
