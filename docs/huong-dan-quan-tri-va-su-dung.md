@@ -9,8 +9,8 @@ Tài liệu dành cho quản trị viên vận hành máy chủ, đại lý và 
 | Người dùng | Điểm bắt đầu | Kết quả cần thấy |
 |---|---|---|
 | Quản trị viên (Admin) | Máy chủ Windows → Quản lý Tenant → Gói hosting → Gói đăng ký | Tenant có thành viên, máy chủ được phân bổ và subscription đang hoạt động |
-| Đại lý (Reseller) | Trang chủ → Gói đăng ký → Website & Tên miền | Thấy đúng tenant được cấp và tài nguyên cần quản lý |
-| Khách hàng (Customer) | Trang chủ → Website & Tên miền | Thấy website của mình và các tác vụ được cấp quyền |
+| Đại lý (Reseller) | Trang chủ → Thuê bao → mở thuê bao → Website & Miền | Thấy đúng tenant được cấp và tài nguyên cần quản lý |
+| Khách hàng (Customer) | Trang chủ → Thuê bao → mở thuê bao → Website & Miền | Thấy website của mình và các tác vụ được cấp quyền |
 
 **Tenant** là phạm vi sở hữu tài nguyên. **Gói hosting** quy định các giới hạn và tính năng. **Gói đăng ký** (subscription) gắn một tenant với một gói hosting. Khi có nhiều tenant hoặc website cùng tên gần giống nhau, đối chiếu cả tenant, tên miền và máy chủ trước khi thay đổi.
 
@@ -33,7 +33,7 @@ Tài liệu dành cho quản trị viên vận hành máy chủ, đại lý và 
 
 ## 3. Người dùng hosting · Đưa một website vào hoạt động
 
-1. Vào **Website & Tên miền → Tải danh mục website và máy chủ → Thêm Website**. Chọn tenant, subscription đang hoạt động, máy chủ phù hợp hoặc **Tự động chọn máy chủ**. Nhập tên website, hostname và cổng theo cấu hình thử nghiệm.
+1. Vào **Thuê bao → mở thuê bao → Quản lý trong bảng điều khiển khách hàng** (hoặc tìm "Website" ở ô Tìm chức năng) → Tải danh mục website và máy chủ → Thêm Website**. Chọn tenant, subscription đang hoạt động, máy chủ phù hợp hoặc **Tự động chọn máy chủ**. Nhập tên website, hostname và cổng theo cấu hình thử nghiệm.
 2. Chọn **Tạo website (xếp hàng)**. Theo dõi **Lịch sử tác vụ** và làm mới kết quả. Trạng thái đang chờ cho biết API đã nhận yêu cầu. Chỉ xác nhận website hoạt động sau khi tác vụ thành công và truy cập đúng hostname trả về nội dung dự kiến.
 3. Để đổi thư mục gốc hoặc runtime, dùng **Stop**, chờ tác vụ dừng thành công, rồi mở **Hosting Settings**. Nhập Document Root tương đối trong vùng website, chọn runtime và **Lưu & xếp hàng áp dụng**. Khi tác vụ hoàn tất, dùng **Start** và mở lại website. PHP cần được đăng ký FastCGI trên máy chủ. Giá trị RAM là ngưỡng tái khởi động Application Pool.
 4. Để thêm hostname, mở **Quản lý tên miền**, nhập tên đầy đủ và chọn loại. Sau khi đăng ký, kiểm tra riêng bản ghi DNS, binding IIS và phản hồi HTTP cho hostname mới. Mục **Chờ cấu hình IIS** cho biết vẫn còn bước cấu hình.
@@ -43,7 +43,7 @@ Tài liệu dành cho quản trị viên vận hành máy chủ, đại lý và 
 
 | Nhu cầu | Thao tác | Kiểm tra sau khi làm |
 |---|---|---|
-| Sửa tệp nhỏ | **Quản lý tệp** → chọn website → nhập đường dẫn tương đối và nội dung UTF-8 → **Xếp hàng thao tác**. Giới hạn giao diện là 1 MiB. | Xem lịch sử thao tác rồi đọc lại tệp. |
+| Sửa tệp nhỏ | Thuê bao → mở thuê bao → **Các tập tin** → chọn website → nhập đường dẫn tương đối và nội dung UTF-8 → **Xếp hàng thao tác**. Giới hạn giao diện là 1 MiB. | Xem lịch sử thao tác rồi đọc lại tệp. |
 | Truyền nhiều tệp | **FTP / SFTP** → chọn website → tạo hồ sơ. Với SFTP, cung cấp khóa công khai. Với FTPS, dùng cổng được cấp và bật TLS trong phần mềm truyền tệp. | Chờ hồ sơ có hiệu lực rồi thử tải lên và đọc lại một tệp thử. |
 | Tạo cơ sở dữ liệu | **Cơ sở dữ liệu → Tải website** → chọn website, engine đã đăng ký và quota → **Tạo database**. | Sau khi Agent tạo xong, chọn **Xem một lần** trong 15 phút và lưu mật khẩu. Kiểm tra kết nối từ ứng dụng. |
 | Chuyển hướng hoặc trang lỗi | **Redirect & Error Pages** → chọn website, loại rule, đường dẫn nguồn và đích. Tệp trang lỗi phải nằm trong Document Root. | Mở URL nguồn để kiểm tra mã HTTP, đích chuyển hướng hoặc nội dung trang lỗi. |

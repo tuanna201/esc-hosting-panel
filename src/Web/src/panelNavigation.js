@@ -2,6 +2,22 @@
 export function visiblePages(groups, principal, signInOnly) {
   return groups.flatMap(g=>g.items).filter(p=>p.id==='account'||(principal&&!signInOnly&&(!p.admin||principal.role==='Admin')));
 }
+// Groups marked hidden stay routable (navigate, search, titles) but are not drawn in the sidebar.
+export function sidebarGroups(groups) {
+  return groups.filter(g=>!g.hidden);
+}
+// Cheap, admin-only reads for the sidebar count badges of the hosting group.
+export function hostingCountRequests() {
+  const length=body=>Array.isArray(body)?body.length:NaN;
+  const total=body=>body&&Number.isFinite(body.total)?body.total:NaN;
+  return [
+    {id:'accounts',url:'/api/v1/admin/customers',count:length},
+    {id:'resellers',url:'/api/v1/admin/resellers',count:length},
+    {id:'domainList',url:'/api/v1/admin/domains?size=1',count:total},
+    {id:'subscriptions',url:'/api/v1/admin/subscriptions?size=1',count:total},
+    {id:'plans',url:'/api/v1/admin/service-plans',count:length}
+  ];
+}
 export function chooseServer(servers, selected) {
   const enabled=servers.filter(s=>s.enabled===true);
   if(selected==='auto') return selected;

@@ -29,3 +29,40 @@ test('unknown or invalid resource samples stay unknown',()=>{
  assert.equal(percentUsed(8,8),0);
 });
 test('help available in both languages',()=>{assert.match(helpText('backup','en'),/checksums/);assert.match(helpText('backup','vi'),/checksum/);});
+import {sidebarGroups,hostingCountRequests} from '../src/panelNavigation.js';
+import {readFileSync} from 'node:fs';
+function mainGroups(){
+ const src=readFileSync(new URL('../src/main.js',import.meta.url),'utf8');
+ const body=src.slice(src.indexOf('const navGroups=['),src.indexOf('function navigate(id)'));
+ return new Function(body.replace('const navGroups=','return ').replace(/;\s*(const navCounts[\s\S]*)?$/,''))();
+}
+test('hosting sidebar group lists exactly the five Plesk items in order',()=>{
+ const groups=sidebarGroups(mainGroups());
+ const hosting=groups.find(g=>g.en==='Hosting services');
+ assert.equal(hosting.vi,'Dịch vụ lưu trữ');
+ assert.deepEqual(hosting.items.map(i=>i.id),['accounts','resellers','domainList','subscriptions','plans']);
+ assert.deepEqual(hosting.items.map(i=>i.vi),['Khách hàng','Đại lý','Tên miền','Thuê bao','Gói dịch vụ']);
+});
+test('removed items leave the sidebar but stay routable',()=>{
+ const all=mainGroups();
+ const shown=sidebarGroups(all).flatMap(g=>g.items).map(i=>i.id);
+ const routable=visiblePages(all,{role:'Customer'},false).map(i=>i.id);
+ for(const id of ['websites','files','transfer','redirects','scheduled','databases','github']){
+  assert.ok(!shown.includes(id),id+' hidden from sidebar');
+  assert.ok(routable.includes(id),id+' still navigable');
+ }
+ assert.ok(visiblePages(all,{role:'Admin'},false).some(i=>i.id==='tenants'));
+});
+test('admin-only hosting items stay hidden from customers',()=>{
+ const ids=visiblePages(sidebarGroups(mainGroups()),{role:'Customer'},false).map(i=>i.id);
+ assert.ok(ids.includes('subscriptions'));
+ for(const id of ['accounts','resellers','domainList','plans'])assert.ok(!ids.includes(id));
+});
+test('count badges read cheap list endpoints',()=>{
+ const reqs=Object.fromEntries(hostingCountRequests().map(r=>[r.id,r]));
+ assert.equal(reqs.accounts.count([1,2,3]),3);
+ assert.equal(reqs.domainList.count({total:64,items:[{}]}),64);
+ assert.equal(reqs.subscriptions.count({total:34,items:[]}),34);
+ assert.ok(Number.isNaN(reqs.plans.count({error:1})));
+ assert.match(reqs.domainList.url,/size=1/);
+});
