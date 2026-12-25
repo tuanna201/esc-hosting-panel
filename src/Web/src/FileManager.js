@@ -1,12 +1,12 @@
-import { computed, ref, watch } from 'vue';
-import { ArrowUp, ChevronRight, FileText, Folder, FolderOpen, History, Pencil, Plus, RefreshCw, Search, Trash2, X } from 'lucide-vue-next';
+import { computed, onUnmounted, ref, watch } from 'vue';
+import { Archive, ArrowUp, ChevronRight, Copy, Download, FileText, Folder, FolderOpen, History, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-vue-next';
 import { stateLabel } from './feedback.js';
 
 const joinPath = (parent, name) => parent === '.' ? name : parent + '/' + name;
 const parentPath = path => path.split('/').slice(0, -1).join('/') || '.';
 
 export default {
-  components: { ArrowUp, ChevronRight, FileText, Folder, FolderOpen, History, Pencil, Plus, RefreshCw, Search, Trash2, X },
+  components: { Archive, ArrowUp, ChevronRight, Copy, Download, FileText, Folder, FolderOpen, History, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X },
   props: {
     lang: String, scope: String, hostname: String, listing: Object,
     busy: Boolean, notice: String, error: String, operations: Array,
@@ -20,6 +20,9 @@ export default {
     const selectedName = ref('');
     const showHistory = ref(false);
     const form = ref(null);
+    const downloadLink = ref(null);
+    const transferLimit = 1024 * 1024;
+    const hasDestination = kind => ['rename', 'copy', 'compress', 'extract'].includes(kind);
     const path = computed(() => props.listing?.path || '.');
     const entries = computed(() => props.listing?.entries || []);
     const rows = computed(() => {
@@ -62,12 +65,23 @@ export default {
     });
     const actionName = computed(() => ({
       mkdir: t('Thư mục mới', 'New folder'),
+      upload: t('Tải tệp lên', 'Upload file'),
+      copy: t('Sao chép', 'Copy'),
+      compress: t('Nén ZIP', 'Create ZIP'),
+      extract: t('Giải nén ZIP', 'Extract ZIP'),
       rename: t('Đổi tên hoặc di chuyển', 'Rename or move'),
       delete: t('Xóa mục đã chọn', 'Delete selected item'),
       write: form.value?.target ? t('Sửa tệp văn bản', 'Edit text file') : t('Tệp văn bản mới', 'New text file')
     })[form.value?.kind]);
 
+    function clearDownload() {
+      if (downloadLink.value) URL.revokeObjectURL(downloadLink.value.url);
+      downloadLink.value = null;
+    }
+
+    onUnmounted(clearDownload);
     watch(() => props.scope, () => {
+      clearDownload();
       cache.value = {};
       search.value = '';
       selectedName.value = '';
@@ -105,7 +119,30 @@ export default {
     function begin(kind) {
       const entry = selected.value;
       const target = entry ? joinPath(path.value, entry.name) : '';
-      form.value = { kind, target: ['rename', 'delete'].includes(kind) ? target : '', name: kind === 'rename' ? target : '', content: '' };
+      const name = ({
+        rename: target,
+        copy: entry && joinPath(path.value, 'copy-' + entry.name),
+        compress: target + '.zip',
+        extract: target.slice(0, -4) + '-extracted'
+      })[kind] || '';
+      form.value = { kind, target: hasDestination(kind) || kind === 'delete' ? target : '', name, content: '', file: null };
+    }
+
+    function chooseUpload(event) {
+      const file = event.target.files?.[0];
+      if (form.value?.kind !== 'upload') return;
+      form.value.file = file || null;
+      form.value.name = file?.name || '';
+    }
+
+    async function download() {
+      const entry = selected.value;
+      if (!entry || entry.type !== 'file' || entry.size > transferLimit || props.busy) return;
+      const scope = props.scope;
+      const bytes = await props.runOperation('read', joinPath(path.value, entry.name), { download: true });
+      if (!(bytes instanceof Uint8Array) || scope !== props.scope) return;
+      clearDownload();
+      downloadLink.value = { name: entry.name, url: URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' })) };
     }
 
     function editText() {
@@ -115,16 +152,24 @@ export default {
 
     async function submit() {
       if (!form.value || !props.scope || props.busy || contentTooLarge.value || namingError.value) return;
-      const { kind, target, content } = form.value;
+      const draft = form.value;
+      const { kind, target, content, file } = draft;
       const name = form.value.name.trim();
       if (!target && !name) return;
-      if (kind === 'rename' && !name) return;
+      if (hasDestination(kind) && !name) return;
+      if (kind === 'upload' && (!file || file.size > transferLimit)) return;
 
       const scope = props.scope;
       const folder = path.value;
       const relativePath = target || joinPath(folder, name);
+      let bytes = null;
+      if (kind === 'upload') {
+        try { bytes = new Uint8Array(await file.arrayBuffer()); }
+        catch { if (form.value === draft) form.value.uploadError = true; return; }
+        if (scope !== props.scope || form.value !== draft || props.busy) return;
+      }
       const success = await props.runOperation(kind, relativePath, {
-        destinationPath: kind === 'rename' ? name : null, content
+        destinationPath: hasDestination(kind) ? name : null, content, bytes
       });
       if (!success || scope !== props.scope) return;
       form.value = null;
@@ -150,7 +195,7 @@ export default {
     }
 
     return { t, path, entries, rows, selected, selectedName, search, crumbs, tree, showHistory, form,
-      contentTooLarge, namingError, actionName, browse, open, begin, editText, submit, date, size, parentPath, stateLabel };
+      contentTooLarge, namingError, actionName, hasDestination, transferLimit, downloadLink, chooseUpload, download, browse, open, begin, editText, submit, date, size, parentPath, stateLabel };
   },
   template:`
 <div class="file-manager">
@@ -178,6 +223,11 @@ export default {
       <div class="file-manager-toolbar">
         <button type="button" class="file-manager-primary" :disabled="busy || !listing" @click="begin('mkdir')"><Plus :size="16" aria-hidden="true" />{{ t('Thư mục mới', 'New folder') }}</button>
         <button type="button" class="file-manager-control" :disabled="busy || !listing" @click="begin('write')"><FileText :size="16" aria-hidden="true" />{{ t('Tệp văn bản mới', 'New text file') }}</button>
+        <button type="button" class="file-manager-control" :disabled="busy || !listing" @click="begin('upload')"><Upload :size="16" aria-hidden="true" />{{ t('Tải lên', 'Upload') }}</button>
+        <button type="button" class="file-manager-control" :disabled="busy || selected?.type !== 'file' || selected.size > transferLimit" @click="download"><Download :size="16" aria-hidden="true" />{{ t('Tải xuống', 'Download') }}</button>
+        <button type="button" class="file-manager-control" :disabled="busy || !selected" @click="begin('copy')"><Copy :size="16" aria-hidden="true" />{{ t('Sao chép', 'Copy') }}</button>
+        <button type="button" class="file-manager-control" :disabled="busy || !selected" @click="begin('compress')"><Archive :size="16" aria-hidden="true" />{{ t('Nén ZIP', 'Create ZIP') }}</button>
+        <button type="button" class="file-manager-control" :disabled="busy || selected?.type !== 'file' || !selected.name.toLowerCase().endsWith('.zip')" @click="begin('extract')">{{ t('Giải nén', 'Extract') }}</button>
         <button type="button" class="file-manager-control" :disabled="busy || !selected" @click="begin('rename')"><Pencil :size="16" aria-hidden="true" />{{ t('Đổi tên / Di chuyển', 'Rename / Move') }}</button>
         <button type="button" class="file-manager-control file-manager-danger" :disabled="busy || !selected" @click="begin('delete')"><Trash2 :size="16" aria-hidden="true" />{{ t('Xóa', 'Delete') }}</button>
         <button type="button" class="file-manager-control file-manager-refresh" :disabled="busy" @click="browse(path)" :aria-label="t('Tải lại thư mục', 'Reload folder')" :title="t('Tải lại thư mục', 'Reload folder')"><RefreshCw :size="16" aria-hidden="true" /></button>
@@ -198,13 +248,19 @@ export default {
 
       <p v-if="notice" class="file-manager-message" role="status">{{ notice }}</p>
       <p v-if="error" class="file-manager-message file-manager-error" role="alert">{{ error }}</p>
+      <p v-if="downloadLink" class="file-manager-message"><a :href="downloadLink.url" :download="downloadLink.name">{{ t('Lưu tệp xuống máy', 'Save file to your device') }} · {{ downloadLink.name }}</a></p>
 
       <form v-if="form" class="file-manager-editor" @submit.prevent="submit">
         <h3>{{ actionName }}</h3>
         <p v-if="form.target"><code>{{ form.target }}</code></p>
         <p v-if="form.kind === 'delete'">{{ t('Xóa tệp hoặc thư mục rỗng đã chọn khỏi website?', 'Delete the selected file or empty folder from the website?') }}</p>
-        <label v-if="form.kind !== 'delete' && !(form.kind === 'write' && form.target)">
-          {{ form.kind === 'rename' ? t('Đường dẫn đích trong gốc website', 'Destination path within the website root') : t('Tên', 'Name') }}
+        <label v-if="form.kind === 'upload'">{{ t('Chọn tệp (tối đa 1 MiB)', 'Choose file (up to 1 MiB)') }}
+          <input type="file" required :disabled="busy" @change="chooseUpload">
+        </label>
+        <p v-if="form.kind === 'upload' && form.file?.size > transferLimit" role="alert">{{ t('Tệp vượt quá 1 MiB.', 'File exceeds 1 MiB.') }}</p>
+        <p v-if="form.uploadError" role="alert">{{ t('Không đọc được tệp đã chọn.', 'Could not read the selected file.') }}</p>
+        <label v-if="form.kind !== 'delete' && form.kind !== 'upload' && !(form.kind === 'write' && form.target)">
+          {{ hasDestination(form.kind) ? t('Đường dẫn đích trong gốc website', 'Destination path within the website root') : t('Tên', 'Name') }}
           <input v-model="form.name" :maxlength="form.kind === 'rename' ? 512 : 255" required :disabled="busy">
         </label>
         <label v-if="form.kind === 'write'">{{ t('Nội dung UTF-8 (tối đa 1 MiB)', 'UTF-8 text (up to 1 MiB)') }}
@@ -213,7 +269,7 @@ export default {
         <p v-if="namingError" role="alert">{{ namingError }}</p>
         <p v-if="contentTooLarge" role="alert">{{ t('Nội dung vượt quá 1 MiB.', 'The content is larger than 1 MiB.') }}</p>
         <div class="file-manager-toolbar">
-          <button type="submit" class="file-manager-primary" :class="{ 'file-manager-delete': form.kind === 'delete' }" :disabled="busy || contentTooLarge || !!namingError">{{ form.kind === 'delete' ? t('Xác nhận xóa', 'Confirm delete') : t('Lưu', 'Save') }}</button>
+          <button type="submit" class="file-manager-primary" :class="{ 'file-manager-delete': form.kind === 'delete' }" :disabled="busy || contentTooLarge || !!namingError || (form.kind === 'upload' && (!form.file || form.file.size > transferLimit))">{{ form.kind === 'delete' ? t('Xác nhận xóa', 'Confirm delete') : t('Lưu', 'Save') }}</button>
           <button type="button" class="file-manager-control" :disabled="busy" @click="form = null">{{ t('Hủy', 'Cancel') }}</button>
         </div>
       </form>

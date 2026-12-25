@@ -580,16 +580,18 @@ public sealed partial class LocalLabAgentClient : IDisposable
     {
         if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
         if (!Path.IsPathFullyQualified(privateRoot)) throw new ArgumentException("Absolute private root required.");
-        using var response = await http.PostAsync("/agent/v1/file-operations/claim", null, cancellationToken);
+        using var claim = new HttpRequestMessage(HttpMethod.Post, "/agent/v1/file-operations/claim");
+        claim.Headers.Add("X-ESC-File-Operations", "2");
+        using var response = await http.SendAsync(claim, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NoContent) return LabAgentResult.NoJobs;
         response.EnsureSuccessStatusCode();
         var lease = await response.Content.ReadFromJsonAsync<LabFileOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing file operation.");
         if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.SiteId == Guid.Empty ||
-            lease.Kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") ||
+            (lease.Kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") && !FileOperationLimits.IsExtended(lease.Kind)) ||
             lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(15))
             throw new InvalidOperationException("Invalid file operation lease.");
         byte[]? content = null;
-        if (!string.IsNullOrEmpty(lease.ContentBase64))
+        if (lease.ContentBase64 is not null)
         {
             try { content = Convert.FromBase64String(lease.ContentBase64); }
             catch (FormatException) { content = null; }

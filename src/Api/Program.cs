@@ -2029,7 +2029,7 @@ if (agentMtls)
     {
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
-        var lease = await fileOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
+        var lease = await fileOperationLeases!.TryClaimAuthenticatedAsync(identity, token, extended: context.Request.Headers["X-ESC-File-Operations"] == "2");
         return lease is null ? Results.NoContent() : Results.Ok(new {
             lease.OperationId, lease.LeaseToken, lease.SiteId, lease.SubscriptionId, lease.StorageLayoutVersion, lease.Kind, lease.RelativePath, lease.DestinationPath,
             contentBase64 = lease.ContentPayload is null ? null : Convert.ToBase64String(lease.ContentPayload),
@@ -2041,8 +2041,9 @@ if (agentMtls)
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         byte[]? resultBytes = null;
-        if (!string.IsNullOrEmpty(request.ResultBase64))
+        if (request.ResultBase64 is not null)
         {
+            if (request.ResultBase64.Length > 1_500_000) return Results.BadRequest();
             try { resultBytes = Convert.FromBase64String(request.ResultBase64); }
             catch (FormatException) { return Results.BadRequest(); }
         }

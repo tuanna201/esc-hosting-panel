@@ -1,4 +1,5 @@
 using System.Text;
+using Esc.Panel.Core;
 using MySqlConnector;
 
 namespace Esc.Panel.Data;
@@ -13,17 +14,24 @@ public sealed class MariaDbSiteServicesStore(string connectionString)
     public async Task<(AccountStateResult Result, Guid OperationId)> QueueFileOperationAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId,
         string? kind, string? relativePath, string? destinationPath, string? contentBase64, CancellationToken token = default)
     {
-        if (!ValidId(tenantId) || siteId == Guid.Empty || kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") ||
-            !ValidRelativePath(relativePath) || (kind == "rename" && !ValidRelativePath(destinationPath)) ||
-            (kind != "rename" && destinationPath is not null))
+        var extended = FileOperationLimits.IsExtended(kind);
+        var needsDestination = kind is "rename" or "copy" or "compress" or "extract";
+        if (!ValidId(tenantId) || siteId == Guid.Empty ||
+            (!extended && kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename")) ||
+            !ValidRelativePath(relativePath) || (relativePath == "." && kind != "list") ||
+            (needsDestination ? !ValidRelativePath(destinationPath) || destinationPath == "." : destinationPath is not null) ||
+            (extended && (!relativePath!.Split('/').All(FileOperationLimits.IsSafeSegment) ||
+                (needsDestination && !destinationPath!.Split('/').All(FileOperationLimits.IsSafeSegment)))) ||
+            (kind == "compress" && !destinationPath!.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) ||
+            (kind == "extract" && !relativePath!.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Invalid file operation.");
         byte[]? payload = null;
-        if (kind == "write")
+        if (kind is "write" or "upload")
         {
-            if (string.IsNullOrWhiteSpace(contentBase64) || contentBase64.Length > 1_500_000) throw new ArgumentException("Invalid file payload.");
+            if (contentBase64 is null || contentBase64.Length > 1_500_000) throw new ArgumentException("Invalid file payload.");
             try { payload = Convert.FromBase64String(contentBase64); }
             catch (FormatException) { throw new ArgumentException("Invalid file payload."); }
-            if (payload.Length > 1_048_576) throw new ArgumentException("File payload exceeds 1 MiB.");
+            if (payload.Length > FileOperationLimits.TransferBytes) throw new ArgumentException("File payload exceeds 1 MiB.");
         }
         else if (contentBase64 is not null) throw new ArgumentException("Unexpected file payload.");
 
@@ -32,11 +40,18 @@ public sealed class MariaDbSiteServicesStore(string connectionString)
         await using var tx = await conn.BeginTransactionAsync(token);
         var server = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
         if (server.Result != AccountStateResult.Success) return (server.Result, Guid.Empty);
-        if(kind=="write"&&payload is not null)
+        ulong? additionalBytes = kind switch
+        {
+            "write" or "upload" => (ulong)payload!.Length,
+            "compress" => FileOperationLimits.ArchiveBytes,
+            "copy" or "extract" => FileOperationLimits.TreeBytes,
+            _ => null
+        };
+        if (additionalBytes is ulong bytes)
         {
             var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
             if(quota is not null&&(!await MariaDbHostingQuota.WithinMeasuredResourceLimitsAsync(conn,tx,quota,token)||
-                !await MariaDbHostingQuota.CanWriteBytesAsync(conn,tx,quota,checked((ulong)payload.Length),token)))
+                !await MariaDbHostingQuota.CanWriteBytesAsync(conn,tx,quota,bytes,token)))
                 return(AccountStateResult.Conflict,Guid.Empty);
         }
 

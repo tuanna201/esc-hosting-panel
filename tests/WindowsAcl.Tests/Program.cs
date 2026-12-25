@@ -71,4 +71,51 @@ finally
     Directory.Delete(sftpBin);
 }
 Console.WriteLine("PASS Windows SFTP executable and directory validation");
+
+
+// The file manager publishes only complete output and never overwrites an existing target.
+var archiveRoot = Path.Combine(parent, "file-archive");
+Directory.CreateDirectory(archiveRoot);
+var fixture = Path.Combine(archiveRoot, "source");
+Directory.CreateDirectory(fixture);
+Directory.CreateDirectory(Path.Combine(fixture, "empty"));
+var binary = new byte[] { 0, 17, 128, 255 };
+await ManagedFileArchive.UploadAsync(Path.Combine(fixture, "bytes.bin"), binary, default);
+var copy = Path.Combine(archiveRoot, "copy");
+await ManagedFileArchive.CopyAsync(fixture, copy, default);
+if (!File.ReadAllBytes(Path.Combine(copy, "bytes.bin")).SequenceEqual(binary) ||
+    !Directory.Exists(Path.Combine(copy, "empty"))) throw new Exception("Directory copy did not preserve contents.");
+var archive = Path.Combine(archiveRoot, "sample.zip");
+await ManagedFileArchive.CompressAsync(copy, archive, default);
+var extracted = Path.Combine(archiveRoot, "extracted");
+await ManagedFileArchive.ExtractAsync(archive, extracted, default);
+if (!File.ReadAllBytes(Path.Combine(extracted, "bytes.bin")).SequenceEqual(binary) ||
+    !Directory.Exists(Path.Combine(extracted, "empty"))) throw new Exception("ZIP round trip did not preserve contents.");
+try
+{
+    await ManagedFileArchive.UploadAsync(Path.Combine(fixture, "bytes.bin"), new byte[] { 42 }, default);
+    throw new Exception("Upload overwrote an existing file.");
+}
+catch (IOException) when (File.ReadAllBytes(Path.Combine(fixture, "bytes.bin")).SequenceEqual(binary)) { }
+
+foreach (var invalidName in new[] { "../outside.txt", "folder/../../outside.txt", "folder\\outside.txt", "NUL.txt", "payload.txt:ads" })
+{
+    var rejectedZip = Path.Combine(archiveRoot, Guid.NewGuid().ToString("N") + ".zip");
+    using (var zip = System.IO.Compression.ZipFile.Open(rejectedZip, System.IO.Compression.ZipArchiveMode.Create))
+        zip.CreateEntry(invalidName);
+    var rejectedTarget = Path.Combine(archiveRoot, Guid.NewGuid().ToString("N"));
+    try { await ManagedFileArchive.ExtractAsync(rejectedZip, rejectedTarget, default); throw new Exception("Unsafe ZIP was accepted."); }
+    catch (InvalidDataException) when (!Directory.Exists(rejectedTarget)) { }
+}
+var oversizedZip = Path.Combine(archiveRoot, "oversized.zip");
+using (var zip = System.IO.Compression.ZipFile.Open(oversizedZip, System.IO.Compression.ZipArchiveMode.Create))
+using (var data = zip.CreateEntry("expanded.bin").Open())
+{
+    var block = new byte[1024 * 1024];
+    for (var n = 0; n < 17; n++) data.Write(block);
+}
+var oversizedTarget = Path.Combine(archiveRoot, "oversized");
+try { await ManagedFileArchive.ExtractAsync(oversizedZip, oversizedTarget, default); throw new Exception("Oversized ZIP was accepted."); }
+catch (InvalidDataException) when (!Directory.Exists(oversizedTarget)) { }
+Console.WriteLine("PASS binary upload, directory copy, ZIP round trip, overwrite protection and unsafe ZIP rejection");
 return 0;

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Esc.Panel.Core;
 using Microsoft.Web.Administration;
 using System.Security.Principal;
 
@@ -14,18 +15,44 @@ internal static class ManagedFileAction
         AgentExecutionPolicy.Require("ESC_IIS_LAB_CONFIRM", "File Manager");
         if (relativePath == "." && kind != "list" || destinationPath == ".")
             throw new ArgumentException("Document root is list-only.");
-        if (siteId == Guid.Empty || kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename"))
+        if (siteId == Guid.Empty || (kind is not ("list" or "read" or "write" or "delete" or "mkdir" or "rename") &&
+            !FileOperationLimits.IsExtended(kind)))
             throw new ArgumentException("Unsupported file operation.");
 
         var root = ResolveManagedDocumentRoot(siteId, privateRoot, documentRoot);
-        var path = Resolve(root, relativePath, allowMissingLeaf: kind is "write" or "mkdir");
+        var path = Resolve(root, relativePath, allowMissingLeaf: kind is "write" or "mkdir" or "upload");
         string? destination = null;
-        if (kind == "rename")
+        if (kind is "rename" or "copy" or "compress" or "extract")
             destination = Resolve(root, destinationPath ?? throw new ArgumentException("Destination required."), allowMissingLeaf: true);
 
         token.ThrowIfCancellationRequested();
         try
         {
+            if (FileOperationLimits.IsExtended(kind))
+            {
+                switch (kind)
+                {
+                    case "upload":
+                        if (content is null || content.Length > FileOperationLimits.TransferBytes)
+                            throw new InvalidDataException("Invalid upload content.");
+                        await ManagedFileArchive.UploadAsync(path, content, token);
+                        break;
+                    case "copy":
+                        await ManagedFileArchive.CopyAsync(path, destination!, token);
+                        break;
+                    case "compress":
+                        if (!destination!.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("Destination must be a ZIP file.");
+                        await ManagedFileArchive.CompressAsync(path, destination, token);
+                        break;
+                    case "extract":
+                        if (!path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("Source must be a ZIP file.");
+                        await ManagedFileArchive.ExtractAsync(path, destination!, token);
+                        break;
+                }
+                return new(true, null, null);
+            }
             return kind switch
             {
                 "list" => new(true, List(path), null),
@@ -39,6 +66,7 @@ internal static class ManagedFileAction
         }
         catch (FileNotFoundException) { return new(false, null, "not-found"); }
         catch (DirectoryNotFoundException) { return new(false, null, "not-found"); }
+        catch (InvalidDataException) { return new(false, null, "unsafe-file-or-archive"); }
         catch (IOException) { return new(false, null, "io-conflict"); }
         catch (UnauthorizedAccessException) { return new(false, null, "access-denied"); }
     }
@@ -67,13 +95,13 @@ internal static class ManagedFileAction
     {
         var file = new FileInfo(path);
         if (!file.Exists) throw new FileNotFoundException();
-        if ((file.Attributes & FileAttributes.ReparsePoint) != 0 || file.Length > 1_048_576) throw new UnauthorizedAccessException();
+        if ((file.Attributes & FileAttributes.ReparsePoint) != 0 || file.Length > FileOperationLimits.TransferBytes) throw new UnauthorizedAccessException();
         return await File.ReadAllBytesAsync(file.FullName, token);
     }
 
     private static async Task<bool> WriteAsync(string path, byte[]? content, CancellationToken token)
     {
-        if (content is null || content.Length > 1_048_576) throw new ArgumentException("Invalid file content.");
+        if (content is null || content.Length > FileOperationLimits.TransferBytes) throw new ArgumentException("Invalid file content.");
         var parent = Directory.GetParent(path) ?? throw new UnauthorizedAccessException();
         EnsureExistingDirectory(parent);
         if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new UnauthorizedAccessException();
@@ -161,7 +189,7 @@ internal static class ManagedFileAction
         if (string.IsNullOrWhiteSpace(relative) || relative.Length > 512 || Path.IsPathRooted(relative) || relative.Contains('\\') || relative.Contains(':'))
             throw new ArgumentException("Invalid relative path.");
         var parts = relative == "." ? Array.Empty<string>() : relative.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length > 32 || parts.Any(p => p is "." or ".." || p.Length is < 1 or > 128 || p.Any(char.IsControl)))
+        if (parts.Length > 32 || parts.Any(p => !FileOperationLimits.IsSafeSegment(p)))
             throw new ArgumentException("Invalid relative path.");
         var basePath = Path.GetFullPath(root);
         var target = Path.GetFullPath(parts.Aggregate(basePath, Path.Combine));

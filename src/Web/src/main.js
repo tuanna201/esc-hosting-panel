@@ -559,8 +559,8 @@ createApp({
    } catch(e) {if(current()) {domainError.value=explain(e,lang.value);domains.value=null;}}
    finally {if(current())domainBusy.value=false;}
   }
-  function encodeUtf8Base64(value){const bytes=new TextEncoder().encode(value);let binary='';for(const b of bytes)binary+=String.fromCharCode(b);return btoa(binary);}
-  function decodeUtf8Base64(value){const binary=atob(value);const bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);}
+  function encodeBytes(bytes){let binary='';for(const b of bytes)binary+=String.fromCharCode(b);return btoa(binary);}
+  function decodeBytes(value){return Uint8Array.from(atob(value),c=>c.charCodeAt(0));}
   function serviceBase(){return '/api/v1/tenants/'+encodeURIComponent(tenant.value)+'/websites/'+encodeURIComponent(serviceSite.value);}
   async function ensureServiceWebsites(){if(!tenant.value)return false;if(websiteCatalog.value===null)await loadWebsites();return Array.isArray(websiteCatalog.value);}
   const listing=ref(null), fileNotice=ref(''), readPath=ref('');
@@ -593,14 +593,16 @@ createApp({
   function loadFileOps(){
    return runFiles(async (request,signal)=>{const ops=await request();if(!signal.aborted)fileOps.value=ops;});
   }
-  async function showResult(request,op,signal){
+  async function showResult(request,op,signal,download=false){
    const data=await request('/'+encodeURIComponent(op.operationId)+'/result');
    if(signal.aborted)return;
    if(typeof data.contentBase64!=='string')throw Error('Invalid file result');
+   const bytes=decodeBytes(data.contentBase64);
+   if(download)return bytes;
    let decoded;
    readPath.value='';fileResultText.value='';
    try{
-    decoded=decodeUtf8Base64(data.contentBase64);
+    decoded=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
     if(decoded.includes('\0'))throw Error('Binary file');
    }catch(e){
     if(op.kind!=='read')throw e;
@@ -617,10 +619,11 @@ createApp({
    }
   }
   function loadFileResult(op){return runFiles((request,signal)=>showResult(request,op,signal));}
-  function queueFileOp(kind,relativePath,{destinationPath=null,content=''}={}){
+  function queueFileOp(kind,relativePath,{destinationPath=null,content='',bytes=null,download=false}={}){
    const vi=lang.value==='vi';
    return runFiles(async(request,signal)=>{
-    const body={kind,relativePath,destinationPath,contentBase64:kind==='write'?encodeUtf8Base64(content):null};
+    const contentBase64=kind==='upload'?encodeBytes(bytes):kind==='write'?encodeBytes(new TextEncoder().encode(content)):null;
+    const body={kind,relativePath,destinationPath,contentBase64};
     const {operationId}=await request('',body);
     if(signal.aborted)return;
     if(!operationId)throw Error('Missing operation ID');
@@ -636,6 +639,7 @@ createApp({
      if(!op||['queued','leased','pending','running'].includes(op.state))continue;
      fileNotice.value='';
      if(op.state!=='succeeded')throw Error(op.errorCode||op.state);
+     if(download)return await showResult(request,op,signal,true);
      if(kind==='list'||kind==='read')await showResult(request,op,signal);
      else fileNotice.value=vi?'Đã hoàn tất thao tác.':'Operation completed.';
      return true;

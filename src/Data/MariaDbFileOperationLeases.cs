@@ -17,7 +17,7 @@ public sealed record FileOperationLease(
 
 public sealed class MariaDbFileOperationLeases(string connectionString)
 {
-    public async Task<FileOperationLease?> TryClaimAuthenticatedAsync(AgentIdentity identity, CancellationToken token = default)
+    public async Task<FileOperationLease?> TryClaimAuthenticatedAsync(AgentIdentity identity, CancellationToken token = default, bool extended = false)
     {
         if (identity.Platform != "windows" || string.IsNullOrEmpty(identity.CertificateSha256)) return null;
         await using var conn = MariaDbConnections.Create(connectionString);
@@ -41,13 +41,15 @@ JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AN
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
-WHERE f.state='queued'
+WHERE f.state='queued' AND w.deprovisioned_utc IS NULL
+AND (@extended=1 OR f.operation_kind IN ('list','read','write','delete','mkdir','rename'))
 AND (w.subscription_id IS NULL OR
  (sub.status='active' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6))
   AND p.enabled=1 AND sub.server_id=w.server_id AND (sub.quota_state='normal' OR f.operation_kind IN('list','read','delete'))))
 ORDER BY f.created_utc,f.operation_id
 LIMIT 1 FOR UPDATE SKIP LOCKED";
             select.Parameters.AddWithValue("@server", identity.ServerId);
+            select.Parameters.AddWithValue("@extended", extended);
             await using var reader = await select.ExecuteReaderAsync(token);
             if (!await reader.ReadAsync(token)) return null;
             operationId = Guid.Parse(reader.GetString(0));

@@ -1,5 +1,7 @@
 const messages={
  'restore-staging-failed':['Không chuẩn bị được dữ liệu khôi phục. Kiểm tra dung lượng trống, quyền thư mục và nhật ký Agent trước khi thử lại.','Restore preparation failed. Check free space, folder permissions and Agent logs before retrying.'],
+ 'unsafe-file-or-archive':['Tệp hoặc ZIP không hợp lệ, hoặc vượt giới hạn.','The file or ZIP is unsafe, invalid, or exceeds the limit.'],
+ 'io-conflict':['Không thực hiện được thao tác tệp. Kiểm tra đường dẫn, tên đích hoặc tệp đang được sử dụng.','Check the path, existing destination, or file in use.'],
  'file-operation-failed':['Agent không xử lý được yêu cầu tệp. Kiểm tra thư mục gốc IIS và quyền truy cập của Agent.','File operation failed. Check the IIS document root and Agent permissions.'],
  login:['Không đăng nhập được. Kiểm tra tên đăng nhập, mật khẩu và mã xác thực nếu đã bật MFA. Nếu vừa thử nhiều lần, hãy đợi vài phút.','Sign-in failed. Check your username, password and MFA code if enabled. If you tried several times, wait a few minutes.'],
  recovery:['Không đăng nhập được. Kiểm tra tài khoản, mật khẩu và mã khôi phục chưa sử dụng.','Sign-in failed. Check your username, password and an unused recovery code.'],
@@ -42,7 +44,7 @@ export function explain(error,lang,context){
  return text[lang==='vi'?0:1]+(status?' (HTTP '+status+')':'');
 }
 const states={
- queued:'Đang chờ',pending:'Chờ xử lý',leased:'Agent đã nhận',running:'Đang chạy',succeeded:'Hoàn tất',failed:'Thất bại',expired:'Hết hạn',removed:'Đã gỡ',active:'Đang hoạt động',suspended:'Tạm ngưng',ready:'Sẵn sàng',resolved:'Đã xử lý',acknowledged:'Đã xem',open:'Đang mở',disabled:'Đã tắt',sent:'Đã gửi',cancelled:'Đã hủy',needs_review:'Cần kiểm tra',manual_review:'Cần kiểm tra',start:'Khởi động',stop:'Dừng',restart:'Khởi động lại',write:'Ghi tệp',delete:'Xóa',mkdir:'Tạo thư mục',rename:'Đổi tên',list:'Liệt kê',read:'Đọc tệp'
+ queued:'Đang chờ',pending:'Chờ xử lý',leased:'Agent đã nhận',running:'Đang chạy',succeeded:'Hoàn tất',failed:'Thất bại',expired:'Hết hạn',removed:'Đã gỡ',active:'Đang hoạt động',suspended:'Tạm ngưng',ready:'Sẵn sàng',resolved:'Đã xử lý',acknowledged:'Đã xem',open:'Đang mở',disabled:'Đã tắt',sent:'Đã gửi',cancelled:'Đã hủy',needs_review:'Cần kiểm tra',manual_review:'Cần kiểm tra',start:'Khởi động',stop:'Dừng',restart:'Khởi động lại',write:'Ghi tệp',delete:'Xóa',mkdir:'Tạo thư mục',rename:'Đổi tên',list:'Liệt kê',read:'Đọc tệp',upload:'Tải lên',copy:'Sao chép',compress:'Nén ZIP',extract:'Giải nén ZIP'
 };
 export function stateLabel(value,lang){
  return lang==='vi'&&Object.hasOwn(states,value)?states[value]:value;
