@@ -61,6 +61,8 @@ var accountAuthentication = experimentalAuth || productionSignIn || productionAg
 MariaDbAccountStore? accounts = null;
 MariaDbAccountAdminStore? accountAdmin = null;
 MariaDbSubUserStore? subUsers = null;
+MariaDbAddonStore? addons = null;
+var addOnsEnabled = Environment.GetEnvironmentVariable("ESC_PANEL_ADDONS") == "1";
 MariaDbMailSettingsStore? mailSettings = null;
 MariaDbPasswordResetStore? passwordResets = null;
 SecretBox? settingsBox = null;
@@ -263,6 +265,7 @@ if (accountAuthentication)
     accounts = new MariaDbAccountStore(db);
     accountAdmin = new MariaDbAccountAdminStore(db);
     subUsers = new MariaDbSubUserStore(db);
+    addons = new MariaDbAddonStore(db);
     tenantAdmin = new MariaDbTenantAdminStore(db);
     contactProfiles = new MariaDbContactProfileStore(db);
     alerts = new MariaDbAlertStore(db);
@@ -1729,6 +1732,62 @@ if (accountAuthentication)
             var result = await subUsers!.RemoveAsync(session.AccountId, session.SessionId, tenantId, accountId, token);
             subUserLevels.TryRemove(accountId, out _);
             return result switch { AccountStateResult.Success => Results.NoContent(), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), _ => Results.NotFound() };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    async Task<IResult> SaveAddon(ValidatedSession session, Guid? addonId, AddonRequest b, CancellationToken token)
+    {
+        try
+        {
+            var limits = new AddonLimits(b.ExtraWebsites, b.ExtraDomainsPerSite, b.ExtraDatabasesPerSite, b.ExtraBackupSetsPerSite, b.ExtraScheduledTasksPerSite, b.ExtraTransferAccountsPerSite,
+                b.ExtraDiskMb, b.ExtraBandwidthMbMonth, b.ExtraDatabaseMb, b.GrantPhp, b.GrantAspnet, b.GrantSsl);
+            var (result, id) = await addons!.SaveAsync(session.AccountId, session.SessionId, addonId, b.AddonCode, b.DisplayName, b.Enabled ?? true, limits, token);
+            return result switch { AccountStateResult.Success => Results.Ok(new { addonId = id }), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), AccountStateResult.Conflict => Results.Conflict(), _ => Results.NotFound() };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    }
+    // Add-on services (ESC_PANEL_ADDONS=1, default off): catalog and per-subscription assignment, admin only.
+    app.MapGet("/api/v1/admin/addons", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        if (!addOnsEnabled) return Results.Ok(new { enabled = false, items = Array.Empty<AddonSummary>() });
+        var rows = await addons!.ListAsync(session.AccountId, session.SessionId, token);
+        return rows is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(new { enabled = true, items = rows });
+    });
+    app.MapPost("/api/v1/admin/addons", async (AddonRequest body, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!addOnsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        return await SaveAddon(session, null, body, token);
+    });
+    app.MapPut("/api/v1/admin/addons/{addonId:guid}", async (Guid addonId, AddonRequest body, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!addOnsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        return await SaveAddon(session, addonId, body, token);
+    });
+    app.MapGet("/api/v1/admin/subscriptions/{subscriptionId:guid}/addons", async (Guid subscriptionId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        if (!addOnsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        var rows = await addons!.ForSubscriptionAsync(session.AccountId, session.SessionId, subscriptionId, token);
+        return rows is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(rows);
+    });
+    app.MapPut("/api/v1/admin/subscriptions/{subscriptionId:guid}/addons", async (Guid subscriptionId, SubscriptionAddonsRequest body, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!addOnsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await addons!.SetForSubscriptionAsync(session.AccountId, session.SessionId, subscriptionId, (body.Items ?? []).Select(i => new SubscriptionAddon(i.AddonId, i.Quantity)).ToList(), token);
+            return result switch { AccountStateResult.Success => Results.NoContent(), AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden), AccountStateResult.Conflict => Results.Conflict(), _ => Results.NotFound() };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
@@ -3864,3 +3923,7 @@ internal sealed record RetentionVerificationRenewal(Guid LeaseToken);
 internal sealed record ServerPlacementPolicyRequest(string? Group,bool? Maintenance,int? MaxSites,ulong? MinFreeDiskBytes,int? MaxCpuPercent,int? MaxMemoryPercent);
 
 internal sealed record MigrationVerificationRequest(string? Note);
+internal sealed record AddonRequest(string? AddonCode, string? DisplayName, bool? Enabled, int ExtraWebsites, int ExtraDomainsPerSite, int ExtraDatabasesPerSite, int ExtraBackupSetsPerSite,
+    int ExtraScheduledTasksPerSite, int ExtraTransferAccountsPerSite, long ExtraDiskMb, long ExtraBandwidthMbMonth, long ExtraDatabaseMb, bool GrantPhp, bool GrantAspnet, bool GrantSsl);
+internal sealed record SubscriptionAddonItem(Guid AddonId, int Quantity);
+internal sealed record SubscriptionAddonsRequest(List<SubscriptionAddonItem>? Items);

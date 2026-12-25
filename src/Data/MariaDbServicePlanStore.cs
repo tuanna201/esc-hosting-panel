@@ -399,7 +399,7 @@ WHERE s.subscription_id=@subscription AND s.tenant_id=@tenant";
         return await command.ExecuteScalarAsync(token) as string;
     }
 
-    private static async Task<bool> AuthorizeAdminAsync(
+    internal static async Task<bool> AuthorizeAdminAsync(
         MySqlConnection conn, MySqlTransaction tx, Guid account, Guid session, CancellationToken token)
     {
         // Website and account stores lock the account before the session.

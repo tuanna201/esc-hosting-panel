@@ -25,15 +25,25 @@ public sealed record HostingQuota(
 
 internal static class MariaDbHostingQuota
 {
+    // Read per call so tests and operators can flip it; off by default.
+    internal static bool AddOnsEnabled => Environment.GetEnvironmentVariable("ESC_PANEL_ADDONS")=="1";
+
     internal static async Task<HostingQuota?> LockSubscriptionAsync(
         MySqlConnection conn, MySqlTransaction tx, string tenantId, Guid subscriptionId, CancellationToken token)
     {
         if (subscriptionId == Guid.Empty) return null;
         await using var cmd=conn.CreateCommand();cmd.Transaction=tx;
-        cmd.CommandText=@"SELECT s.subscription_id,p.plan_id,p.plan_code,p.display_name,
-p.max_websites,p.max_domains_per_site,p.max_databases_per_site,p.max_backup_sets_per_site,
-p.max_scheduled_tasks_per_site,p.max_transfer_accounts_per_site,p.disk_quota_mb,p.bandwidth_quota_mb_month,
-p.database_quota_mb,p.backup_retention_days,p.cpu_limit_percent,p.private_memory_mb,p.allow_php,p.allow_aspnet,p.allow_ssl
+        // Add-ons (ESC_PANEL_ADDONS=1) raise the plan limits: plan + sum(extra * quantity), capped to the column range; permissions are plan OR any grant.
+        string Extra(string column, ulong cap, string plan) => AddOnsEnabled
+            ? $"CAST(LEAST({cap},{plan}+COALESCE((SELECT SUM(a.{column}*sa.quantity) FROM subscription_addons sa JOIN service_addons a ON a.addon_id=sa.addon_id AND a.enabled=1 WHERE sa.subscription_id=s.subscription_id),0)) AS UNSIGNED)"
+            : plan;
+        string Grant(string column, string plan) => AddOnsEnabled
+            ? $"({plan} OR EXISTS(SELECT 1 FROM subscription_addons sa JOIN service_addons a ON a.addon_id=sa.addon_id AND a.enabled=1 WHERE sa.subscription_id=s.subscription_id AND a.{column}=1))"
+            : plan;
+        cmd.CommandText=$@"SELECT s.subscription_id,p.plan_id,p.plan_code,p.display_name,
+{Extra("extra_websites",65535,"p.max_websites")},{Extra("extra_domains_per_site",65535,"p.max_domains_per_site")},{Extra("extra_databases_per_site",65535,"p.max_databases_per_site")},{Extra("extra_backup_sets_per_site",65535,"p.max_backup_sets_per_site")},
+{Extra("extra_scheduled_tasks_per_site",65535,"p.max_scheduled_tasks_per_site")},{Extra("extra_transfer_accounts_per_site",65535,"p.max_transfer_accounts_per_site")},{Extra("extra_disk_mb",2147483647,"p.disk_quota_mb")},{Extra("extra_bandwidth_mb_month",2147483647,"p.bandwidth_quota_mb_month")},
+{Extra("extra_database_mb",2147483647,"p.database_quota_mb")},p.backup_retention_days,p.cpu_limit_percent,p.private_memory_mb,{Grant("grant_php","p.allow_php")},{Grant("grant_aspnet","p.allow_aspnet")},{Grant("grant_ssl","p.allow_ssl")}
 FROM hosting_subscriptions s
 JOIN hosting_service_plans p ON p.plan_id=s.plan_id AND p.enabled=1
 WHERE s.subscription_id=@subscription AND s.tenant_id=@tenant AND s.status='active'
