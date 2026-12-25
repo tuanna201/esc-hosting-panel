@@ -47,3 +47,28 @@ test('filter by status and search by code across pages',()=>{
  assert.equal(ui.rows.value.length,1);
  assert.equal(ui.rows.value[0].planCode,'sku10');
 });
+test('three Plesk tabs render; unsupported tabs stay disabled and read-only',()=>{
+ const ui=setup(null);
+ assert.equal(ui.mainTab.value,'hosting');
+ ui.pick('reseller');assert.equal(ui.mainTab.value,'reseller');
+ ui.pick('addons');assert.equal(ui.mainTab.value,'addons');
+ const tpl=ServicePlans.template;
+ for(const label of ['Gói dịch vụ lưu trữ','Gói dịch vụ đại lý','Các dịch vụ bổ sung','Thêm phần bổ sung','Làm cho có hiệu lực','Gỡ bỏ dịch vụ','Nhà cung cấp','Số lượng thuê bao'])assert.ok(tpl.includes(label),label);
+ // add-on and reseller toolbars have no click handlers, so nothing can call the API
+ const unsupported=tpl.slice(tpl.indexOf("v-else-if=\"mainTab==='reseller'\""));
+ assert.ok(!/@click="(?!pick)/.test(unsupported.replace(/<\/template>\s*<form[\s\S]*/,'')));
+ assert.ok(!tpl.includes('tenant'));
+});
+test('copy plans needs exactly one selected plan and opens an identity-free draft',()=>{
+ const plans=[plan,{...plan,planId:'b',planCode:'b200'}];
+ const ui=setup(null,plans);
+ assert.equal(ui.canCopy.value,false);
+ ui.chooseAll(true);
+ assert.equal(ui.selected.value.length,2);
+ assert.equal(ui.allChosen.value,true);
+ ui.copySelected();assert.equal(ui.draft.value,null);
+ ui.chooseAll(false);ui.selected.value=['b'];
+ ui.copySelected();
+ assert.equal(ui.draft.value.planCode,'');
+ assert.equal(ui.original.value,null);
+});
