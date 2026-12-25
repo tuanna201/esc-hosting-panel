@@ -319,16 +319,15 @@ else Console.WriteLine("PASS public panel sign-in route boundary");
     Reject(good with{Company="a\nb"});Reject(good with{ExtraInfo="a\u0000b"});Reject(good with{City=new string('c',101)});
     Console.WriteLine("PASS contact profile validation, normalization and plain-text limits");
 }
-return failed == 0 ? 0 : 1;
-
 {
     var token = new string('a', 43);
     if (PasswordResetEmail.Link("panel.example.invalid", token) != "https://panel.example.invalid/#reset=" + token ||
         PasswordResetEmail.Link(null, token) is not null || PasswordResetEmail.Link("bad host/x", token) is not null ||
         PasswordResetEmail.Link("panel.example.invalid", "short") is not null || PasswordResetEmail.Link("panel.example.invalid", new string('!', 43)) is not null)
-    { Console.Error.WriteLine("FAIL reset link must use the configured host and a well-formed token only"); Environment.Exit(1); }
+    { Console.Error.WriteLine("FAIL reset link must use the configured host and a well-formed token only"); failed++; }
     var mail = PasswordResetEmail.Build("https://panel.example.invalid/#reset=" + token, "<b>x</b>&", 45);
     if (!mail.Text.Contains("45 phút") || mail.Html.Contains("<b>x</b>") || !mail.Html.Contains("&lt;b&gt;") || !mail.Subject.Contains("Đặt lại mật khẩu"))
-    { Console.Error.WriteLine("FAIL reset e-mail template (Vietnamese text, HTML escaping)"); Environment.Exit(1); }
+    { Console.Error.WriteLine("FAIL reset e-mail template (Vietnamese text, HTML escaping)"); failed++; }
     Console.WriteLine("PASS password reset e-mail link host and template");
 }
+return failed == 0 ? 0 : 1;
