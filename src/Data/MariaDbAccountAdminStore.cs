@@ -101,6 +101,8 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
         target.Parameters.AddWithValue("@target", targetId.ToString("D"));
         var role = await target.ExecuteScalarAsync(token) as string;
         if (role is null) return AccountStateResult.NotFound;
+        // An account that is being removed (reseller or a customer login that goes with it) stays disabled until the removal is cancelled.
+        if (enabled && await MariaDbResellerRemovalStore.IsUnderRemovalAsync(conn, tx, targetId.ToString("D"), token)) return AccountStateResult.Conflict;
         // The authorized, enabled actor remains an administrator, so disabling
         // another account cannot remove the last enabled administrator.
         await using var update = conn.CreateCommand();

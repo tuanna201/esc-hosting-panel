@@ -1,7 +1,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { explain } from './feedback.js';
 import { FIELD_ERRORS, PAGE_SIZES, accountsOf, customerRowsFor, filterByText, filterResellers, generatePassword, moveOwners, pageSlice, resellerPlanSupported,
- resellerRemoveSupported, resellerSubscriptionActionsSupported, sortResellers, validateReseller } from './resellers.js';
+ removalError, removalProgress, removalReady, resellerRemoveSupported, resellerSubscriptionActionsSupported, sortResellers, validateReseller } from './resellers.js';
 import ContactFields from './ContactFields.js';
 import ContactPanel from './ContactPanel.js';
 import { contactPayload, emptyContact, validateContact } from './contactProfile.js';
@@ -9,7 +9,7 @@ import { applyCustomerStatus, convertRequest, moveRequest, ownershipError, planC
 
 // Admin-only reseller pages (list, detail, create). A reseller is a panel account with
 // the Reseller role; its "customers" are the tenants assigned to that account. Actions the
-// backend cannot do safely yet (delete, impersonation) stay disabled.
+// backend cannot do safely yet stay disabled. Reseller removal needs the server flag ESC_PANEL_RESELLER_REMOVAL.
 export default {
  components: { ContactFields, ContactPanel },
  props: { token: String, lang: String, principal: Object, loginAsLocked: Boolean },
@@ -26,6 +26,7 @@ export default {
   const accounts = ref([]), tenantSel = ref([]), cSearch = ref(''), cSize = ref(10), cPage = ref(1), sSearch = ref('');
   const plans = ref([]), planChoice = ref(''), createPlan = ref('');
   const dialog = ref(null), dialogBusy = ref(false), dialogError = ref(''), results = ref([]), moveOwner = ref('admin'), owners = ref([]);
+  const removal = ref(null), removalTyped = ref(''), removalCode = ref('');
   const scope = new AbortController();
   onUnmounted(() => scope.abort());
 
@@ -48,7 +49,10 @@ export default {
     headers: { Authorization: 'Bearer ' + props.token, 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body)
    });
-   if (!response.ok) throw Object.assign(Error('HTTP ' + response.status), { status: response.status });
+   if (!response.ok) {
+    let code = ''; try { code = (await response.json())?.code ?? ''; } catch { /* no body */ }
+    throw Object.assign(Error('HTTP ' + response.status), { status: response.status, code });
+   }
    return response.status === 204 ? null : response.json();
   }
   async function run(work) {
@@ -193,7 +197,19 @@ export default {
    catch (e) { if (!scope.signal.aborted) dialogError.value = explain(e, props.lang); }
    return true;
   }
-  const openRemove = (rows, scope = 'reseller') => rows.length ? (openDialog({ kind: 'remove', rows, scope }), true) : false;
+  const openRemove = (rows, scope = 'reseller') => {
+   if (!rows.length) return false;
+   openDialog({ kind: 'remove', rows, scope }); removal.value = null; removalTyped.value = ''; removalCode.value = '';
+   if (scope === 'reseller' && rows.length === 1) loadRemoval(rows[0].accountId);
+   return true;
+  };
+  async function loadRemoval(accountId) {
+   try { removal.value = await request('/resellers/' + encodeURIComponent(accountId) + '/removal'); }
+   catch (e) { if (!scope.signal.aborted) dialogError.value = explain(e, props.lang); }
+  }
+  const removalOk = computed(() => !!dialog.value && removalReady({ rows: dialog.value.rows, scope: dialog.value.scope, info: removal.value, typed: removalTyped.value, code: removalCode.value }));
+  const removalText = computed(() => removalProgress(removal.value?.status, props.lang === 'vi'));
+  const removalCanCancel = computed(() => !!removal.value?.status?.canCancel);
   const accountsOfSelected = computed(() => accountsOf(selectedTenants.value));
   const statusHint = computed(() => t('Đình chỉ: tài khoản không đăng nhập được. Kích hoạt: cho phép đăng nhập lại. Cần xác nhận trước khi áp dụng.', 'Suspend blocks sign-in; Activate allows it again. You confirm before anything changes.'));
   const subHint = computed(() => t('Đại lý không sở hữu thuê bao riêng: mọi thuê bao thuộc khách hàng của đại lý. Danh sách này chỉ để xem; hãy quản lý thuê bao ở trang Thuê bao.', 'A reseller owns no subscriptions of its own: every subscription belongs to one of its customers. This list is read-only; manage subscriptions on the Subscriptions page.'));
@@ -229,8 +245,38 @@ export default {
    } else dialogError.value = error.value;
    return ok;
   }
-  // Removing a reseller deletes its customers, subscriptions and websites. No safe API exists, so the dialog is a preview.
-  const confirmRemove = () => false;
+  // Queues the paced removal (no backup, slow scheduled deletion). Needs the typed username and, while MFA is on, a fresh code.
+  async function confirmRemove() {
+   if (!removalOk.value || dialogBusy.value || !admin.value) return false;
+   const row = dialog.value.rows[0];
+   dialogBusy.value = true; dialogError.value = '';
+   try {
+    await request('/resellers/' + encodeURIComponent(row.accountId) + '/removal', { method: 'POST', body: { confirm: true, confirmUsername: removalTyped.value, totpCode: removal.value?.mfaRequired ? removalCode.value.trim() : undefined } });
+    notice.value = t('Đã xếp hàng xóa đại lý. Truy cập đã bị thu hồi; dữ liệu được gỡ chậm theo lịch.', 'Reseller removal queued. Access is revoked; data is removed slowly on a schedule.');
+    await loadRemoval(row.accountId); removalCode.value = '';
+    return true;
+   } catch (e) {
+    if (!scope.signal.aborted) {
+     let code = ''; try { code = (await e.response?.json())?.code ?? ''; } catch { /* no body */ }
+     dialogError.value = e.status ? removalError(e.status, e.code ?? code, props.lang === 'vi') : explain(e, props.lang);
+    }
+    return false;
+   } finally { if (!scope.signal.aborted) dialogBusy.value = false; }
+  }
+  async function cancelRemoval() {
+   if (dialog.value?.kind !== 'remove' || dialogBusy.value || !removalCanCancel.value) return false;
+   const row = dialog.value.rows[0];
+   dialogBusy.value = true; dialogError.value = '';
+   try {
+    await request('/resellers/' + encodeURIComponent(row.accountId) + '/removal/cancel', { method: 'POST' });
+    notice.value = t('Đã hủy xóa đại lý và khôi phục truy cập.', 'Reseller removal cancelled and access restored.');
+    await loadRemoval(row.accountId);
+    return true;
+   } catch (e) {
+    if (!scope.signal.aborted) dialogError.value = e.status ? removalError(e.status, '', props.lang === 'vi') : explain(e, props.lang);
+    return false;
+   } finally { if (!scope.signal.aborted) dialogBusy.value = false; }
+  }
 
   async function refreshCurrent() {
    if (view.value === 'detail' && detail.value) await loadDetail(detail.value.reseller.accountId);
@@ -244,7 +290,7 @@ export default {
    openDetail, backToList, openCreate, generate, create, assignAccess, loginAs,
    accounts, tenantSel, cSearch, cSize, cPage, sSearch, customerRows, cFiltered, cView, selectedTenants, cAllChosen, subRows, chooseAllTenants, setCSize, label,
    dialog, dialogBusy, dialogError, results, moveOwner, owners, closeDialog, openResellerStatus, openCustomerStatus, confirmStatus, openToCustomer, confirmToCustomer,
-   openToReseller, confirmToReseller, accountsOfSelected, statusHint, subHint, planHint, openMove, confirmMove, openRemove, confirmRemove, plans, planChoice, createPlan, openPlan, confirmPlan, previewPlan, planPreview, planConfirm, overuseNeedsConfirm, usageName, usageOver, resellerPlanSupported, resellerRemoveSupported, resellerSubscriptionActionsSupported };
+   openToReseller, confirmToReseller, accountsOfSelected, statusHint, subHint, planHint, openMove, confirmMove, openRemove, confirmRemove, cancelRemoval, removal, removalTyped, removalCode, removalOk, removalText, removalCanCancel, plans, planChoice, createPlan, openPlan, confirmPlan, previewPlan, planPreview, planConfirm, overuseNeedsConfirm, usageName, usageOver, resellerPlanSupported, resellerRemoveSupported, resellerSubscriptionActionsSupported };
  },
  template: `
 <section class="resellers-page customer-page" v-if="admin">
@@ -458,8 +504,26 @@ export default {
    <h3>{{t('Gỡ bỏ','Remove')}}</h3>
    <p v-if="dialog.scope==='customer'" data-role="remove-question">{{t('Bạn có chắc muốn gỡ bỏ khách hàng '+dialog.rows.map(label).join(', ')+' cùng toàn bộ thuê bao của họ không?','Remove the customer '+dialog.rows.map(label).join(', ')+' together with all their subscriptions?')}}</p>
    <p v-else data-role="remove-question">{{t('Bạn có chắc muốn gỡ bỏ tài khoản đại lý '+dialog.rows.map(label).join(', ')+' cùng toàn bộ của họ gói dịch vụ, khách hàng và thuê bao không?','Remove the reseller account '+dialog.rows.map(label).join(', ')+' together with all their service plans, customers and subscriptions?')}}</p>
-   <p class="notice">{{t('Chưa khả dụng: gỡ bỏ sẽ xóa website, cơ sở dữ liệu, tệp và bản sao lưu của mọi khách hàng bên dưới. Backend chưa có API an toàn (sao lưu trước, nhật ký, xóa chậm theo lịch) nên nút xác nhận đang bị khóa và không có gì bị xóa.','Not available yet: removal would delete websites, databases, files and backups of every customer below. The backend has no safe API (backup first, audit trail, scheduled slow deletion), so confirm is locked and nothing is deleted.')}}</p>
-   <div class="actions"><button type="button" class="danger" data-action="confirm-remove" :disabled="!resellerRemoveSupported" @click="confirmRemove">{{t('Có, gỡ bỏ','Yes, remove')}}</button><button type="button" class="language" data-action="cancel-remove" @click="closeDialog">{{t('Không','No')}}</button></div>
+   <div v-if="dialog.scope!=='reseller'" class="notice">{{t('Chưa khả dụng cho khách hàng: chưa có API gỡ riêng một khách hàng. Hãy gỡ đại lý (kèm khách hàng của đại lý) hoặc gỡ từng thuê bao ở trang Thuê bao.','Not available for a single customer yet: there is no API for it. Remove the reseller (with its customers) or remove subscriptions from the Subscriptions page.')}}</div>
+   <div v-else-if="dialog.rows.length!==1" class="notice">{{t('Hãy chọn từng đại lý một để gỡ bỏ.','Select one reseller at a time to remove.')}}</div>
+   <template v-else>
+    <p v-if="!removal" class="muted">{{t('Đang tải…','Loading…')}}</p>
+    <div v-else-if="!removal.enabled" class="notice" data-role="removal-off">{{t('Tính năng xóa đại lý đang tắt trên máy chủ (ESC_PANEL_RESELLER_REMOVAL). Không có gì bị xóa.','Reseller removal is switched off on the server (ESC_PANEL_RESELLER_REMOVAL). Nothing is deleted.')}}</div>
+    <template v-if="removal">
+     <ul data-role="removal-preview">
+      <li v-for="x in removal.preview.tenants" :key="x.tenantId">{{x.displayName}}: {{x.mode==='remove'?t('sẽ bị gỡ ('+x.subscriptionCount+' thuê bao)','will be removed ('+x.subscriptionCount+' subscriptions)'):t('giữ lại (dùng chung với đại lý/quản trị viên khác, chỉ gỡ liên kết)','kept (shared with another reseller/administrator; only the link is dropped)')}}</li>
+     </ul>
+     <p>{{t('Tổng: '+removal.preview.subscriptionCount+' thuê bao, '+removal.preview.websiteCount+' website, '+removal.preview.accountsDeleted+' tài khoản đăng nhập khách hàng sẽ bị xóa.','Total: '+removal.preview.subscriptionCount+' subscriptions, '+removal.preview.websiteCount+' websites, '+removal.preview.accountsDeleted+' customer logins will be deleted.')}}</p>
+     <p class="notice">{{t('Không sao lưu. Đại lý và khách hàng bị khóa ngay, mọi phiên đăng nhập bị thu hồi; thuê bao được gỡ chậm theo lịch. Xóa dữ liệu (tệp, cơ sở dữ liệu, bản sao lưu) chỉ chạy khi quản trị bật công tắc xóa dữ liệu; nếu chưa bật, dữ liệu được giữ và chờ.','No backup is made. The reseller and customers are locked immediately and all sessions revoked; subscriptions are removed slowly on a schedule. Deleting data (files, databases, backups) only runs when the data-deletion switches are on; otherwise data is kept and waits.')}}</p>
+     <p v-if="removalText" data-role="removal-status">{{removalText}}</p>
+     <template v-if="removal.enabled&&(!removal.status||['cancelled','completed'].includes(removal.status.state))">
+      <label>{{t('Gõ tên người dùng "'+dialog.rows[0].username+'" để xác nhận','Type the username "'+dialog.rows[0].username+'" to confirm')}} <input v-model="removalTyped" data-role="removal-confirm-name" autocomplete="off" :disabled="dialogBusy"></label>
+      <label v-if="removal.mfaRequired">{{t('Mã xác thực (6 số)','Authenticator code (6 digits)')}} <input v-model="removalCode" data-role="removal-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" :disabled="dialogBusy"></label>
+     </template>
+    </template>
+   </template>
+   <p v-if="dialogError" class="error" role="alert">{{dialogError}}</p>
+   <div class="actions"><button type="button" class="danger" data-action="confirm-remove" :disabled="!removalOk||dialogBusy" @click="confirmRemove">{{t('Có, gỡ bỏ','Yes, remove')}}</button><button v-if="removalCanCancel" type="button" class="language" data-action="cancel-removal" :disabled="dialogBusy" @click="cancelRemoval">{{t('Hủy việc gỡ bỏ','Cancel the removal')}}</button><button type="button" class="language" data-action="cancel-remove" :disabled="dialogBusy" @click="closeDialog">{{t('Đóng','Close')}}</button></div>
   </template>
  </form></div>
 </section>`

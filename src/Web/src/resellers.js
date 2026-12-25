@@ -63,10 +63,44 @@ export const FIELD_ERRORS = {
   confirm: ['Mật khẩu nhập lại không khớp.', 'Password confirmation does not match.']
 };
 
-// What the backend cannot do safely yet. The UI renders these controls disabled, never hidden.
-// Removing a reseller would delete its customers, subscriptions, IIS sites, databases and files:
-// there is no API for that (it needs a backup and an audit trail, see docs/subscription-removal.md).
-export const resellerRemoveSupported = false;
+// Reseller removal (docs/reseller-removal.md): POST /admin/resellers/{id}/removal queues a paced, audited removal. The API itself
+// stays off unless ESC_PANEL_RESELLER_REMOVAL=1; GET /admin/resellers/{id}/removal reports `enabled`, so the confirm button follows
+// the server, not this constant. Removing a plain customer has no API yet and stays locked (see customerActions.js).
+export const resellerRemoveSupported = true;
+
+// The person must type the reseller's username (and a fresh authenticator code while MFA is on) before the button works.
+export function removalReady({ rows, scope, info, typed, code }) {
+  if (scope !== 'reseller' || !Array.isArray(rows) || rows.length !== 1 || !info?.enabled || info.status?.state && !['cancelled', 'completed'].includes(info.status.state)) return false;
+  if (String(typed ?? '') !== rows[0].username) return false;
+  return !info.mfaRequired || /^\d{6}$/.test(String(code ?? '').trim());
+}
+
+export function removalProgress(status, vi) {
+  if (!status) return '';
+  const base = vi ? `${status.subscriptionsDone}/${status.subscriptionsTotal} thuê bao đã gỡ` : `${status.subscriptionsDone}/${status.subscriptionsTotal} subscriptions removed`;
+  const waiting = status.subscriptionsWaitingData || status.dataPending
+    ? (vi ? `, ${status.subscriptionsWaitingData || status.dataPending} chờ xóa dữ liệu (đang tắt)` : `, ${status.subscriptionsWaitingData || status.dataPending} waiting for data deletion (off)`) : '';
+  const names = vi
+    ? { queued: 'Đã xếp hàng', running: 'Đang xóa', completed: 'Đã hoàn tất', cancelled: 'Đã hủy', needsAttention: 'Cần xử lý' }
+    : { queued: 'Queued', running: 'Removing', completed: 'Completed', cancelled: 'Cancelled', needsAttention: 'Needs attention' };
+  return (names[status.state] ?? status.state) + ': ' + base + waiting;
+}
+
+export function removalError(status, code, vi) {
+  if (status === 403 && code === 'mfa_required') return vi ? 'Mã xác thực không đúng hoặc đã được dùng. Đợi mã mới rồi thử lại.' : 'The code is wrong or already used. Wait for the next code and try again.';
+  if (status === 403) return vi ? 'Bạn không có quyền.' : 'Not allowed.';
+  if (status === 429) return vi ? 'Quá nhiều lần thử. Hãy đợi vài phút.' : 'Too many attempts. Wait a few minutes.';
+  if (status === 404) return vi ? 'Không tìm thấy đại lý.' : 'Reseller not found.';
+  if (status === 400) return vi ? 'Tên người dùng xác nhận không khớp.' : 'The confirmation username does not match.';
+  if (status === 409) {
+    if (code === 'reseller_removal_disabled') return vi ? 'Tính năng xóa đại lý đang tắt trên máy chủ.' : 'Reseller removal is switched off on the server.';
+    if (code === 'reseller_removal_alreadyRemoving') return vi ? 'Đại lý này đang được xóa.' : 'This reseller is already being removed.';
+    if (code === 'reseller_removal_conflict') return vi ? 'Có tác vụ đang chạy trên thuê bao của đại lý. Đợi xong rồi thử lại.' : 'A job is running on one of the reseller\'s subscriptions. Try again when it has finished.';
+    return vi ? 'Không thể thực hiện lúc này.' : 'This cannot be done right now.';
+  }
+  return vi ? 'Không thực hiện được yêu cầu.' : 'The request failed.';
+}
+
 // Reseller plans exist (migration 054, /admin/reseller-plans). Move/convert still only accept the "custom" plan.
 export const resellerPlanSupported = true;
 // A reseller owns no subscriptions: every subscription belongs to a customer tenant.
