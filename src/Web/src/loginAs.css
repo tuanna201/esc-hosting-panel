@@ -2,3 +2,5 @@
 .login-as-banner span { flex:1 1 320px; font-weight:600; }
 .login-as-banner button { background:#fff; color:#b3261e; border:0; font-weight:700; }
 .login-as-rules { margin:0 0 12px; padding-left:20px; }
+.mfa-off-badge { display:inline-flex; align-items:center; padding:4px 9px; border-radius:3px; font-size:12px; font-weight:700; white-space:nowrap; color:#6b2a00; background:#ffe7bf; border:1px solid #d98a1c; }
+@media (prefers-color-scheme: dark) { .mfa-off-badge { color:#ffd9a0; background:#4a2f08; border-color:#b8741a; } }
