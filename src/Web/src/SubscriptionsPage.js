@@ -41,6 +41,8 @@ export default {
   const planOpen = ref(false), planStep = ref('form'), planChoice = ref(''), planBusy = ref(false);
   const planError = ref(''), planResults = ref([]), planList = ref([]);
   const ownerOpen = ref(false), ownerChoice = ref(''), ownerSearch = ref(''), ownerBusy = ref(false), ownerError = ref(''), ownerList = ref([]);
+  const removeOpen = ref(false), removeConfirm = ref(false), removeBusy = ref(false), removeError = ref(''), removeSites = ref({});
+  const removeSupported = false; // no delete API: the final action stays disabled until a safe design is approved
   const scope = new AbortController();
   let listRequest;
   onUnmounted(() => { scope.abort(); listRequest?.abort(); });
@@ -177,6 +179,22 @@ export default {
    const q=ownerSearch.value.trim().toLocaleLowerCase();
    return ownerList.value.filter(o => !q||[o.displayName,o.tenantId].some(v=>String(v||'').toLocaleLowerCase().includes(q)));
   });
+  async function openRemoveDialog() {
+   if (!hasSelection.value||removeBusy.value) return;
+   removeOpen.value=true; removeConfirm.value=false; removeError.value=''; removeSites.value={}; removeBusy.value=true;
+   try {
+    const byTenant={};
+    for (const r of selectedRows.value) {
+     const tenantId=r.tenantId||props.tenant;
+     byTenant[tenantId] ??= await request('/api/v1/tenants/'+encodeURIComponent(tenantId)+'/websites');
+     removeSites.value={...removeSites.value,[r.subscriptionId]:byTenant[tenantId]
+      .filter(w=>w.subscriptionId===r.subscriptionId&&!w.deprovisionedUtc).map(w=>w.hostname)};
+    }
+   } catch(e) { if (!scope.signal.aborted) removeError.value=explain(e,props.lang); }
+   finally { removeBusy.value=false; }
+  }
+  function closeRemoveDialog() { removeOpen.value=false; removeConfirm.value=false; }
+  const canRemove = computed(() => removeSupported && removeConfirm.value && !removeBusy.value);
   function toggleAll(event) {
    selected.value = event.target.checked ? rows.value.map(r => r.subscriptionId) : [];
   }
@@ -288,6 +306,7 @@ export default {
    error,formError,notice,statusError,formOpen,dialog,usage,tenants,plans,target,planId,name,expiration,
    externalSource,externalId,method,customize,domainName,selected,detail,tab,sites,sitesBusy,sitesError,siteTools,pendingTabs,allSelected,selectedRows,toggleAll,openDetail,closeDetail,detailStatus,stateLabel,t,state,date,effectiveStatus,statuses,load,browse,move,openForm,create,chooseStatus,changeStatus,statusMenu,statusResults,closeStatusDialog,
    planOpen,planStep,planChoice,planBusy,planError,planResults,planList,newPlan,hasSelection,applicable,rowName,outcomeText,violationText,openPlanDialog,closePlanDialog,reviewPlan,applyPlan,
+   removeOpen,removeConfirm,removeBusy,removeError,removeSites,removeSupported,canRemove,openRemoveDialog,closeRemoveDialog,
    ownerOpen,ownerChoice,ownerSearch,ownerBusy,ownerError,ownerOptions,openOwnerDialog};
  },
 template:`<section class="customer-page subscriptions-page">
@@ -307,7 +326,8 @@ template:`<section class="customer-page subscriptions-page">
      <li role="none"><button type="button" role="menuitem" class="language" data-status="suspended" @click="chooseStatus('suspended')">{{t('Đã đình chỉ','Suspended')}}</button></li>
      <li role="none"><button type="button" role="menuitem" class="language" data-status="active" @click="chooseStatus('active')">{{t('Hoạt động','Active')}}</button></li>
     </ul></span>
-   <button type="button" class="language" disabled :title="t('Chưa có API gỡ bỏ','Remove API not available')">{{t('Gỡ bỏ','Remove')}}</button>
+   <button v-if="admin" type="button" class="language" data-action="remove" :disabled="saving||removeBusy||!hasSelection" :title="hasSelection?'':t('Chọn ít nhất một thuê bao','Select at least one subscription')" @click="openRemoveDialog">{{t('Gỡ bỏ','Remove')}}</button>
+   <button v-else type="button" class="language" disabled :title="t('Chỉ quản trị viên','Administrators only')">{{t('Gỡ bỏ','Remove')}}</button>
    <button type="button" class="language" :disabled="listBusy||saving" @click="load">{{t('Làm mới','Refresh')}}</button>
   </div>
   <div v-if="planOpen" class="plesk-drawer-backdrop" data-dialog="change-plan" @click.self="closePlanDialog">
@@ -346,6 +366,21 @@ template:`<section class="customer-page subscriptions-page">
     <button v-else-if="planStep==='confirm'" :disabled="planBusy||!applicable">{{t('Xác nhận đổi gói','Confirm plan change')}} ({{applicable}})</button>
     <button type="button" class="language" :disabled="planBusy" @click="planStep==='confirm'?planStep='form':closePlanDialog()">{{planStep==='result'?t('Đóng','Close'):planStep==='confirm'?t('Quay lại','Back'):t('Hủy','Cancel')}}</button>
    </div>
+  </form></div>
+  <div v-if="removeOpen" class="plesk-drawer-backdrop" data-dialog="remove" @click.self="closeRemoveDialog">
+  <form class="plesk-drawer onboarding-step" role="alertdialog" @submit.prevent>
+   <h3>{{selectedRows.length===1?t('Bạn có chắc muốn gỡ bỏ thuê bao ','Remove subscription ')+selectedRows[0].displayName+t(' không?','?'):t('Bạn có chắc muốn gỡ bỏ '+selectedRows.length+' thuê bao đã chọn không?','Remove the '+selectedRows.length+' selected subscriptions?')}}</h3>
+   <p v-if="removeBusy" role="status">{{t('Đang tải danh sách miền…','Loading domains…')}}</p>
+   <template v-for="r in selectedRows" :key="r.subscriptionId">
+    <div v-if="(removeSites[r.subscriptionId]||[]).length"><p>{{t('Các miền sau cũng sẽ bị xóa theo','These domains will also be deleted')}} ({{r.displayName}}):</p>
+     <ul><li v-for="h in removeSites[r.subscriptionId]" :key="h">{{h}}</li></ul></div>
+   </template>
+   <p>⚠ {{t('Nếu xóa một thuê bao, bạn sẽ không thể khôi phục lại được, do đó chúng tôi cần bạn xác nhận để tiến hành.','A removed subscription cannot be restored, so we need your confirmation.')}}</p>
+   <label class="check"><input type="checkbox" v-model="removeConfirm" :disabled="removeBusy"> {{t('Tôi xác nhận tôi muốn xóa các thuê bao được chọn.','I confirm I want to delete the selected subscriptions.')}}</label>
+   <p v-if="!removeSupported" data-role="remove-note" role="status">{{t('Chưa thể gỡ bỏ: hệ thống chưa có API xóa thuê bao an toàn (xóa website IIS, CSDL, tập tin, sao lưu cần quy trình riêng có sao lưu trước và nhật ký). Hộp thoại này chỉ để xem trước.','Removal is not available yet: there is no safe delete API (IIS sites, databases, files and backups need a dedicated flow with a backup first and an audit trail). This dialog is a preview only.')}}</p>
+   <p v-if="removeError" role="alert">{{removeError}}</p>
+   <div class="actions"><button type="button" data-action="confirm-remove" :disabled="!canRemove">{{t('Có, gỡ bỏ','Yes, remove')}}</button>
+    <button type="button" class="language" autofocus @click="closeRemoveDialog">{{t('Không','No')}}</button></div>
   </form></div>
   <div v-if="ownerOpen" class="plesk-drawer-backdrop" data-dialog="change-owner" @click.self="ownerOpen=false">
   <form class="plesk-drawer onboarding-step" @submit.prevent>

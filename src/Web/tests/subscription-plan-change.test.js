@@ -83,3 +83,17 @@ test('status menu needs selection and admin',()=>{
  const ui=setup([]);ui.chooseStatus('suspended');assert.equal(ui.dialog.value,null);
  assert.ok(Page.template.includes('data-status="suspended"')&&Page.template.includes('data-status="active"'));
 });
+
+test('remove dialog lists domains, needs confirmation and can never delete',async()=>{
+ const calls=[];const ui=setup(calls);
+ const base=globalThis.fetch;
+ globalThis.fetch=async(url,init={})=>url.includes('/websites')?{ok:true,status:200,json:async()=>[{subscriptionId:'s1',hostname:'m.a.vn'},{subscriptionId:'s9',hostname:'x.vn'}]}:base(url,init);
+ ui.rows.value=rows.map(r=>({...r,tenantId:'t1'}));ui.selected.value=['s1'];
+ await ui.openRemoveDialog();
+ assert.deepEqual(ui.removeSites.value.s1,['m.a.vn']);
+ assert.equal(ui.canRemove.value,false);
+ ui.removeConfirm.value=true;
+ assert.equal(ui.canRemove.value,false,'no delete API: stays disabled even when confirmed');
+ assert.ok(Page.template.includes('data-role="remove-note"'));
+ assert.ok(!calls.some(c=>c.init.method==='DELETE'));
+});
