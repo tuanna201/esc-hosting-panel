@@ -37,4 +37,4 @@ Not tested: the IIS rewrite rule on a real Windows Server (the code compiles for
 * Worker (`SslExpiryNoticeService`, hourly, database only, ON by default; `ESC_PANEL_SSL_EXPIRY_NOTICES=0` turns it off) looks at the newest issued certificate of each active website and creates **one notice per certificate and threshold**: <=30, <=14, <=7, <=1 day left, and expired. The unique key `(site, certificate expiry, threshold)` makes repeats impossible; a certificate first seen at 5 days gets only the 7-day notice.
 * Admins see the notices in the Alert Center page ("SSL certificates about to expire") and can acknowledge them. A renewal (newer issued certificate) retires the old certificate's notices. Existing server-level alerts (`ssl-expiry-record`) are unchanged.
 * Customers see a warning in the website SSL tool using the same thresholds, computed from the orders they can already read.
-* No email: notices are in-panel only. Migration `057_ssl_expiry_notices.sql` (renumber at merge: PR 60 also uses 057).
+* No email: notices are in-panel only. Migration `058_ssl_expiry_notices.sql`.
