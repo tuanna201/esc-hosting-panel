@@ -189,7 +189,7 @@ export default {
    <div class="actions"><button :disabled="saving||optionsBusy||!target||!planId">{{t('Tạo thuê bao','Create subscription')}}</button>
     <button type="button" class="language" :disabled="saving||optionsBusy" @click="formOpen=false">{{t('Hủy','Cancel')}}</button></div>
   </form>
-  <label v-if="!admin">{{t('Khách hàng','Customer')}}<select :value="tenant" @change="$emit('tenant',$event.target.value)">
+  <label v-if="!admin&&principal.tenants.length>1">{{t('Khách hàng','Customer')}}<select :value="tenant" @change="$emit('tenant',$event.target.value)">
    <option value="">—</option><option v-for="id in principal.tenants" :key="id" :value="id">{{id}}</option>
   </select></label>
   <form class="subscription-filters" @submit.prevent="browse(true)">
