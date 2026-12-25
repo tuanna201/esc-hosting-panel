@@ -224,3 +224,11 @@ test('detail loads by account id and assign-access is emitted for the existing t
  ui.assignAccess(rows[0]);
  assert.deepEqual(emitted,[['assign-access','a']]);
 });
+
+test('reseller plan: list column, detail change-plan dialog and create select exist',()=>{
+ const html=ResellersPage.template;
+ assert.match(html,/data-col="plan"/);
+ assert.match(html,/data-action="change-plan"/);
+ assert.match(html,/dialog\.kind==='plan'/);
+ assert.match(html,/data-field="plan"/);
+});

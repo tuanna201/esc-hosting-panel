@@ -2076,6 +2076,23 @@ if (accountAuthentication)
         if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         return Results.Ok(result);
     });
+    app.MapPut("/api/v1/admin/resellers/{accountId:guid}/plan", async (Guid accountId, ResellerPlanRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            return await tenantAdmin!.SetResellerPlanAsync(session.AccountId, session.SessionId, accountId, request.PlanId, token) switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
     app.MapGet("/api/v1/admin/resellers/{accountId:guid}", async (Guid accountId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -2808,6 +2825,7 @@ public sealed record ServicePlanRequest(string? PlanCode,string? DisplayName,boo
 }
 public record SubscriptionCreateRequest(Guid PlanId,string? DisplayName,string? ExternalSource,string? ExternalServiceId,DateTime? EndsUtc);
 public record SubscriptionStatusRequest(string? Status);
+public record ResellerPlanRequest(Guid? PlanId);
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
