@@ -113,23 +113,26 @@ async function run() {
     const subscriptions = page.locator('.subscriptions-page');
     const subscriptionName = 'Renewal QA ' + nonce;
     await subscriptions.getByRole('button', { name: '+ Thêm thuê bao' }).click();
-    const subscriptionForm = subscriptions.locator('form').filter({ hasText: 'Thuê bao mới' });
+    const subscriptionForm = subscriptions.locator('form').filter({ hasText: 'Thêm thuê bao của bạn' });
+    await subscriptionForm.getByRole('button', { name: /Trang web trống/ }).click();
     await subscriptionForm.getByLabel('Khách hàng').selectOption(username);
     await subscriptionForm.getByLabel('Gói dịch vụ').selectOption({ label: 'Browser Hosting Fixture · ' + plan });
-    await subscriptionForm.getByLabel('Tên thuê bao').fill(subscriptionName);
+    await subscriptionForm.getByLabel('Tên thuê bao', { exact: true }).fill(subscriptionName);
     const [newSubscription] = await Promise.all([
       page.waitForResponse(r => r.request().method() === 'POST' &&
         new URL(r.url()).pathname === '/api/v1/admin/tenants/' + username + '/subscriptions'),
-      subscriptionForm.getByRole('button', { name: 'Tạo thuê bao', exact: true }).click()
+      subscriptionForm.getByRole('button', { name: 'Thêm thuê bao', exact: true }).click()
     ]);
     assert.equal(newSubscription.status(), 201);
     const { subscriptionId } = await newSubscription.json();
     const newRow = subscriptions.getByRole('row').filter({ hasText: subscriptionName });
-    await newRow.getByText('Hoạt động', { exact: true }).waitFor();
+    await newRow.locator('[title="Hoạt động"]').waitFor();
     for (const [action, desired, visibleStatus] of [
       ['Tạm ngưng', 'suspended', 'Tạm ngưng'], ['Kích hoạt', 'active', 'Hoạt động']
     ]) {
-      await newRow.getByRole('button', { name: action, exact: true }).click();
+      await newRow.getByRole('checkbox').check();
+      await subscriptions.getByRole('button', { name: 'Đặt trạng thái', exact: true }).click();
+      await subscriptions.getByRole('heading', { name: new RegExp(action) }).waitFor();
       const [saved] = await Promise.all([
         page.waitForResponse(r => r.request().method() === 'PUT' &&
           new URL(r.url()).pathname === '/api/v1/admin/subscriptions/' + subscriptionId + '/status'),
@@ -137,7 +140,7 @@ async function run() {
       ]);
       assert.ok(saved.ok(), 'Subscription state HTTP ' + saved.status());
       assert.equal(saved.request().postDataJSON().status, desired);
-      await newRow.getByText(visibleStatus, { exact: true }).waitFor();
+      await newRow.locator('[title="' + visibleStatus + '"]').waitFor();
     }
 
     const search = subscriptions.getByRole('searchbox');
@@ -147,7 +150,7 @@ async function run() {
     await original.getByText('Browser Customer Fixture Hosting', { exact: true }).waitFor();
     const [catalog] = await Promise.all([
       page.waitForResponse(r => r.request().method() === 'GET' && new URL(r.url()).pathname === websitePath),
-      original.getByRole('button', { name: 'Quản lý website', exact: true }).click()
+      original.getByRole('link', { name: 'Quản lý trong bảng điều khiển khách hàng' }).click()
     ]);
     assert.ok(catalog.ok());
     const websites = await catalog.json();
