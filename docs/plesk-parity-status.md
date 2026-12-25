@@ -7,8 +7,8 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 ## Tóm tắt
 
 - Mười việc ưu tiên của báo cáo ban đầu: 1 (liên hệ), 2 (login-as), 3 (xóa thuê bao, cờ TẮT mặc định), 5 (gói đại lý), 6 (đổi chủ thuê bao, đã bật), 7 (bộ lọc thuê bao), 8 (tên miền hàng loạt) đã xong. Việc 4 (xóa đại lý) bỏ qua có chủ đích đến khi anh duyệt `docs/reseller-removal.md`. Việc 9 (DNS, thư) và 10 (add-on) còn lại.
-- Còn thiếu thật sự và đáng làm: quản lý DNS, thư, người dùng phụ của khách, thư mục bảo vệ bằng mật khẩu, danh sách IP được phép cho admin, kiểm tra DNS thật, nhắc hết hạn gói, WordPress Toolkit.
-- Hai hạng mục cần anh quyết định chiến lược trước khi code: **DNS** (ai là máy chủ DNS: Windows DNS trên server, hay nhà cung cấp bên ngoài) và **Thư** (tự chạy máy chủ thư hay dùng dịch vụ ngoài).
+- Còn thiếu thật sự: thư mục bảo vệ bằng mật khẩu và chống hotlink (cần Agent ghi IIS), dịch vụ bổ sung (add-on), bộ lọc nâng cao ở danh sách khách, gỡ khách hàng, WordPress Toolkit. Đã có PR draft: người dùng phụ (72), nhắc hết hạn gói (71), gợi ý bản ghi DNS (73). Cập nhật 2026-12-25 sau PR 70.
+- DNS và thư đã được anh chọn là dịch vụ bên ngoài (panel chỉ hiển thị bản ghi cần tạo và kiểm tra chỉ đọc).
 - Phần làm trong đợt này: danh sách IP được phép cho admin (cờ TẮT mặc định) và kiểm tra DNS chỉ đọc cho tên miền (xem mục "Đã làm trong đợt này").
 
 ## 1. Khách hàng
@@ -22,7 +22,7 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Kích hoạt tài khoản bằng email | Bỏ qua có chủ đích | Anh chọn không làm |
 | Bộ lọc nâng cao ở danh sách khách hàng | Thiếu | Chỉ có ô tìm văn bản; ưu tiên thấp |
 | Tạo khách mà không tạo thuê bao | Thiếu | Ưu tiên thấp |
-| Người dùng phụ của khách (tab Người dùng) | Thiếu | Cần thiết kế vai trò; ưu tiên trung bình |
+| Người dùng phụ của khách (tab Người dùng) | Có PR draft | PR 72: hai mức "Chỉ xem" và "Quản lý", chỉ chủ tài khoản quản lý, tối đa 10; `docs/customer-sub-users.md` |
 
 ## 2. Đại lý
 
@@ -42,8 +42,8 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Thêm miền, tên miền phụ, bí danh | Xong | Chỉ giữ chỗ trong panel; binding IIS qua Agent |
 | Trạng thái, bộ lọc, đặt trạng thái hàng loạt | Xong | PR 45/47 |
 | Gỡ bỏ miền phụ và bí danh hàng loạt | Xong | Miền chính gỡ cùng website |
-| Cảnh báo "DNS cần chú ý" | Một phần | Hiện chỉ là nhắc cố định; kiểm tra thật xem mục "Đã làm trong đợt này" |
-| Quản lý bản ghi DNS (vùng, bản ghi, mẫu) | Chờ quyết định | Cần biết DNS đặt ở đâu |
+| Cảnh báo "DNS cần chú ý" | Một phần | Kiểm tra DNS chỉ đọc cho admin (PR 58, đã gộp); khách xem bản ghi cần tạo (PR 73, draft) |
+| Quản lý bản ghi DNS (vùng, bản ghi, mẫu) | Bỏ qua có chủ đích | Anh chọn DNS ở nhà cung cấp ngoài: panel chỉ hiển thị bản ghi cần tạo và kiểm tra chỉ đọc |
 
 ## 4. Thuê bao
 
@@ -63,11 +63,11 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Ba tab, thêm, sao chép, tải lại, cột nhà cung cấp | Xong | PR 32/37 |
 | 12 hạn mức và 3 quyền (PHP, ASP.NET, SSL) | Xong | |
 | Gỡ bỏ gói | Một phần | Dùng "ngừng cấp gói"; không xóa cứng |
-| Ngày hết hạn gói và nhắc trước hạn | Thiếu | Cần migration và job nhắc; ưu tiên trung bình |
+| Ngày hết hạn gói và nhắc trước hạn | Có PR draft | PR 71: nhắc 30/14/7/1 ngày trong Alert Center và cảnh báo cho khách, chỉ trong panel (không email); `docs/plan-expiry.md` |
 | Chính sách vượt định mức cho gói hosting | Thiếu | Gói đại lý đã có; ưu tiên thấp |
 | Dịch vụ bổ sung (add-on) | Thiếu | Tab hiện khóa; ưu tiên thấp |
 | Phiên bản PHP/.NET ở mức gói | Một phần | Chọn theo từng website (runtime), chưa mặc định theo gói |
-| Thư, DNS, nhật ký xoay vòng theo gói | Thiếu | Phụ thuộc quyết định DNS và thư |
+| Thư, DNS, nhật ký xoay vòng theo gói | Bỏ qua có chủ đích | DNS và thư là ngoài; nhật ký xoay vòng vẫn thiếu, ưu tiên thấp |
 
 ## 6. Công cụ trong thuê bao và menu khách hàng
 
@@ -76,17 +76,17 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Menu khách hàng phẳng kiểu Plesk | Xong | `docs/customer-menu.md` |
 | Tệp (trình quản lý, tải khối lớn) | Xong | |
 | Cơ sở dữ liệu, FTP/SFTP, Sao lưu và Phục hồi | Xong | Luồng sao lưu mới đang ở thread riêng |
-| SSL/TLS (ACME, gia hạn tự động) | Xong | Chưa có chứng chỉ do khách tải lên |
+| SSL/TLS (ACME, gia hạn tự động) | Xong, tính năng mới cờ TẮT | PR 70: tổng quan chứng chỉ cho admin, chuyển hướng HTTPS, cảnh báo hết hạn 30/14/7/1 ngày, chuyển ACME staging/production có chặn giới hạn, khách tải chứng chỉ riêng (PFX/PEM). Wildcard mới có thiết kế. Chi tiết `docs/ssl.md`; chưa thử trên IIS thật |
 | Chọn phiên bản PHP/.NET, CPU, RAM theo website | Xong | Cài đặt hosting theo website (migration 016, 018) |
 | Tác vụ định kỳ | Xong | Hành động giới hạn (`httpGet` và các loại Agent hỗ trợ), giờ UTC |
 | Thống kê và Nhật ký truy cập IIS | Xong | PR 45/47 |
 | Redirect, trang lỗi, tường lửa website, GitHub deploy | Xong | Lợi thế so với Plesk |
 | Trang Tài khoản: đã dùng / hạn mức | Xong | Chỉ đọc |
-| Thư mục bảo vệ bằng mật khẩu, chống hotlink | Thiếu | Cần hành động Agent ghi cấu hình IIS: rủi ro, nên cờ TẮT |
-| DNS của miền | Chờ quyết định | |
-| Thư (hòm thư, chuyển tiếp, danh sách thư) | Chờ quyết định | |
+| Thư mục bảo vệ bằng mật khẩu, chống hotlink | Thiếu | Cần hành động Agent ghi cấu hình IIS và tạo người dùng Windows: rủi ro, phải cờ TẮT và thử trên máy lab. Chưa làm, chờ anh duyệt cách làm |
+| DNS của miền | Bỏ qua có chủ đích | DNS ngoài; xem hàng "Quản lý bản ghi DNS" |
+| Thư (hòm thư, chuyển tiếp, danh sách thư) | Bỏ qua có chủ đích | Thư ở nhà cung cấp ngoài; panel không gợi ý MX/SPF |
 | WordPress Toolkit, SEO, Node.js, Laravel | Thiếu | Ưu tiên thấp đến trung bình |
-| Người dùng phụ | Thiếu | |
+| Người dùng phụ | Có PR draft | Xem PR 72 |
 
 ## 7. Quản lý máy chủ
 
@@ -108,5 +108,4 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 
 ## Chờ anh quyết định
 
-- **DNS**: nếu dùng Windows DNS Server trên máy chủ hosting, Agent có thể thêm bản ghi (rủi ro cao, cần cờ TẮT và thử trên máy lab). Nếu DNS ở nhà cung cấp ngoài (ví dụ nhà đăng ký tên miền), panel chỉ nên hiển thị bản ghi cần tạo và kiểm tra.
-- **Thư**: tự chạy máy chủ thư trên Windows, hay dùng dịch vụ ngoài và panel chỉ hiển thị hướng dẫn MX/SPF?
+- **DNS** và **Thư**: đã quyết định dùng nhà cung cấp ngoài; không còn chờ quyết định.
