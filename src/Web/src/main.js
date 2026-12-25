@@ -5,7 +5,7 @@ import {explain,stateLabel} from './feedback.js';
 import SiteCards from './SiteCards.js';
 import UsagePanel from './UsagePanel.js';
 import {ChartColumn,House,ListTree,Bell,Monitor,Layers,BookOpen,Folder,Cable,CornerUpRight,Clock,Database,Github,Users,Building,Server,Activity,ArrowRightLeft,Archive,History,ScrollText,Settings,User,Search,ChevronDown} from 'lucide-vue-next';
-const icons={home:House,processes:ListTree,alerts:Bell,websites:Monitor,domainList:Monitor,subscriptions:Layers,plans:BookOpen,files:Folder,transfer:Cable,redirects:CornerUpRight,scheduled:Clock,databases:Database,stats:ChartColumn,github:Github,accounts:Users,resellers:Users,tenants:Building,servers:Server,monitoring:Activity,migrations:ArrowRightLeft,backup:Archive,recovery:History,audit:ScrollText,tools:Settings,account:User};
+const icons={home:House,processes:ListTree,alerts:Bell,websites:Monitor,domainList:Monitor,subscriptions:Layers,plans:BookOpen,files:Folder,transfer:Cable,redirects:CornerUpRight,scheduled:Clock,databases:Database,stats:ChartColumn,github:Github,accounts:Users,resellers:Users,tenants:Building,servers:Server,monitoring:Activity,migrations:ArrowRightLeft,pleskImport:ArrowRightLeft,backup:Archive,recovery:History,audit:ScrollText,tools:Settings,account:User};
 import { computed, createApp, ref, watch } from 'vue';
 import './style.css';
 import './subscriptions.css';
@@ -28,6 +28,7 @@ import { planCustomerStatus, applyCustomerStatus, customerRemoveSupported, custo
 import { chooseServer, pageReads, visiblePages, helpText, needsTenantList, sidebarGroups, hostingCountRequests } from './panelNavigation.js';
 import { ACTIVITY_THROTTLE_MS, createSessionWatcher, isSessionFailure, parseSession, remainingSeconds, shouldAutoExtend } from './sessionExpiry.js';
 import ResellersPage from './ResellersPage.js';
+import PleskImportPage from './PleskImportPage.js';
 import StatsLogsPage from './StatsLogsPage.js';
 import AccountUsage from './AccountUsage.js';
 import ToolsHub from './ToolsHub.js';
@@ -37,7 +38,7 @@ const messages = {
   en: { subtitle:'Alpha · Local use only', health:'API status', key:'Development key', metrics:'API host resources', load:'Read CPU, RAM, disks and services', memory:'Available / total RAM', disk:'Available / total disk', login:'Experimental sign in', username:'Username', password:'Password', signin:'Sign in', signout:'Sign out', session:'Current session', jobs:'Website jobs', tenant:'Customer', server:'Server', platform:'Platform', name:'Site name', host:'Hostname', port:'Port', check:'Validate input', enqueue:'Queue job', refresh:'Load jobs', warning:'A queued job does not mean a website was created. IIS execution is not enabled.', failure:'Request failed', noJobs:'No jobs yet.',agentMetrics:'Agent resources',loadAgent:'Read agent resources',received:'Received at',expired:'Lease expired — review required' }
 };
 createApp({
- components: { ServicePlans, PasswordReset, SiteCards, UsagePanel, FleetPanel, WebsiteFirewallPanel, DashboardPanel, CustomerOnboarding, CustomerWorkspace, AdminDomainList, SubscriptionsPage, ResellersPage, LoginAsBanner, LoginAsDialog, FileManager, TenantPicker, FtpAccountsPage, DatabasesPage, StatsLogsPage, AccountUsage, ToolsHub },
+ components: { ServicePlans, PasswordReset, SiteCards, UsagePanel, FleetPanel, WebsiteFirewallPanel, DashboardPanel, CustomerOnboarding, CustomerWorkspace, AdminDomainList, SubscriptionsPage, ResellersPage, PleskImportPage, LoginAsBanner, LoginAsDialog, FileManager, TenantPicker, FtpAccountsPage, DatabasesPage, StatsLogsPage, AccountUsage, ToolsHub },
  setup() {
   const deviceTrustDays=ref(0),remember=ref(false),rememberedUntil=ref(null);
   // Session expiry: the server slides an idle window; the app extends it while the user is active, warns shortly
@@ -202,7 +203,7 @@ createApp({
    {hidden:true,vi:'Công cụ thuê bao',en:'Subscription tools',items:[{id:'redirects',vi:'Redirect & Error Pages',en:'Redirects & Error Pages',icon:'↪'},{id:'github',vi:'GitHub Deployment',en:'GitHub Deployment',icon:'⌘'}]},
    // Routable but not shown in the sidebar: reached from a customer's "Access" action. Customers are managed on the Customers page.
    {hidden:true,vi:'Quyền truy cập khách hàng',en:'Customer access',items:[{id:'tenants',vi:'Quyền truy cập khách hàng',en:'Customer access',icon:'▦',admin:true}]},
-   {vi:'Quản trị máy chủ',en:'Server management',items:[{id:'servers',vi:'Máy chủ Windows',en:'Windows Servers',icon:'▣',admin:true},{id:'processes',vi:'Danh sách tiến trình',en:'Process List',admin:true},{id:'alerts',vi:'Trung tâm cảnh báo',en:'Alert Center',admin:true},{id:'monitoring',vi:'Giám sát',en:'Monitoring',icon:'◴',admin:true},{id:'migrations',vi:'Migration Hosting',en:'Hosting Migration',icon:'⇢',admin:true},{id:'backup',vi:'Sao lưu & Phục hồi',en:'Backup & Restore',icon:'↻',admin:true},{id:'recovery',vi:'Khôi phục tác vụ',en:'Job Recovery',icon:'↻',admin:true},{id:'audit',vi:'Nhật ký hoạt động',en:'Audit Log',icon:'▤',admin:true},{id:'tools',vi:'Công cụ & Cài đặt',en:'Tools & Settings',icon:'⚙',admin:true}]},
+   {vi:'Quản trị máy chủ',en:'Server management',items:[{id:'servers',vi:'Máy chủ Windows',en:'Windows Servers',icon:'▣',admin:true},{id:'processes',vi:'Danh sách tiến trình',en:'Process List',admin:true},{id:'alerts',vi:'Trung tâm cảnh báo',en:'Alert Center',admin:true},{id:'monitoring',vi:'Giám sát',en:'Monitoring',icon:'◴',admin:true},{id:'migrations',vi:'Migration Hosting',en:'Hosting Migration',icon:'⇢',admin:true},{id:'pleskImport',vi:'Nhập từ Plesk',en:'Import from Plesk',icon:'⇥',admin:true},{id:'backup',vi:'Sao lưu & Phục hồi',en:'Backup & Restore',icon:'↻',admin:true},{id:'recovery',vi:'Khôi phục tác vụ',en:'Job Recovery',icon:'↻',admin:true},{id:'audit',vi:'Nhật ký hoạt động',en:'Audit Log',icon:'▤',admin:true},{id:'tools',vi:'Công cụ & Cài đặt',en:'Tools & Settings',icon:'⚙',admin:true}]},
    {vi:'Cá nhân',en:'Personal',items:[{id:'account',vi:'Tài khoản của tôi',en:'My Account',icon:'♙'}]}
   ];
   const navCounts=ref({});
@@ -1410,6 +1411,7 @@ createApp({
  <form @submit.prevent="createAccount"><div class="fields"><label>{{messages[lang].username}}<input v-model="newUsername" autocomplete="off" minlength="3" maxlength="64" pattern="[a-z0-9._-]+" required></label><label>{{messages[lang].password}}<input type="password" v-model="newPassword" autocomplete="new-password" minlength="12" maxlength="1024" required></label><label>{{lang==='vi'?'Vai trò':'Role'}}<select v-model="newRole"><option v-for="role in roles" :key="role">{{role}}</option></select></label></div><button :disabled="adminBusy">{{lang==='vi'?'Tạo tài khoản':'Create account'}}</button></form>
  <button type="button" :disabled="adminBusy" @click="adminRequest()">{{lang==='vi'?'Tải danh sách tài khoản':'Load accounts'}}</button><p v-if="adminError" role="alert">{{adminError}}</p>
  <ul><li v-for="a in adminAccounts" :key="a.accountId"><strong>{{a.username}}</strong> · {{a.role}} · {{a.enabled?(lang==='vi'?'Hoạt động':'Enabled'):(lang==='vi'?'Đã khóa':'Disabled')}} <select v-model="selectedRoles[a.accountId]" :disabled="adminBusy || a.accountId===principal.id" :aria-label="lang==='vi'?'Vai trò':'Role'"><option v-for="role in roles" :key="role">{{role}}</option></select><button type="button" :disabled="adminBusy || a.accountId===principal.id || selectedRoles[a.accountId]===a.role" @click="changeRole(a)">{{lang==='vi'?'Đổi vai trò':'Change role'}}</button><button type="button" :disabled="adminBusy || a.accountId===principal.id" @click="toggleAccount(a)">{{a.enabled?(lang==='vi'?'Khóa':'Disable'):(lang==='vi'?'Mở khóa':'Enable')}}</button></li></ul></details></section>
+ <PleskImportPage v-if="page==='pleskImport' && principal?.role==='Admin'" :key="token" :token="token" :lang="lang" :principal="principal"/>
  <ResellersPage v-if="page==='resellers' && principal?.role==='Admin'" :key="token" :token="token" :lang="lang" :principal="principal" @assign-access="assignResellerAccess" @login-as="openLoginAs"/>
  <section v-if="page==='tenants' && principal?.role==='Admin'"><h2>{{lang==='vi'?'Quyền truy cập khách hàng':'Customer access'}}</h2>
  <form @submit.prevent="tenantRequest('create')"><div class="fields"><label>{{lang==='vi'?'Mã khách hàng':'Customer ID'}}<input v-model="newTenantId" maxlength="128" required></label><label>{{lang==='vi'?'Tên hiển thị':'Display name'}}<input v-model="newTenantName" maxlength="200" required></label></div><button :disabled="tenantBusy">{{lang==='vi'?'Tạo khách hàng':'Create customer'}}</button></form>
