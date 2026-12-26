@@ -101,3 +101,9 @@ test('SSL/TLS is a tenant page with a help text',async()=>{
  assert.deepEqual(m.pageReads('ssl','Customer',true,false),['catalog']);
  assert.ok(m.helpText('ssl','vi').includes('SSL'));
 });
+
+test('Hosting & PHP settings is a tenant page with a help text',async()=>{
+ const m=await import('../src/panelNavigation.js');
+ assert.ok(m.needsTenantList('hosting',false));
+ assert.ok(m.helpText('hosting','en').includes('Document Root'));
+});
