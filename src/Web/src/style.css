@@ -482,3 +482,14 @@ button:disabled { opacity:1; color:var(--disabled-text); background:var(--disabl
 
 input::placeholder,textarea::placeholder { color:var(--muted); opacity:1; }
 @media (prefers-color-scheme: dark) { .panel-shell .web-log-text { background:#14243a; color:var(--text); border-color:#4a6075; } }
+.plesk-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; margin:8px 0; }
+.plesk-toolbar .plesk-search { flex:1 1 220px; max-width:320px; }
+.plesk-toolbar select { width:auto; min-width:150px; }
+.plesk-selected { color:var(--muted); font-size:14px; }
+.account-table table { min-width:640px; }
+.account-table th .linklike { font-weight:700; color:inherit; padding:0; }
+.account-table td.row-actions { white-space:nowrap; position:relative; }
+.account-table .row-actions summary { cursor:pointer; color:#1565c0; }
+.account-table .row-menu { position:absolute; right:0; z-index:5; display:flex; flex-direction:column; align-items:flex-start; min-width:190px; padding:6px; background:#fff; border:1px solid #d0d7de; border-radius:6px; box-shadow:0 4px 14px rgba(0,0,0,.15); }
+.account-table .row-menu .linklike { padding:6px 8px; text-align:left; width:100%; }
+.account-table .row-menu .linklike:disabled { color:#9aa5b1; cursor:not-allowed; }
