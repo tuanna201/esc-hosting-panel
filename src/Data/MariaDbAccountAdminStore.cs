@@ -3,7 +3,7 @@ using MySqlConnector;
 
 namespace Esc.Panel.Data;
 
-public sealed record AccountSummary(Guid AccountId, string Username, string Role, bool Enabled, DateTime CreatedUtc);
+public sealed record AccountSummary(Guid AccountId, string Username, string Role, bool Enabled, DateTime CreatedUtc, string? ContactName = null, string? Email = null);
 public enum AccountStateResult { Success, Forbidden, NotFound, Conflict }
 
 // Account administration: authorization is checked against locked database rows,
@@ -18,11 +18,11 @@ public sealed class MariaDbAccountAdminStore(string connectionString)
         if (!await AuthorizeAsync(conn, tx, actorId, sessionId, token)) return null;
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT account_id,username,role_name,enabled,created_utc FROM panel_accounts ORDER BY username LIMIT 200";
+        cmd.CommandText = "SELECT a.account_id,a.username,a.role_name,a.enabled,a.created_utc,p.contact_name,p.email FROM panel_accounts a LEFT JOIN account_contact_profiles p ON p.account_id=a.account_id ORDER BY a.username LIMIT 200";
         var result = new List<AccountSummary>();
         await using (var rows = await cmd.ExecuteReaderAsync(token))
             while (await rows.ReadAsync(token))
-                result.Add(new(Guid.Parse(rows.GetString(0)), rows.GetString(1), rows.GetString(2), rows.GetBoolean(3), DateTime.SpecifyKind(rows.GetDateTime(4), DateTimeKind.Utc)));
+                result.Add(new(Guid.Parse(rows.GetString(0)), rows.GetString(1), rows.GetString(2), rows.GetBoolean(3), DateTime.SpecifyKind(rows.GetDateTime(4), DateTimeKind.Utc), rows.IsDBNull(5) ? null : rows.GetString(5), rows.IsDBNull(6) ? null : rows.GetString(6)));
         await tx.CommitAsync(token);
         return result;
     }
