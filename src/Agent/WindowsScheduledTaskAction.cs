@@ -103,6 +103,46 @@ internal static class WindowsScheduledTaskAction
         }
     }
 
+    internal sealed record TaskState(Guid TaskId, DateTime? LastRunUtc, int? ExitCode, bool Running);
+
+    // "Run now" (tasks flagged RunNow) and the last-run state of every registered task of the website. Only tasks this Agent registered
+    // (prefix ESC-<site>-<task>) can be started; nothing is created or changed here.
+    internal static IReadOnlyList<TaskState> RunAndRead(Guid siteId, IReadOnlyList<(TaskDefinition Task, bool RunNow)> tasks)
+    {
+        if (!AgentExecutionPolicy.Allows("ESC_AGENT_LAB_SCHEDULED_TASKS"))
+            throw new InvalidOperationException("Scheduled Task lab gate is disabled.");
+        if (siteId == Guid.Empty || tasks is null || tasks.Count > 100) throw new ArgumentException("Invalid scheduled task plan.");
+        dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")
+            ?? throw new InvalidOperationException("Windows Task Scheduler COM service is unavailable."))!;
+        service.Connect();
+        dynamic root = service.GetFolder("\\");
+        dynamic folder = root.GetFolder("\\ESC Hosting Panel");
+        var prefix = "ESC-" + siteId.ToString("N")[..12] + "-";
+        var started = new List<(TaskDefinition Task, dynamic Registered)>();
+        foreach (var (task, runNow) in tasks)
+        {
+            ValidateTask(task);
+            var name = prefix + task.TaskId.ToString("N")[..12];
+            dynamic registered;
+            try { registered = folder.GetTask(name); } catch { continue; }
+            if (runNow && task.Enabled && (int)registered.State != 4) registered.Run(null);
+            started.Add((task, registered));
+        }
+        // Give a just-started task a moment to finish so a quick job is reported in the same pass.
+        var deadline = DateTime.UtcNow.AddSeconds(25);
+        while (DateTime.UtcNow < deadline && tasks.Any(t => t.RunNow) && started.Any(s => (int)s.Registered.State == 4)) Thread.Sleep(1000);
+        var states = new List<TaskState>();
+        foreach (var (task, registered) in started)
+        {
+            var running = (int)registered.State == 4;
+            int code = (int)registered.LastTaskResult;
+            DateTime last = registered.LastRunTime;
+            DateTime? lastUtc = last.Year >= 2000 && code != 267011 ? DateTime.SpecifyKind(last, DateTimeKind.Local).ToUniversalTime() : null;
+            states.Add(new(task.TaskId, lastUtc, lastUtc is null || running ? null : code, running));
+        }
+        return states;
+    }
+
     private static void AddTrigger(dynamic definition, TaskDefinition task)
     {
         var now = DateTime.Now;
@@ -113,6 +153,31 @@ internal static class WindowsScheduledTaskAction
             trigger.StartBoundary = now.Date.Add(time.ToTimeSpan()).ToString("s");
             trigger.DaysInterval = 1;
             trigger.Enabled = task.Enabled;
+            return;
+        }
+
+        if (task.ScheduleKind == "weekly")
+        {
+            var parts = task.ScheduleValue.Split(' ');
+            if (parts.Length != 2 || !int.TryParse(parts[0], out var weekday) || weekday is < 0 or > 6 || !TimeOnly.TryParseExact(parts[1], "HH:mm", out var at))
+                throw new ArgumentException("Invalid weekly schedule.");
+            dynamic weekly = definition.Triggers.Create(3); // weekly
+            weekly.StartBoundary = now.Date.Add(at.ToTimeSpan()).ToString("s");
+            weekly.WeeksInterval = 1;
+            weekly.DaysOfWeek = (short)(1 << weekday); // bit 0 = Sunday
+            weekly.Enabled = task.Enabled;
+            return;
+        }
+        if (task.ScheduleKind == "monthly")
+        {
+            var parts = task.ScheduleValue.Split(' ');
+            if (parts.Length != 2 || !int.TryParse(parts[0], out var dayOfMonth) || dayOfMonth is < 1 or > 28 || !TimeOnly.TryParseExact(parts[1], "HH:mm", out var at))
+                throw new ArgumentException("Invalid monthly schedule.");
+            dynamic monthly = definition.Triggers.Create(4); // monthly
+            monthly.StartBoundary = now.Date.Add(at.ToTimeSpan()).ToString("s");
+            monthly.DaysOfMonth = 1 << (dayOfMonth - 1);
+            monthly.MonthsOfYear = 0xFFF; // every month
+            monthly.Enabled = task.Enabled;
             return;
         }
 
@@ -284,7 +349,7 @@ internal static class WindowsScheduledTaskAction
     private static void ValidateTask(TaskDefinition task)
     {
         if (task.TaskId == Guid.Empty || string.IsNullOrWhiteSpace(task.Name) || task.Name.Length > 96 ||
-            task.ActionKind is not ("httpGet" or "phpScript") || task.ScheduleKind is not ("daily" or "hourly" or "interval"))
+            task.ActionKind is not ("httpGet" or "phpScript") || task.ScheduleKind is not ("daily" or "hourly" or "interval" or "weekly" or "monthly"))
             throw new ArgumentException("Invalid scheduled task.");
     }
 

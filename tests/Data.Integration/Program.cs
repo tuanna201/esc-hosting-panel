@@ -335,6 +335,7 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  await SslUploadIntegration.RunAsync(connectionString, conn);
  await FtpAccountsIntegration.RunAsync(connectionString, conn);
  await ProtectedDirsIntegration.RunAsync(connectionString, conn);
+ await ScheduledTasksIntegration.RunAsync(connectionString, conn);
  await PlanExpiryIntegration.RunAsync(connectionString, conn);
  await SubUserIntegration.RunAsync(connectionString, conn);
  await AddonIntegration.RunAsync(connectionString, conn);

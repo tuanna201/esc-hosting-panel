@@ -8,7 +8,7 @@ public sealed record WebsiteTransferLease(Guid AccessId, string Protocol, string
     string HomeDir = "", string Permission = "readwrite", bool IssuePassword = false, bool Remove = false);
 public sealed record WebsiteProtectedUserLease(string LoginName, string PasswordHash);
 public sealed record WebsiteProtectedDirLease(Guid DirId, string Path, string Realm, IReadOnlyList<WebsiteProtectedUserLease> Users);
-public sealed record WebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
+public sealed record WebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled, bool RunNow = false);
 public sealed record WebsiteOperationLease(
     Guid OperationId,
     Guid LeaseToken,
@@ -58,7 +58,7 @@ JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AN
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
-WHERE w.server_id=@server AND w.deprovisioned_utc IS NULL AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','removeIis','applySettings','applyWebRules','syncTransfer','syncTasks','syncDirAuth')
+WHERE w.server_id=@server AND w.deprovisioned_utc IS NULL AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','removeIis','applySettings','applyWebRules','syncTransfer','syncTasks','syncDirAuth','runTask','pollTasks')
 AND (w.subscription_id IS NULL OR o.operation_kind IN ('stop','removeIis') OR
  (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=w.server_id))
 ORDER BY o.created_utc,o.operation_id
@@ -125,16 +125,16 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
         }
 
         var scheduledTasks = new List<WebsiteScheduledTaskLease>();
-        if (kind == "syncTasks")
+        if (kind is "syncTasks" or "runTask" or "pollTasks")
         {
             await using var taskCmd = conn.CreateCommand();
             taskCmd.Transaction = tx;
-            taskCmd.CommandText = "SELECT task_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled FROM website_scheduled_tasks WHERE site_id=@site ORDER BY task_name,task_id";
+            taskCmd.CommandText = "SELECT task_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled,(run_requested_utc IS NOT NULL) FROM website_scheduled_tasks WHERE site_id=@site ORDER BY task_name,task_id";
             taskCmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
             await using var taskReader = await taskCmd.ExecuteReaderAsync(token);
             while (await taskReader.ReadAsync(token))
                 scheduledTasks.Add(new(Guid.Parse(taskReader.GetString(0)), taskReader.GetString(1), taskReader.GetString(2), taskReader.GetString(3),
-                    taskReader.GetString(4), taskReader.GetString(5), taskReader.GetBoolean(6)));
+                    taskReader.GetString(4), taskReader.GetString(5), taskReader.GetBoolean(6), kind == "runTask" && taskReader.GetBoolean(7)));
         }
 
         var protectedDirs = new List<WebsiteProtectedDirLease>();

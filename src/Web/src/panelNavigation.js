@@ -51,7 +51,7 @@ export function helpText(page,lang) {
     files:['Chọn website; chỉ sử dụng đường dẫn tương đối trong Document Root.','Choose a website; use relative paths inside Document Root only.'],
     transfer:['Chọn website và xem FTPS/SFTP; không chia sẻ mật khẩu hoặc khóa riêng.','Choose a website and review FTPS/SFTP; never share passwords or private keys.'],
     redirects:['Chọn website; kiểm tra chuyển hướng trước khi lưu.','Choose a site; verify redirects before saving.'],
-    scheduled:['Chọn website; kiểm tra lịch UTC và hành động được hỗ trợ.','Choose a site; check UTC schedule and supported actions.'],
+    scheduled:['Chọn website; thêm tác vụ, chọn lịch (giờ máy chủ) hoặc nhập cron.','Choose a site; add a task and pick a schedule (server clock) or enter cron.'],
     github:['Chọn website; kiểm tra kho và nhánh trước khi triển khai.','Choose a site; check repository and branch before deployment.'],
     processes:['Chọn máy chủ rồi tìm theo tên hoặc PID. CPU là tổng số giây đã dùng.','Select a server and search by name or PID. CPU is cumulative seconds.'],
     alerts:['Lọc theo máy chủ và trạng thái. Đánh dấu đã xem không đóng sự cố.','Filter by server and state. Acknowledging an alert does not resolve it.'],
