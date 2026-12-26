@@ -42,3 +42,17 @@ test('overview page shows which Let\'s Encrypt environment is active', async () 
  assert.match(src, /data-role="acme-directory"/);
  assert.match(src, /data\.value\?\.acmeDirectory === 'production'/);
 });
+import { actionError, lastErrorText } from '../src/SslOverviewPage.js';
+test('row actions: errors are explained in Vietnamese and English', () => {
+ for (const code of [401, 403, 404, 409, 500]) assert.ok(actionError(code, 'vi') && actionError(code, 'en'));
+ assert.match(actionError(409, 'vi'), /chờ xử lý/);
+ assert.match(lastErrorText('acme-rate-limit-guard-weekly', 'vi'), /4 chứng chỉ/);
+ assert.equal(lastErrorText('something-else', 'vi'), 'something-else');
+});
+test('overview rows can enable and disable automatic SSL through the per-site API', () => {
+ const src = readFileSync(new URL('../src/SslOverviewPage.js', import.meta.url), 'utf8');
+ assert.match(src, /data-action="ssl-enable"/);
+ assert.match(src, /data-action="ssl-disable"/);
+ assert.match(src, /\/websites\/' \+ encodeURIComponent\(r\.siteId\) \+ '\/ssl'/);
+ assert.match(src, /method: 'PUT'/);
+});
