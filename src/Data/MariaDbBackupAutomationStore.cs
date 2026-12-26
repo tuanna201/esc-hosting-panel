@@ -4,7 +4,7 @@ using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record BackupStorageSettings(string ServerId,string Provider,string? Endpoint,string? Region,string? Bucket,string Prefix,bool Enabled,DateTime UpdatedUtc);
-public sealed record BackupScheduleSummary(Guid SiteId,string Scope,string Cadence,int? DayOfWeek,string TimeUtc,int RetentionDays,bool Enabled,DateTime? NextRunUtc,DateTime? LastEnqueuedUtc,DateTime UpdatedUtc,bool Inherited=false);
+public sealed record BackupScheduleSummary(Guid SiteId,string Scope,string Cadence,int? DayOfWeek,string TimeUtc,int RetentionDays,bool Enabled,DateTime? NextRunUtc,DateTime? LastEnqueuedUtc,DateTime UpdatedUtc,bool Inherited=false,int? KeepCount=null);
 public sealed record RetentionCleanupLease(Guid OperationId,Guid LeaseToken,Guid BackupId,Guid SiteId,string StorageProvider,string? StorageEndpoint,string? StorageRegion,string? StorageBucket,string StoragePrefix,DateTime ExpiresUtc);
 public sealed record BackupExportSummary(Guid ExportId,string State,DateTime CreatedUtc,DateTime ExpiresUtc,ulong? SizeBytes,string? Sha256,string? ErrorCode);
 public sealed record BackupExportItem(Guid ItemId,string Kind,Guid? DatabaseId,string? Engine,ulong SizeBytes,string Sha256,string StorageKey);
@@ -50,13 +50,14 @@ ON DUPLICATE KEY UPDATE provider=VALUES(provider),endpoint_url=VALUES(endpoint_u
     {
         await using var conn=MariaDbConnections.Create(connectionString);await conn.OpenAsync(token);await using var tx=await conn.BeginTransactionAsync(token);
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth!=AccountStateResult.Success)return null;
-        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT scope_kind,cadence_kind,day_of_week,time_utc,retention_days,enabled,next_run_utc,last_enqueued_utc,updated_utc,inherited FROM website_backup_schedules WHERE site_id=@site";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText="SELECT scope_kind,cadence_kind,day_of_week,time_utc,retention_days,enabled,next_run_utc,last_enqueued_utc,updated_utc,inherited,keep_count FROM website_backup_schedules WHERE site_id=@site";cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));
         await using var r=await cmd.ExecuteReaderAsync(token);if(!await r.ReadAsync(token)){await r.DisposeAsync();await tx.CommitAsync(token);return new(siteId,"full","daily",null,"02:00",7,false,null,null,DateTime.UtcNow);}
-        var result=new BackupScheduleSummary(siteId,r.GetString(0),r.GetString(1),r.IsDBNull(2)?null:r.GetByte(2),TimeOnly.FromTimeSpan(r.GetTimeSpan(3)).ToString("HH:mm"),r.GetUInt16(4),r.GetBoolean(5),r.IsDBNull(6)?null:DateTime.SpecifyKind(r.GetDateTime(6),DateTimeKind.Utc),r.IsDBNull(7)?null:DateTime.SpecifyKind(r.GetDateTime(7),DateTimeKind.Utc),DateTime.SpecifyKind(r.GetDateTime(8),DateTimeKind.Utc),r.GetBoolean(9));await r.DisposeAsync();await tx.CommitAsync(token);return result;
+        var result=new BackupScheduleSummary(siteId,r.GetString(0),r.GetString(1),r.IsDBNull(2)?null:r.GetByte(2),TimeOnly.FromTimeSpan(r.GetTimeSpan(3)).ToString("HH:mm"),r.GetUInt16(4),r.GetBoolean(5),r.IsDBNull(6)?null:DateTime.SpecifyKind(r.GetDateTime(6),DateTimeKind.Utc),r.IsDBNull(7)?null:DateTime.SpecifyKind(r.GetDateTime(7),DateTimeKind.Utc),DateTime.SpecifyKind(r.GetDateTime(8),DateTimeKind.Utc),r.GetBoolean(9),r.IsDBNull(10)?null:r.GetUInt16(10));await r.DisposeAsync();await tx.CommitAsync(token);return result;
     }
 
-    public async Task<AccountStateResult> SetScheduleAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,string? scope,string? cadence,int? dayOfWeek,string? timeUtc,int retentionDays,bool enabled,CancellationToken token=default)
+    public async Task<AccountStateResult> SetScheduleAsync(Guid accountId,Guid sessionId,string tenantId,Guid siteId,string? scope,string? cadence,int? dayOfWeek,string? timeUtc,int retentionDays,bool enabled,CancellationToken token=default,int? keepCount=null)
     {
+        if(keepCount is <1 or >60)throw new ArgumentException("Invalid backup schedule.");
         if(scope is not ("files" or "databases" or "full")||cadence is not ("daily" or "weekly")||retentionDays is <1 or >90||!TimeOnly.TryParseExact(timeUtc,"HH:mm",out var time))throw new ArgumentException("Invalid backup schedule.");
         if(cadence=="weekly"&&(dayOfWeek is <0 or >6))throw new ArgumentException("Weekly day required.");
         if(cadence=="daily")dayOfWeek=null;
@@ -65,10 +66,10 @@ ON DUPLICATE KEY UPDATE provider=VALUES(provider),endpoint_url=VALUES(endpoint_u
         var auth=await AuthorizeSiteAsync(conn,tx,accountId,sessionId,tenantId,siteId,token);if(auth!=AccountStateResult.Success)return auth;
         var quota=await MariaDbHostingQuota.LockSiteQuotaAsync(conn,tx,tenantId,siteId,token);
         if(quota is not null&&retentionDays>quota.BackupRetentionDays)return AccountStateResult.Conflict;
-        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"INSERT INTO website_backup_schedules(site_id,updated_by,scope_kind,cadence_kind,day_of_week,time_utc,retention_days,enabled,next_run_utc,last_enqueued_utc,updated_utc)
-VALUES(@site,@actor,@scope,@cadence,@day,@time,@retention,@enabled,@next,NULL,UTC_TIMESTAMP(6))
-ON DUPLICATE KEY UPDATE inherited=0,updated_by=VALUES(updated_by),scope_kind=VALUES(scope_kind),cadence_kind=VALUES(cadence_kind),day_of_week=VALUES(day_of_week),time_utc=VALUES(time_utc),retention_days=VALUES(retention_days),enabled=VALUES(enabled),next_run_utc=VALUES(next_run_utc),updated_utc=UTC_TIMESTAMP(6)";
-        cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));cmd.Parameters.AddWithValue("@actor",accountId.ToString("D"));cmd.Parameters.AddWithValue("@scope",scope);cmd.Parameters.AddWithValue("@cadence",cadence);cmd.Parameters.AddWithValue("@day",(object?)dayOfWeek??DBNull.Value);cmd.Parameters.AddWithValue("@time",time.ToTimeSpan());cmd.Parameters.AddWithValue("@retention",retentionDays);cmd.Parameters.AddWithValue("@enabled",enabled);cmd.Parameters.AddWithValue("@next",(object?)next??DBNull.Value);await cmd.ExecuteNonQueryAsync(token);
+        await using var cmd=conn.CreateCommand();cmd.Transaction=tx;cmd.CommandText=@"INSERT INTO website_backup_schedules(site_id,updated_by,scope_kind,cadence_kind,day_of_week,time_utc,retention_days,keep_count,enabled,next_run_utc,last_enqueued_utc,updated_utc)
+VALUES(@site,@actor,@scope,@cadence,@day,@time,@retention,@keep,@enabled,@next,NULL,UTC_TIMESTAMP(6))
+ON DUPLICATE KEY UPDATE inherited=0,updated_by=VALUES(updated_by),scope_kind=VALUES(scope_kind),cadence_kind=VALUES(cadence_kind),day_of_week=VALUES(day_of_week),time_utc=VALUES(time_utc),retention_days=VALUES(retention_days),keep_count=VALUES(keep_count),enabled=VALUES(enabled),next_run_utc=VALUES(next_run_utc),updated_utc=UTC_TIMESTAMP(6)";
+        cmd.Parameters.AddWithValue("@site",siteId.ToString("D"));cmd.Parameters.AddWithValue("@actor",accountId.ToString("D"));cmd.Parameters.AddWithValue("@scope",scope);cmd.Parameters.AddWithValue("@cadence",cadence);cmd.Parameters.AddWithValue("@day",(object?)dayOfWeek??DBNull.Value);cmd.Parameters.AddWithValue("@time",time.ToTimeSpan());cmd.Parameters.AddWithValue("@retention",retentionDays);cmd.Parameters.AddWithValue("@keep",(object?)keepCount??DBNull.Value);cmd.Parameters.AddWithValue("@enabled",enabled);cmd.Parameters.AddWithValue("@next",(object?)next??DBNull.Value);await cmd.ExecuteNonQueryAsync(token);
         await AuditAsync(conn,tx,accountId,"backup.schedule.update",siteId.ToString("D"),Guid.NewGuid(),token);await tx.CommitAsync(token);return AccountStateResult.Success;
     }
 
@@ -79,12 +80,12 @@ ON DUPLICATE KEY UPDATE inherited=0,updated_by=VALUES(updated_by),scope_kind=VAL
         if(!await MariaDbAgentStore.LockIdentityAsync(conn,tx,identity.ServerId,identity.CertificateSha256,token))return 0;
 
         await MaterializeInheritedAsync(conn,tx,identity.ServerId,200,token);
-        var due=new List<(Guid SiteId,Guid Actor,string Scope,string Cadence,int? Day,TimeOnly Time,int Retention)>();
-        await using(var cmd=conn.CreateCommand()){cmd.Transaction=tx;cmd.CommandText=@"SELECT s.site_id,s.updated_by,s.scope_kind,s.cadence_kind,s.day_of_week,s.time_utc,s.retention_days
+        var due=new List<(Guid SiteId,Guid Actor,string Scope,string Cadence,int? Day,TimeOnly Time,int Retention,int? Keep)>();
+        await using(var cmd=conn.CreateCommand()){cmd.Transaction=tx;cmd.CommandText=@"SELECT s.site_id,s.updated_by,s.scope_kind,s.cadence_kind,s.day_of_week,s.time_utc,s.retention_days,s.keep_count
 FROM website_backup_schedules s
 JOIN hosting_websites w ON w.site_id=s.site_id AND w.server_id=@server
 WHERE s.enabled=1 AND s.next_run_utc IS NOT NULL AND s.next_run_utc<=UTC_TIMESTAMP(6)
-ORDER BY s.next_run_utc,s.site_id LIMIT 10 FOR UPDATE SKIP LOCKED";cmd.Parameters.AddWithValue("@server",identity.ServerId);await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))due.Add((Guid.Parse(r.GetString(0)),Guid.Parse(r.GetString(1)),r.GetString(2),r.GetString(3),r.IsDBNull(4)?null:r.GetByte(4),TimeOnly.FromTimeSpan(r.GetTimeSpan(5)),r.GetUInt16(6)));}
+ORDER BY s.next_run_utc,s.site_id LIMIT 10 FOR UPDATE SKIP LOCKED";cmd.Parameters.AddWithValue("@server",identity.ServerId);await using var r=await cmd.ExecuteReaderAsync(token);while(await r.ReadAsync(token))due.Add((Guid.Parse(r.GetString(0)),Guid.Parse(r.GetString(1)),r.GetString(2),r.GetString(3),r.IsDBNull(4)?null:r.GetByte(4),TimeOnly.FromTimeSpan(r.GetTimeSpan(5)),r.GetUInt16(6),r.IsDBNull(7)?null:r.GetUInt16(7)));}
 
         var count=0;
         foreach(var schedule in due)
@@ -112,6 +113,7 @@ VALUES(@backup,@site,@actor,@scope,'scheduled',@provider,@endpoint,@region,@buck
                 foreach(var db in dbs){await using var item=conn.CreateCommand();item.Transaction=tx;item.CommandText="INSERT INTO hosting_backup_items(item_id,backup_id,item_kind,database_id,engine,state) VALUES(@item,@backup,'database',@db,@engine,'queued')";item.Parameters.AddWithValue("@item",Guid.NewGuid().ToString("D"));item.Parameters.AddWithValue("@backup",backupId.ToString("D"));item.Parameters.AddWithValue("@db",db.Id.ToString("D"));item.Parameters.AddWithValue("@engine",db.Engine);await item.ExecuteNonQueryAsync(token);}
             }
             await using(var op=conn.CreateCommand()){op.Transaction=tx;op.CommandText="INSERT INTO hosting_backup_operations(operation_id,backup_id,site_id,actor_id,operation_kind,state,created_utc) VALUES(@op,@backup,@site,@actor,'create','queued',UTC_TIMESTAMP(6))";op.Parameters.AddWithValue("@op",operationId.ToString("D"));op.Parameters.AddWithValue("@backup",backupId.ToString("D"));op.Parameters.AddWithValue("@site",schedule.SiteId.ToString("D"));op.Parameters.AddWithValue("@actor",schedule.Actor.ToString("D"));await op.ExecuteNonQueryAsync(token);}
+            if(schedule.Keep is int keep)await ExpireOldScheduledAsync(conn,tx,schedule.SiteId,keep,token);
             await AdvanceScheduleAsync(conn,tx,schedule.SiteId,schedule.Cadence,schedule.Day,schedule.Time,true,token);count++;
         }
         await tx.CommitAsync(token);return count;

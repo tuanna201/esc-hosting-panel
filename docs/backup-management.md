@@ -78,3 +78,33 @@ operation or endpoint was added: every new feature reuses a create, restore or c
   site; snapshot failure by filling the backup volume; delete followed by the retention cleanup removing the folder;
   S3 storage with snapshots; the default schedule across several sites and servers.
 - No real backup, restore or delete was run against production or customer data.
+
+## Plesk-style Backup Manager page (migration 068)
+
+Tóm tắt (VI): trang **Sao lưu & Phục hồi** được làm lại giống Plesk Backup Manager: một danh sách chung mọi bản sao lưu của khách
+(ngày, website, thủ công/theo lịch/bản an toàn, phạm vi, kích thước, trạng thái, hạn giữ), nút **Sao lưu ngay**, **Khôi phục**
+(chọn tất cả / chỉ tệp / chỉ cơ sở dữ liệu), **Tải về**, **Xóa**, và tab **Lịch sao lưu** theo website (hàng ngày/tuần, giờ, số ngày
+giữ, giữ tối đa N bản). Engine sao lưu/khôi phục của Agent **không đổi**; chỉ thêm giao diện và vài điểm API. Khôi phục một thành phần
+và giữ tối đa N bản nằm sau cùng cờ `ESC_PANEL_BACKUP_MANAGE=1` (mặc định TẮT).
+
+| What | Endpoint / place | Notes |
+| --- | --- | --- |
+| One list per tenant | `GET /api/v1/tenants/{t}/backups?siteId=&limit=` | Read-only, any tenant member or Admin, max 200. Adds `hasFiles`, `hasDatabases`, `busy`, hostname. Another tenant gets 403; a site of another tenant is simply not returned. |
+| Restore only files or only databases | `POST .../backups/{id}/restore` `{confirm:true, safetySnapshot, components:"files"\|"databases"\|"all"}` | `components` other than `all` needs the switch (404 otherwise) and a backup that really holds that component (409 otherwise). Stored in `hosting_backup_operations.restore_components`; the restore claim leases **only** the chosen items, and the pre-restore safety snapshot covers only that component. The Agent is unchanged: it already restores whatever items the lease carries (files-only and database-only backups exist today). |
+| Keep at most N scheduled backups | `PUT .../backup-schedule` field `keepCount` (1..60, empty = no limit) | Needs the switch. When the scheduler queues a new scheduled backup it expires older **scheduled** backups beyond N (the new one counts), exactly like a user delete: retention date = now, Agent cleanup removes the files. Never touches manual or safety backups, a backup with a queued/leased/needs-attention operation, a restore waiting for it, or a migration source. Audited as `backup.keep-count.expired`. Applies to a website's own schedule; inherited default schedules have no N. |
+| UI | `BackupManager.js` (+ existing `BackupAdmin.js` below it for admins) | Restore and delete open a dialog that needs a ticked box **and** the website name typed back. The list refreshes itself every 10 s while something is queued or running. Download uses the existing export flow (a ready export is downloaded; otherwise one is requested and the button is pressed again). |
+
+### Not in this slice (and why)
+
+- **Mail and IIS configuration are not backed up or restored.** The ESC engine saves website files and databases only; the dialog says so
+  instead of offering a component that does nothing. Adding them means new Agent work and a lab VM.
+- **Storage settings** (local / S3 per server) stay on the Windows servers page where they already are; the Backup Manager page does not duplicate them.
+- **Keep-count for the admin default schedule** is not added (the default keeps using retention days).
+- `src/Web/tests/browser-smoke.cjs` still has its old backup steps; it was already failing on the base branch (line 47) and was not changed.
+- Still **no real backup, restore or delete has run on a Windows Agent**; see "Not tested yet" above. Turn the switch on only after a lab run.
+
+### Tests added
+
+- `tests/Data.Integration/BackupManagementIntegration.cs`: tenant list (isolation, flags, filter, limit), partial restore (leased items, snapshot scope, wrong
+  component, foreign tenant, unknown value), keep-count (newest N kept, manual/busy untouched, validation, audit, isolation).
+- `src/Web/tests/backup-manager.test.js`: status, filters, restore options/body, typed confirmation, keep-count, back-up-now form, template markers, page wiring.

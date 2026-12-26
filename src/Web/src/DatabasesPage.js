@@ -1,4 +1,5 @@
 import {crumbs,matches} from './pleskPage.js';
+import DatabaseUsers from './DatabaseUsers.js';
 // Plesk-style database list for one domain. Only the existing list, create and one-time password reveal
 // APIs are wired. Tiles without a backend are disabled and say so.
 export function filterDatabases(rows,query){
@@ -6,9 +7,10 @@ export function filterDatabases(rows,query){
 }
 export const engineLabel=e=>({sqlserver:'MS SQL',mariadb:'MariaDB',mysql:'MySQL',postgresql:'PostgreSQL'}[String(e||'').toLowerCase()]||String(e||''));
 export default {
- props:{lang:String,hostname:String,databases:Array,engines:Array,busy:Boolean,error:String,credential:String,siteReady:Boolean,isAdmin:Boolean,engine:String,quotaMb:Number},
+ components:{DatabaseUsers},
+ props:{token:String,workspace:String,siteId:String,lang:String,hostname:String,databases:Array,engines:Array,busy:Boolean,error:String,credential:String,siteReady:Boolean,isAdmin:Boolean,engine:String,quotaMb:Number},
  emits:['crumb','create','reveal','dismiss','backup','servers','subscription','update:engine','update:quotaMb'],
- data(){return {query:'',open:[],adding:false,connecting:null};},
+ data(){return {query:'',open:[],adding:false,connecting:null,tab:'databases'};},
  computed:{
   vi(){return this.lang==='vi';},
   path(){return crumbs(this.hostname,this.lang);},
@@ -25,8 +27,9 @@ export default {
  template:`<section class="plesk-tool-page databases-page">
  <nav class="plesk-crumbs" :aria-label="t('Đường dẫn','Breadcrumb')"><template v-for="(c,i) in path" :key="i"><a v-if="i<path.length-1" href="#" @click.prevent="$emit('crumb',c.page)">{{c.label}}</a><span v-else aria-current="page">{{c.label}}</span><span v-if="i<path.length-1" aria-hidden="true"> › </span></template></nav>
  <p v-if="!siteReady" class="notice" role="status">{{t('Hãy mở trang này từ danh sách Tên miền hoặc Thuê bao để chọn đúng tên miền.','Open this page from the Domains or Subscriptions list to pick a domain.')}}</p>
- <div class="plesk-tabs"><div role="tablist"><button type="button" role="tab" aria-selected="true" class="active">{{t('Cơ sở dữ liệu','Databases')}}</button><button type="button" role="tab" aria-selected="false" disabled :title="t('Mỗi cơ sở dữ liệu có một người dùng riêng; chưa có API quản lý người dùng.','Each database has its own login; there is no user-management API yet.')">{{t('Quản lý người dùng','Manage users')}}</button></div>
+ <div class="plesk-tabs"><div role="tablist"><button type="button" role="tab" :aria-selected="tab==='databases'" :class="{active:tab==='databases'}" @click="tab='databases'">{{t('Cơ sở dữ liệu','Databases')}}</button><button type="button" role="tab" :aria-selected="tab==='users'" :class="{active:tab==='users'}" :disabled="!siteReady" @click="tab='users'">{{t('Quản lý người dùng','Manage users')}}</button></div>
   <div class="plesk-tab-links"><button v-if="isAdmin" type="button" class="linklike" @click="$emit('servers')">{{t('Máy chủ CSDL','Database servers')}}</button><button type="button" class="linklike" :disabled="!siteReady" @click="$emit('backup')">{{t('Quản lý sao lưu','Manage backups')}}</button></div></div>
+ <div v-if="tab==='databases'">
  <p class="notice">{{t('Database và user được tạo trên đúng Windows Server của website. Mật khẩu do Agent sinh và chỉ xem được một lần trong 15 phút. Quota là chính sách mong muốn để giám sát, chưa phải hard quota cho mọi engine.','The database and login are created on the website server. The Agent generates the password and it can be revealed once within 15 minutes. Quota is a monitored target, not a hard limit on every engine.')}}</p>
  <p class="plesk-total">{{t('Tổng cộng','Total')}} {{filtered.length}} {{t('mục','items')}}</p>
  <div class="plesk-toolbar"><button type="button" class="primary-button" :disabled="busy||!siteReady||!enabledEngines.length" @click="adding=!adding">+ {{t('Thêm cơ sở dữ liệu','Add database')}}</button>
@@ -55,5 +58,7 @@ export default {
   </div>
  </div>
  <p v-if="!filtered.length&&!busy">{{t('Chưa có cơ sở dữ liệu.','No databases yet.')}}</p>
+ </div>
+ <DatabaseUsers v-else-if="siteReady" :token="token" :workspace="workspace" :site-id="siteId" :lang="lang" :databases="databases"/>
  </section>`
 };

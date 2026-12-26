@@ -101,6 +101,7 @@ TransferSecretProtector? transferProtector = null;
 MariaDbTransferSecretStore? transferSecrets = null;
 DatabaseSecretProtector? databaseProtector = null;
 MariaDbWebsiteDatabaseStore? websiteDatabases = null;
+MariaDbDatabaseUserStore? databaseUsers = null;
 MariaDbBackupStore? backups = null;
 MariaDbBackupAutomationStore? backupAutomation = null;
 MariaDbServicePlanStore? servicePlans = null;
@@ -301,6 +302,7 @@ if (accountAuthentication)
     siteServices = new MariaDbSiteServicesStore(db);
     uploadStaging = UploadStaging.TryCreate(config["ESC_PANEL_UPLOAD_STAGING_ROOT"], config["ESC_PANEL_UPLOAD_STAGING_MAX_BYTES"]);
     websiteDatabases = new MariaDbWebsiteDatabaseStore(db, databaseProtector);
+    databaseUsers = new MariaDbDatabaseUserStore(db, databaseProtector);
     backups = new MariaDbBackupStore(db);
     backupAutomation = new MariaDbBackupAutomationStore(db);
     servicePlans = new MariaDbServicePlanStore(db);
@@ -966,9 +968,10 @@ if (accountAuthentication)
     {
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
+        if (request.KeepCount is not null && !backupManage) return Results.NotFound();
         try
         {
-            return ServerStateResponse(await backupAutomation!.SetScheduleAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Scope, request.Cadence, request.DayOfWeek, request.TimeUtc, request.RetentionDays, request.Enabled, token));
+            return ServerStateResponse(await backupAutomation!.SetScheduleAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Scope, request.Cadence, request.DayOfWeek, request.TimeUtc, request.RetentionDays, request.Enabled, token, request.KeepCount));
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
@@ -1061,11 +1064,15 @@ if (accountAuthentication)
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
         if (!request.Confirm) return Results.BadRequest(new { code = "restore_confirmation_required" });
+        // Partial restore (only files or only databases) is part of the backup-management switch; "all" is the old behaviour.
+        var components = request.Components is null or "" or "all" ? null : request.Components;
+        if (components is not null && (components is not ("files" or "databases"))) return Results.BadRequest(new { code = "restore_components_invalid" });
+        if (components is not null && !backupManage) return Results.NotFound();
         try
         {
             if (backupManage && request.SafetySnapshot)
             {
-                var safe = await backups!.RequestRestoreWithSafetyAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+                var safe = await backups!.RequestRestoreWithSafetyAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token, components);
                 return safe.Result switch
                 {
                     AccountStateResult.Success => (IResult)Results.Json(new { operationId = safe.OperationId, safetyBackupId = safe.SafetyBackupId }, statusCode: StatusCodes.Status202Accepted),
@@ -1074,7 +1081,7 @@ if (accountAuthentication)
                     _ => Results.Conflict()
                 };
             }
-            var result = await backups!.RequestRestoreAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+            var result = await backups!.RequestRestoreAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token, components);
             return result.Result switch
             {
                 AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
@@ -1084,6 +1091,14 @@ if (accountAuthentication)
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    // Plesk-style single list of every backup of a tenant (optionally one website). Read-only; same tenant check as the other backup calls.
+    app.MapGet("/api/v1/tenants/{tenantId}/backups", async (string tenantId, Guid? siteId, int? limit, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var rows = await backups!.ListTenantAsync(session.AccountId, session.SessionId, tenantId, siteId, limit ?? 100, token);
+        return rows is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(rows);
     });
     app.MapGet("/api/v1/backup/features", async (HttpContext context, CancellationToken token) =>
     {
@@ -1183,6 +1198,82 @@ if (accountAuthentication)
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
         var result = await websiteDatabases!.RevealPasswordOnceAsync(session.AccountId, session.SessionId, tenantId, siteId, databaseId, token);
+        return result.Result switch
+        {
+            AccountStateResult.Success => (IResult)Results.Ok(new { password = result.Password }),
+            AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+            AccountStateResult.NotFound => Results.NotFound(),
+            _ => Results.Conflict()
+        };
+    });
+    // Database users (ESC_PANEL_DATABASE_USERS=1, default off). Passwords are generated by the Agent and revealed once; the panel never accepts one.
+    IResult DatabaseUserResult(AccountStateResult result, Guid userId, Guid operationId) => result switch
+    {
+        AccountStateResult.Success => Results.Json(new { userId, operationId }, statusCode: StatusCodes.Status202Accepted),
+        AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+        AccountStateResult.NotFound => Results.NotFound(),
+        _ => Results.Conflict(new { code = "database_user_conflict" })
+    };
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-users", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbDatabaseUserStore.Enabled) return Results.Json(new { enabled = false }, statusCode: StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await databaseUsers!.ListAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(new { enabled = true, users = result });
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-users", async (string tenantId, Guid siteId, DatabaseUserCreateRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbDatabaseUserStore.Enabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        if (databaseProtector is null) return Results.Conflict(new { code = "database_credential_key_missing" });
+        try
+        {
+            var result = await databaseUsers!.CreateAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Label, request.Engine, request.Grants, token);
+            return DatabaseUserResult(result.Result, result.UserId, result.OperationId);
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "database_user_invalid" }); }
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-users/{userId:guid}/grants", async (string tenantId, Guid siteId, Guid userId, DatabaseUserGrantsRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbDatabaseUserStore.Enabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await databaseUsers!.SetGrantsAsync(session.AccountId, session.SessionId, tenantId, siteId, userId, request.Grants, token);
+            return DatabaseUserResult(result.Result, userId, result.OperationId);
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "database_user_invalid" }); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-users/{userId:guid}/password", async (string tenantId, Guid siteId, Guid userId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbDatabaseUserStore.Enabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        if (databaseProtector is null) return Results.Conflict(new { code = "database_credential_key_missing" });
+        var result = await databaseUsers!.ResetPasswordAsync(session.AccountId, session.SessionId, tenantId, siteId, userId, token);
+        return DatabaseUserResult(result.Result, userId, result.OperationId);
+    });
+    app.MapDelete("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-users/{userId:guid}", async (string tenantId, Guid siteId, Guid userId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbDatabaseUserStore.Enabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        var result = await databaseUsers!.RemoveAsync(session.AccountId, session.SessionId, tenantId, siteId, userId, token);
+        return DatabaseUserResult(result.Result, userId, result.OperationId);
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/database-users/{userId:guid}/credential/reveal", async (string tenantId, Guid siteId, Guid userId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbDatabaseUserStore.Enabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        var result = await databaseUsers!.RevealPasswordOnceAsync(session.AccountId, session.SessionId, tenantId, siteId, userId, token);
         return result.Result switch
         {
             AccountStateResult.Success => (IResult)Results.Ok(new { password = result.Password }),
@@ -3660,6 +3751,31 @@ if (agentMtls)
         return await databaseOperationLeases!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.VerifiedSuccess, request.ErrorCode, token)
             ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
     });
+    // Database users: the Agent claims queued operations. Off unless the panel flag is on (the Agent then gets 404 and idles).
+    app.MapPost("/agent/v1/database-user-operations/claim", async (HttpContext context, CancellationToken token) =>
+    {
+        if (!MariaDbDatabaseUserStore.Enabled || (!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY")) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var lease = await databaseUsers!.TryClaimAuthenticatedAsync(identity, token);
+        return lease is null ? Results.NoContent() : Results.Ok(lease);
+    });
+    app.MapPost("/agent/v1/database-user-operations/{operationId:guid}/credential", async (Guid operationId, AgentDatabaseUserCredential request, HttpContext context, CancellationToken token) =>
+    {
+        if (!MariaDbDatabaseUserStore.Enabled || (!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY") || databaseProtector is null) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await databaseUsers!.StoreGeneratedPasswordAuthenticatedAsync(identity, operationId, request.LeaseToken, request.UserId, request.Password ?? "", token)
+            ? Results.NoContent() : Results.Conflict();
+    });
+    app.MapPost("/agent/v1/database-user-operations/{operationId:guid}/complete", async (Guid operationId, AgentDatabaseCompletion request, HttpContext context, CancellationToken token) =>
+    {
+        if (!MariaDbDatabaseUserStore.Enabled || (!productionAgentExecution && config["ESC_PANEL_LAB_DATABASES"] != "DISPOSABLE_VM_ONLY")) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        return await databaseUsers!.CompleteAuthenticatedAsync(identity, operationId, request.LeaseToken, request.VerifiedSuccess, request.ErrorCode, token)
+            ? Results.Ok(new { state = request.VerifiedSuccess ? "succeeded" : "needsAttention" }) : Results.Conflict();
+    });
     app.MapPost("/agent/v1/file-operations/claim", async (HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
@@ -4088,6 +4204,7 @@ public record AgentRestoreCompletion(Guid LeaseToken, bool Success, string? Erro
 public record AgentBackupItemResult(Guid ItemId, string? Kind, Guid? DatabaseId, string? Engine, ulong SizeBytes, string? Sha256, string? StorageKey, string? State, string? ErrorCode);
 public record AgentBackupCompletion(Guid LeaseToken, bool Success, ulong TotalSizeBytes, string? ManifestSha256, string? ErrorCode, IReadOnlyList<AgentBackupItemResult>? Items);
 public record AgentDatabaseCredential(Guid LeaseToken, Guid DatabaseId, string? Password);
+public record AgentDatabaseUserCredential(Guid LeaseToken, Guid UserId, string? Password);
 public record AgentDatabaseCompletion(Guid LeaseToken, bool VerifiedSuccess, string? ErrorCode);
 public record AgentTransferCredential(Guid OperationId, Guid LeaseToken, string? Password);
 public record UploadStartRequest(string? RelativePath, long SizeBytes);
@@ -4137,11 +4254,13 @@ public record ResellerRemovalRequest(bool? Confirm,string? ConfirmUsername,strin
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
-public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);
-public record BackupRestoreRequest(bool Confirm, bool SafetySnapshot = true);
+public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled, int? KeepCount = null);
+public record BackupRestoreRequest(bool Confirm, bool SafetySnapshot = true, string? Components = null);
 public record BackupDeleteRequest(bool Confirm);
 public record BackupCreateRequest(string? Scope, int RetentionDays);
 public record DatabaseCreateRequest(string? Engine, int QuotaMb);
+public record DatabaseUserCreateRequest(string? Label, string? Engine, List<DatabaseUserGrantRequest>? Grants);
+public record DatabaseUserGrantsRequest(List<DatabaseUserGrantRequest>? Grants);
 public record WebLogRequest(string? Name, string? Range);
 public record FileOperationRequest(string? Kind, string? RelativePath, string? DestinationPath, string? ContentBase64);
 public record FtpAccountRequest(string? LoginName, string? HomeDir, string? Permission, bool Enabled);
