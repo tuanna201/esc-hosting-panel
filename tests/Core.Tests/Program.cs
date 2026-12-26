@@ -345,4 +345,15 @@ else Console.WriteLine("PASS public panel sign-in route boundary");
     { Console.Error.WriteLine("FAIL customer notice e-mail validation and escaping"); failed++; }
     else Console.WriteLine("PASS customer notice e-mail validation and escaping");
 }
+{
+    var good = ScheduledTaskRules.ValidSchedule("interval", "5", false) && ScheduledTaskRules.ValidSchedule("hourly", "59", false) && ScheduledTaskRules.ValidSchedule("daily", "23:59", false)
+        && ScheduledTaskRules.ValidSchedule("weekly", "0 03:00", true) && ScheduledTaskRules.ValidSchedule("monthly", "28 03:00", true);
+    var bad = ScheduledTaskRules.ValidSchedule("interval", "4", false) || ScheduledTaskRules.ValidSchedule("weekly", "1 03:00", false) || ScheduledTaskRules.ValidSchedule("weekly", "7 03:00", true)
+        || ScheduledTaskRules.ValidSchedule("monthly", "29 03:00", true) || ScheduledTaskRules.ValidSchedule("daily", "24:00", false) || ScheduledTaskRules.ValidSchedule("cron", "* * * * *", true);
+    var mail = ScheduledTaskRules.FailureMail("<b>x</b>\r\nBcc: a@b.c", "a.example", 22, new DateTime(2026, 12, 26, 8, 0, 0, DateTimeKind.Utc));
+    if (!good || bad || ScheduledTaskRules.StatusOf(0) != "success" || ScheduledTaskRules.StatusOf(1) != "failed" || ScheduledTaskRules.ValidNotifyEmail("x") || !ScheduledTaskRules.ValidNotifyEmail("a@b.vn")
+        || mail.Subject.Contains('\n') || mail.Html.Contains("<b>") || !mail.Html.Contains("&lt;b&gt;"))
+    { Console.Error.WriteLine("FAIL scheduled task rules and failure e-mail"); failed++; }
+    else Console.WriteLine("PASS scheduled task rules and failure e-mail");
+}
 return failed == 0 ? 0 : 1;
