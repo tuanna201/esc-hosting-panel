@@ -293,7 +293,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
         response.EnsureSuccessStatusCode();
         var lease = await response.Content.ReadFromJsonAsync<LabWebsiteOperationLease>(cancellationToken) ?? throw new InvalidOperationException("Missing website operation.");
         var valid = lease.OperationId != Guid.Empty && lease.LeaseToken != Guid.Empty && lease.SiteId != Guid.Empty &&
-            lease.Kind is "start" or "stop" or "restart" or "removeIis" or "applySettings" or "applyWebRules" or "syncTransfer" or "syncTasks" or "syncDirAuth" && lease.Hostnames is { Count: > 0 and <= 201 } &&
+            lease.Kind is "start" or "stop" or "restart" or "removeIis" or "applySettings" or "applyWebRules" or "syncTransfer" or "syncTasks" or "syncDirAuth" or "runTask" or "pollTasks" && lease.Hostnames is { Count: > 0 and <= 201 } &&
             !string.IsNullOrWhiteSpace(lease.PrimaryHostname) && lease.ExpiresUtc.ToUniversalTime() > DateTime.UtcNow.AddSeconds(20);
         var success = false;
         LocalJobJournal? journal = null;
@@ -345,6 +345,14 @@ public sealed partial class LocalLabAgentClient : IDisposable
                 else if (lease.Kind == "syncTasks")
                     WindowsScheduledTaskAction.Apply(lease.SiteId, lease.PrimaryHostname, lease.Port, siteParent, lease.DocumentRoot, lease.RuntimeKind, lease.RuntimeVersion,
                         lease.ScheduledTasks.Select(t => new WindowsScheduledTaskAction.TaskDefinition(t.TaskId, t.Name, t.ActionKind, t.ActionValue, t.ScheduleKind, t.ScheduleValue, t.Enabled)).ToArray());
+                else if (lease.Kind is "runTask" or "pollTasks")
+                {
+                    var states = WindowsScheduledTaskAction.RunAndRead(lease.SiteId, lease.ScheduledTasks.Select(t =>
+                        (new WindowsScheduledTaskAction.TaskDefinition(t.TaskId, t.Name, t.ActionKind, t.ActionValue, t.ScheduleKind, t.ScheduleValue, t.Enabled), t.RunNow && lease.Kind == "runTask")).ToArray());
+                    using var taskReport = await http.PostAsJsonAsync($"/agent/v1/website-operations/{lease.OperationId:D}/task-runs",
+                        new { leaseToken = lease.LeaseToken, tasks = states.Select(s => new { taskId = s.TaskId, lastRunUtc = s.LastRunUtc, exitCode = s.ExitCode, running = s.Running }).ToArray() }, cancellationToken);
+                    taskReport.EnsureSuccessStatusCode();
+                }
                 else
                     IisManagedSiteActions.Execute(lease.SiteId, lease.Kind, lease.PrimaryHostname, lease.Hostnames, lease.Port, siteParent, lease.DocumentRoot);
                 success = true;
@@ -859,7 +867,7 @@ public sealed partial class LocalLabAgentClient : IDisposable
     private sealed record LabWebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled, string HomeDir = "", string Permission = "readwrite", bool IssuePassword = false, bool Remove = false);
     private sealed record LabProtectedUserLease(string LoginName, string PasswordHash);
     private sealed record LabProtectedDirLease(Guid DirId, string Path, string Realm, IReadOnlyList<LabProtectedUserLease> Users);
-    private sealed record LabWebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
+    private sealed record LabWebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled, bool RunNow = false);
     private sealed record LabWebsiteOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string PrimaryHostname, IReadOnlyList<string> Hostnames, int Port, string DocumentRoot, string RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb, DateTime ExpiresUtc, IReadOnlyList<LabWebsiteHttpRuleLease> HttpRules, IReadOnlyList<LabWebsiteTransferLease> TransferAccess, IReadOnlyList<LabWebsiteScheduledTaskLease> ScheduledTasks, IReadOnlyList<LabProtectedDirLease>? ProtectedDirs = null);
     private sealed record LabLease(Guid JobId, Guid LeaseToken, string Platform, Guid? SubscriptionId, int StorageLayoutVersion, int? DiskQuotaMb, SiteRequest? Site, DateTime ExpiresUtc);
     private static bool PrivateIpv4(IPAddress ip)

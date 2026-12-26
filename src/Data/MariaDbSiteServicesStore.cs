@@ -8,7 +8,8 @@ public sealed record FileOperationSummary(Guid OperationId, string Kind, string 
 public sealed record TransferAccessSummary(Guid AccessId, string Protocol, string LoginName, int? ListenPort, bool Enabled, bool HasSshKey, DateTime UpdatedUtc,
     string HomeDir = "", string Permission = "readwrite", DateTime? CreatedUtc = null, bool PasswordPending = false, bool PasswordIssued = false, bool Removing = false);
 public sealed record HttpRuleSummary(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode, bool Enabled);
-public sealed record ScheduledTaskSummary(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
+public sealed record ScheduledTaskSummary(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled,
+    bool NotifyOnFailure = false, string? NotifyEmail = null, DateTime? LastRunUtc = null, string? LastStatus = null, int? LastExitCode = null);
 
 public sealed partial class MariaDbSiteServicesStore(string connectionString)
 {
@@ -334,11 +335,14 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
     }
 
     public async Task<(AccountStateResult Result, Guid TaskId)> AddScheduledTaskAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId,
-        string? name, string? actionKind, string? actionValue, string? scheduleKind, string? scheduleValue, bool enabled, CancellationToken token = default)
+        string? name, string? actionKind, string? actionValue, string? scheduleKind, string? scheduleValue, bool enabled, CancellationToken token = default,
+        bool notifyOnFailure = false, string? notifyEmail = null, bool extendedSchedules = false)
     {
+        notifyEmail = string.IsNullOrWhiteSpace(notifyEmail) ? null : notifyEmail.Trim();
         if (!ValidId(tenantId) || siteId == Guid.Empty || string.IsNullOrWhiteSpace(name) || name.Length > 96 ||
             actionKind is not ("httpGet" or "phpScript") || !ValidAction(actionKind, actionValue) ||
-            scheduleKind is not ("hourly" or "daily" or "interval") || !ValidSchedule(scheduleKind, scheduleValue))
+            !ScheduledTaskRules.ValidSchedule(scheduleKind, scheduleValue, extendedSchedules) ||
+            !ScheduledTaskRules.ValidNotifyEmail(notifyEmail) || (notifyOnFailure && notifyEmail is null))
             throw new ArgumentException("Invalid scheduled task.");
         await using var conn = MariaDbConnections.Create(connectionString);
         await conn.OpenAsync(token);
@@ -351,7 +355,9 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         var id = Guid.NewGuid();
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "INSERT INTO website_scheduled_tasks (task_id,site_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled,created_utc,updated_utc) VALUES (@id,@site,@name,@kind,@value,@scheduleKind,@scheduleValue,@enabled,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+        cmd.CommandText = "INSERT INTO website_scheduled_tasks (task_id,site_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled,notify_on_failure,notify_email,created_utc,updated_utc) VALUES (@id,@site,@name,@kind,@value,@scheduleKind,@scheduleValue,@enabled,@notify,@notifyEmail,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+        cmd.Parameters.AddWithValue("@notify", notifyOnFailure);
+        cmd.Parameters.AddWithValue("@notifyEmail", (object?)notifyEmail ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@id", id.ToString("D"));
         cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
         cmd.Parameters.AddWithValue("@name", name.Trim());
@@ -378,12 +384,14 @@ ON DUPLICATE KEY UPDATE login_name=VALUES(login_name),ssh_public_key=VALUES(ssh_
         if (auth.Result != AccountStateResult.Success) return auth.Result == AccountStateResult.Forbidden ? null : throw new KeyNotFoundException();
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT task_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled FROM website_scheduled_tasks WHERE site_id=@site ORDER BY task_name";
+        cmd.CommandText = "SELECT task_id,task_name,action_kind,action_value,schedule_kind,schedule_value,enabled,notify_on_failure,notify_email,last_run_utc,last_status,last_exit_code FROM website_scheduled_tasks WHERE site_id=@site ORDER BY task_name";
         cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
         var result = new List<ScheduledTaskSummary>();
         await using (var reader = await cmd.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
-                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetString(5), reader.GetBoolean(6)));
+                result.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetString(5), reader.GetBoolean(6),
+                    reader.GetBoolean(7), reader.IsDBNull(8) ? null : reader.GetString(8), reader.IsDBNull(9) ? null : DateTime.SpecifyKind(reader.GetDateTime(9), DateTimeKind.Utc),
+                    reader.IsDBNull(10) ? null : reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetInt32(11)));
         await tx.CommitAsync(token);
         return result;
     }
@@ -471,12 +479,5 @@ WHERE w.site_id=@site AND w.tenant_id=@tenant FOR UPDATE";
     private static bool ValidAction(string kind, string? value) => kind == "httpGet"
         ? value is { Length: >= 1 and <= 512 } && value[0] == '/' && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.')
         : ValidRelativePath(value) && value!.EndsWith(".php", StringComparison.OrdinalIgnoreCase);
-    private static bool ValidSchedule(string kind, string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value) || value.Length > 64) return false;
-        if (kind == "hourly") return int.TryParse(value, out var minute) && minute is >= 0 and <= 59;
-        if (kind == "daily") return TimeOnly.TryParseExact(value, "HH:mm", out _);
-        return int.TryParse(value, out var interval) && interval is >= 5 and <= 1440;
-    }
     private static bool ValidId(string? value) => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 }
