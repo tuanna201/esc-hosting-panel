@@ -14,41 +14,50 @@ public sealed record ResellerRemovalRequestResult(string Outcome, Guid? RemovalI
 /// which stays OFF unless its own switches are on) the accounts and assignments are deleted in one transaction.
 /// Tenants shared with another reseller or an administrator are never removed: only this reseller's link is dropped.
 /// </summary>
-public sealed class MariaDbResellerRemovalStore(string connectionString, MariaDbSubscriptionRemovalStore subscriptions, bool enabled = false)
+public sealed class MariaDbResellerRemovalStore(string connectionString, MariaDbSubscriptionRemovalStore subscriptions, bool enabled = false, bool customerEnabled = false)
 {
     public bool Enabled => enabled;
+    /// <summary>Customer removal (docs/customer-removal.md) has its own switch but shares the tables and the worker.</summary>
+    public bool CustomerEnabled => customerEnabled;
+    public bool AnyEnabled => enabled || customerEnabled;
     public const int MaxAttempts = 20;
     private const int BatchSize = 20;
 
     // ---- preview ----------------------------------------------------------------------------------------------
 
-    public async Task<ResellerRemovalPreview?> PreviewAsync(Guid actorId, Guid sessionId, Guid resellerId, CancellationToken token = default)
+    public Task<ResellerRemovalPreview?> PreviewAsync(Guid actorId, Guid sessionId, Guid resellerId, CancellationToken token = default) => PreviewCoreAsync(actorId, sessionId, resellerId, false, token);
+    public Task<ResellerRemovalPreview?> PreviewCustomerAsync(Guid actorId, Guid sessionId, Guid customerId, CancellationToken token = default) => PreviewCoreAsync(actorId, sessionId, customerId, true, token);
+
+    private async Task<ResellerRemovalPreview?> PreviewCoreAsync(Guid actorId, Guid sessionId, Guid resellerId, bool customer, CancellationToken token)
     {
         await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await IsActiveAdminAsync(conn, tx, actorId, sessionId, token)) return null;
-        var row = await RowAsync(conn, tx, "SELECT username,enabled FROM panel_accounts WHERE account_id=@a AND role_name='Reseller'", token, ("@a", resellerId.ToString("D")));
+        var row = await RowAsync(conn, tx, "SELECT username,enabled FROM panel_accounts WHERE account_id=@a AND " + RoleFilter(customer), token, ("@a", resellerId.ToString("D")));
         if (row is null) { await tx.CommitAsync(token); return new ResellerRemovalPreview("", false, [], 0, 0, 0, 0); }
-        var plan = await PlanAsync(conn, tx, resellerId, false, token);
+        var plan = await PlanAsync(conn, tx, resellerId, false, customer, token);
         await tx.CommitAsync(token);
         return new ResellerRemovalPreview((string)row[0]!, Convert.ToBoolean(row[1]), plan.Tenants, plan.Subscriptions.Count, plan.WebsiteCount, plan.AccountsDeleted.Count, plan.AccountsUnlinked.Count);
     }
 
     // ---- request ----------------------------------------------------------------------------------------------
 
-    public async Task<ResellerRemovalRequestResult?> RequestAsync(Guid actorId, Guid sessionId, Guid resellerId, string confirmUsername, TimeSpan grace, CancellationToken token = default)
+    public Task<ResellerRemovalRequestResult?> RequestAsync(Guid actorId, Guid sessionId, Guid resellerId, string confirmUsername, TimeSpan grace, CancellationToken token = default) => RequestCoreAsync(actorId, sessionId, resellerId, confirmUsername, grace, false, token);
+    public Task<ResellerRemovalRequestResult?> RequestCustomerAsync(Guid actorId, Guid sessionId, Guid customerId, string confirmUsername, TimeSpan grace, CancellationToken token = default) => RequestCoreAsync(actorId, sessionId, customerId, confirmUsername, grace, true, token);
+
+    private async Task<ResellerRemovalRequestResult?> RequestCoreAsync(Guid actorId, Guid sessionId, Guid resellerId, string confirmUsername, TimeSpan grace, bool customer, CancellationToken token)
     {
         if (resellerId == Guid.Empty || grace < TimeSpan.Zero || grace > TimeSpan.FromDays(7)) throw new ArgumentException("Invalid removal.");
-        if (!enabled) return new("disabled");
+        if (!(customer ? customerEnabled : enabled)) return new("disabled");
         await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
         if (!await IsActiveAdminAsync(conn, tx, actorId, sessionId, token)) return null;
-        var row = await RowAsync(conn, tx, "SELECT username,enabled FROM panel_accounts WHERE account_id=@a AND role_name='Reseller' FOR UPDATE", token, ("@a", resellerId.ToString("D")));
+        var row = await RowAsync(conn, tx, "SELECT username,enabled FROM panel_accounts WHERE account_id=@a AND " + RoleFilter(customer) + " FOR UPDATE", token, ("@a", resellerId.ToString("D")));
         if (row is null) return new("notFound");
         var username = (string)row[0]!;
         if (!string.Equals(username, confirmUsername, StringComparison.Ordinal)) return new("confirmMismatch");
         if (await RowAsync(conn, tx, "SELECT removal_id FROM reseller_removals WHERE reseller_id=@a AND is_active=1", token, ("@a", resellerId.ToString("D"))) is not null) return new("alreadyRemoving");
-        var plan = await PlanAsync(conn, tx, resellerId, true, token);
+        var plan = await PlanAsync(conn, tx, resellerId, true, customer, token);
         // Blocking rule: no running provisioning job or website operation on anything that will be removed.
         foreach (var sub in plan.Subscriptions)
         {
@@ -64,6 +73,7 @@ VALUES(@r,@a,@u,@e,@by,'queued',DATE_ADD(UTC_TIMESTAMP(6),INTERVAL @grace MICROS
         async Task Item(string kind, string refId, string? tenant, string state, bool? wasEnabled) =>
             await ExecAsync(conn, tx, "INSERT INTO reseller_removal_items(removal_id,item_no,kind,ref_id,tenant_id,state,was_enabled,not_before_utc) VALUES(@r,@n,@k,@ref,@t,@s,@w,UTC_TIMESTAMP(6))", token,
                 ("@r", removal.ToString("D")), ("@n", ++no), ("@k", kind), ("@ref", refId), ("@t", (object?)tenant ?? DBNull.Value), ("@s", state), ("@w", wasEnabled is null ? DBNull.Value : (object)wasEnabled.Value));
+        if (customer) await Item("customerRoot", resellerId.ToString("D"), null, "skipped", null);
         foreach (var t in plan.Tenants) await Item(t.Mode == "remove" ? "tenant" : "skipTenant", t.TenantId, t.TenantId, t.Mode == "remove" ? "pending" : "skipped", null);
         foreach (var s in plan.Subscriptions) await Item("subscription", s.SubscriptionId, s.TenantId, "pending", null);
         foreach (var a in plan.AccountsUnlinked) await Item("accountUnlink", a, null, "pending", null);
@@ -79,7 +89,7 @@ VALUES(@r,@a,@u,@e,@by,'queued',DATE_ADD(UTC_TIMESTAMP(6),INTERVAL @grace MICROS
             await ExecAsync(conn, tx, "UPDATE panel_sessions SET revoked_utc=UTC_TIMESTAMP(6) WHERE account_id=@a AND revoked_utc IS NULL", token, ("@a", account));
             await MariaDbTrustedDeviceStore.RevokeAllAsync(conn, tx, Guid.Parse(account), token);
         }
-        await AuditAsync(conn, tx, actorId.ToString("D"), "reseller.removal.requested", resellerId.ToString("D"), correlation, token);
+        await AuditAsync(conn, tx, actorId.ToString("D"), customer ? "customer.removal.requested" : "reseller.removal.requested", resellerId.ToString("D"), correlation, token);
         await tx.CommitAsync(token);
         return new("requested", removal, plan.Subscriptions.Count, plan.Tenants.Count(t => t.Mode == "remove"), plan.Tenants.Count(t => t.Mode != "remove"), plan.AccountsDeleted.Count);
     }
@@ -121,10 +131,10 @@ FROM reseller_removal_items WHERE removal_id=@r AND kind='subscription'", token,
         var id = (string)r[0]!;
         var started = await RowAsync(conn, tx, "SELECT COUNT(*) FROM reseller_removal_items WHERE removal_id=@r AND kind='subscription' AND (state<>'pending' OR subscription_removal_id IS NOT NULL)", token, ("@r", id));
         if ((string)r[1]! is not ("queued" or "running") || Convert.ToInt64(started![0]) != 0) return "conflict";
-        await ExecAsync(conn, tx, "UPDATE panel_accounts SET enabled=@e WHERE account_id=@a AND role_name='Reseller'", token, ("@e", Convert.ToBoolean(r[2])), ("@a", resellerId.ToString("D")));
+        await ExecAsync(conn, tx, "UPDATE panel_accounts SET enabled=@e WHERE account_id=@a", token, ("@e", Convert.ToBoolean(r[2])), ("@a", resellerId.ToString("D")));
         await ExecAsync(conn, tx, "UPDATE panel_accounts a JOIN reseller_removal_items i ON i.ref_id=a.account_id AND i.kind='account' SET a.enabled=COALESCE(i.was_enabled,1) WHERE i.removal_id=@r", token, ("@r", id));
         await ExecAsync(conn, tx, "UPDATE reseller_removals SET state='cancelled',is_active=NULL,finished_utc=UTC_TIMESTAMP(6),updated_utc=UTC_TIMESTAMP(6) WHERE removal_id=@r", token, ("@r", id));
-        await AuditAsync(conn, tx, actorId.ToString("D"), "reseller.removal.cancelled", resellerId.ToString("D"), Guid.Parse(id), token);
+        await AuditAsync(conn, tx, actorId.ToString("D"), await IsCustomerRemovalAsync(conn, tx, id, token) ? "customer.removal.cancelled" : "reseller.removal.cancelled", resellerId.ToString("D"), Guid.Parse(id), token);
         await tx.CommitAsync(token);
         return "cancelled";
     }
@@ -142,7 +152,7 @@ UNION SELECT 1 FROM reseller_removal_items i JOIN reseller_removals r ON r.remov
     /// <summary>Advances one reseller removal by one step. Returns what happened, or null when nothing was due.</summary>
     public async Task<string?> AdvanceAsync(TimeSpan retryDelay, TimeSpan grace, CancellationToken token = default)
     {
-        if (!enabled) return null;
+        if (!AnyEnabled) return null;
         string id, reseller, by;
         await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token);
         await using (var tx = await conn.BeginTransactionAsync(token))
@@ -206,7 +216,7 @@ WHERE i.removal_id=@r AND i.kind='subscription' AND i.state IN('queued','waiting
                 if (failed > 0 && open == 0)
                 {
                     await ExecAsync(conn, tx, "UPDATE reseller_removals SET state='needsAttention',error_code='step_failed',updated_utc=UTC_TIMESTAMP(6) WHERE removal_id=@r", token, ("@r", id));
-                    await AuditAsync(conn, tx, "system", "reseller.removal.needs_attention", reseller, Guid.Parse(id), token);
+                    await AuditAsync(conn, tx, "system", await IsCustomerRemovalAsync(conn, tx, id, token) ? "customer.removal.needs_attention" : "reseller.removal.needs_attention", reseller, Guid.Parse(id), token);
                     await tx.CommitAsync(token); return "needsAttention";
                 }
                 await tx.CommitAsync(token); return worked > 0 ? "progress" : null;
@@ -223,15 +233,18 @@ WHERE i.removal_id=@r AND i.kind='subscription' AND i.state IN('queued','waiting
         var accounts = await ColumnAsync(conn, tx, "SELECT ref_id FROM reseller_removal_items WHERE removal_id=@r AND kind='account' ORDER BY item_no", token, ("@r", removal));
         var unlink = await ColumnAsync(conn, tx, "SELECT ref_id FROM reseller_removal_items WHERE removal_id=@r AND kind='accountUnlink' ORDER BY item_no", token, ("@r", removal));
         var tenants = await ColumnAsync(conn, tx, "SELECT ref_id FROM reseller_removal_items WHERE removal_id=@r AND kind='tenant' ORDER BY item_no", token, ("@r", removal));
+        var customerRemoval = await IsCustomerRemovalAsync(conn, tx, removal, token);
         foreach (var t in tenants)
         {
             await ExecAsync(conn, tx, "UPDATE partner_api_clients SET enabled=0 WHERE tenant_id=@t", token, ("@t", t));
+            // A removed customer's tenant leaves no owner links behind (reseller, administrator), so it no longer shows in anyone's list.
+            if (customerRemoval) await ExecAsync(conn, tx, "DELETE FROM account_tenants WHERE tenant_id=@t", token, ("@t", t));
             foreach (var a in unlink) await ExecAsync(conn, tx, "DELETE FROM account_tenants WHERE account_id=@a AND tenant_id=@t", token, ("@a", a), ("@t", t));
         }
         foreach (var a in accounts.Append(reseller)) await DeleteAccountAsync(conn, tx, a, token);
         await ExecAsync(conn, tx, "UPDATE reseller_removal_items SET state='done' WHERE removal_id=@r AND state='pending'", token, ("@r", removal));
         await ExecAsync(conn, tx, "UPDATE reseller_removals SET state='completed',is_active=NULL,data_pending=@w,finished_utc=UTC_TIMESTAMP(6),updated_utc=UTC_TIMESTAMP(6),error_code=NULL WHERE removal_id=@r", token, ("@w", waiting), ("@r", removal));
-        await AuditAsync(conn, tx, "system", "reseller.removal.completed", reseller, Guid.Parse(removal), token);
+        await AuditAsync(conn, tx, "system", customerRemoval ? "customer.removal.completed" : "reseller.removal.completed", reseller, Guid.Parse(removal), token);
     }
 
     private static async Task DeleteAccountAsync(MySqlConnection conn, MySqlTransaction tx, string account, CancellationToken token)
@@ -247,7 +260,12 @@ WHERE i.removal_id=@r AND i.kind='subscription' AND i.state IN('queued','waiting
     private sealed record PlannedSubscription(string SubscriptionId, string TenantId);
     private sealed record Plan(List<ResellerRemovalTenant> Tenants, List<PlannedSubscription> Subscriptions, int WebsiteCount, List<string> AccountsDeleted, List<string> AccountsUnlinked);
 
-    private static async Task<Plan> PlanAsync(MySqlConnection conn, MySqlTransaction tx, Guid reseller, bool lockRows, CancellationToken token)
+    private static async Task<bool> IsCustomerRemovalAsync(MySqlConnection conn, MySqlTransaction tx, string removal, CancellationToken token)
+        => await RowAsync(conn, tx, "SELECT 1 FROM reseller_removal_items WHERE removal_id=@r AND kind='customerRoot' LIMIT 1", token, ("@r", removal)) is not null;
+
+    private static string RoleFilter(bool customer) => customer ? "role_name='Customer' AND parent_account_id IS NULL" : "role_name='Reseller'";
+
+    private static async Task<Plan> PlanAsync(MySqlConnection conn, MySqlTransaction tx, Guid reseller, bool lockRows, bool customer, CancellationToken token)
     {
         var lockSql = lockRows ? " FOR UPDATE" : "";
         var rows = new List<(string Id, string Name)>();
@@ -263,7 +281,11 @@ WHERE i.removal_id=@r AND i.kind='subscription' AND i.state IN('queued','waiting
         foreach (var (id, name) in rows)
         {
             // Shared with another reseller or an administrator: never removed, only this reseller's link goes.
-            var shared = await RowAsync(conn, tx, "SELECT 1 FROM account_tenants m JOIN panel_accounts a ON a.account_id=m.account_id WHERE m.tenant_id=@t AND m.account_id<>@a AND a.role_name IN('Reseller','Admin') LIMIT 1", token, ("@t", id), ("@a", reseller.ToString("D")));
+            // Customer removal: a tenant that another customer owner also belongs to is kept; the reseller or administrator that owns the customer does not count.
+            var sharedSql = customer
+                ? "SELECT 1 FROM account_tenants m JOIN panel_accounts a ON a.account_id=m.account_id WHERE m.tenant_id=@t AND m.account_id<>@a AND a.role_name='Customer' AND (a.parent_account_id IS NULL OR a.parent_account_id<>@a) LIMIT 1"
+                : "SELECT 1 FROM account_tenants m JOIN panel_accounts a ON a.account_id=m.account_id WHERE m.tenant_id=@t AND m.account_id<>@a AND a.role_name IN('Reseller','Admin') LIMIT 1";
+            var shared = await RowAsync(conn, tx, sharedSql, token, ("@t", id), ("@a", reseller.ToString("D")));
             var tenantSubs = await ColumnAsync(conn, tx, "SELECT subscription_id FROM hosting_subscriptions WHERE tenant_id=@t AND removed_utc IS NULL ORDER BY subscription_id" + lockSql, token, ("@t", id));
             tenants.Add(new(id, name, shared is null ? "remove" : "keep", tenantSubs.Count));
             if (shared is not null) continue;
@@ -272,6 +294,12 @@ WHERE i.removal_id=@r AND i.kind='subscription' AND i.state IN('queued','waiting
             websites += checked((int)Convert.ToInt64((await RowAsync(conn, tx, "SELECT COUNT(*) FROM hosting_websites WHERE tenant_id=@t AND deprovisioned_utc IS NULL", token, ("@t", id)))![0]));
         }
         var deleted = new List<string>(); var unlinked = new List<string>();
+        if (customer)
+        {
+            // The owner is the removal target; its sub-users go with it.
+            deleted.AddRange(await ColumnAsync(conn, tx, "SELECT account_id FROM panel_accounts WHERE parent_account_id=@a ORDER BY account_id", token, ("@a", reseller.ToString("D"))));
+            return new(tenants, subs, websites, deleted, unlinked);
+        }
         var customers = new HashSet<string>();
         foreach (var t in removable)
             foreach (var c in await ColumnAsync(conn, tx, "SELECT a.account_id FROM account_tenants m JOIN panel_accounts a ON a.account_id=m.account_id WHERE m.tenant_id=@t AND a.role_name='Customer'", token, ("@t", t))) customers.Add(c);

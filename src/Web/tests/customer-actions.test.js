@@ -31,8 +31,8 @@ test('provider shows the reseller names or the fallback label',()=>{
  assert.equal(customerProvider({resellerNames:'dai-ly-1'},'Quản trị viên'),'dai-ly-1');
  assert.equal(customerProvider({resellerNames:null},'Quản trị viên'),'Quản trị viên');
 });
-test('remove and impersonation stay disabled; move and convert use the transactional endpoints',()=>{
- assert.equal(customerRemoveSupported,false);
+test('impersonation stays disabled; remove, move and convert use server endpoints; move and convert use the transactional endpoints',()=>{
+ assert.equal(customerRemoveSupported,true);
  assert.equal(customerMoveSupported,true);
  assert.equal(customerConvertSupported,true);
  assert.equal(customerImpersonateSupported,false);
@@ -51,7 +51,7 @@ test('customers list template: Plesk toolbar, columns, disabled actions, no Tena
  for(const s of ['Đang chuyển đổi Khách hàng sang Đại lý','Tùy biến','Đồng ý','Hủy bỏ'])assert.ok(tpl.includes(s),s);
  assert.match(tpl,/data-dialog="customer-status"/);
  assert.match(tpl,/data-dialog="customer-remove"/);
- assert.match(tpl,/:disabled="!custCanRemove"/);
+ assert.match(tpl,/<CustomerRemoval v-else :key="custSelectedRows\[0\].accountId"/);
  assert.ok(!/window\.confirm/.test(src.slice(src.indexOf('function chooseCustomerStatus'),src.indexOf('const roles='))));
  assert.ok(!/tenant/i.test(tpl.replace(/tenant=data\.tenantId|tenantId|\.tenant\b/g,'')),'no visible Tenant label in customers list');
 });
