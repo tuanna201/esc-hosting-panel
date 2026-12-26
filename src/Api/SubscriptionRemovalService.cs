@@ -10,7 +10,7 @@ internal sealed class SubscriptionRemovalService(MariaDbSubscriptionRemovalStore
         var delay=TimeSpan.FromSeconds(Math.Clamp(int.TryParse(configuration["ESC_PANEL_REMOVAL_STEP_DELAY_SECONDS"],out var s)?s:300,5,86400));
         while(!stoppingToken.IsCancellationRequested)
         {
-            if(resellerRemovals is{Enabled:true})
+            if(resellerRemovals is{AnyEnabled:true})
             {
                 try{var grace=TimeSpan.FromMinutes(Math.Clamp(int.TryParse(configuration["ESC_PANEL_REMOVAL_GRACE_MINUTES"],out var g)?g:0,0,10080));var rr=await resellerRemovals.AdvanceAsync(delay,grace,stoppingToken);if(rr is not null)logger.LogInformation("Reseller removal tick: {Result}",rr);}
                 catch(OperationCanceledException)when(stoppingToken.IsCancellationRequested){break;}

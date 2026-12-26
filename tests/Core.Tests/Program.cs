@@ -336,4 +336,12 @@ else Console.WriteLine("PASS public panel sign-in route boundary");
     { Console.Error.WriteLine("FAIL reset e-mail template (Vietnamese text, HTML escaping)"); failed++; }
     Console.WriteLine("PASS password reset e-mail link host and template");
 }
+{
+    var bad = new[] { (null, "b"), ("", "b"), ("s", ""), (new string('s', 121), "b"), ("a\nb", "b"), ("s", new string('b', 5001)), ("s", "x\u0000y") };
+    var ok = NoticeEmail.Validate("Bảo trì", "Dòng 1\r\nDòng 2\n\nĐoạn 2") is null;
+    var m = NoticeEmail.Build("Bảo trì", "<b>x</b> & <a href=\"http://e\">l</a>\n\nĐoạn 2");
+    if (!ok || bad.Any(b => NoticeEmail.Validate(b.Item1, b.Item2) is null) || m.Html.Contains("<b>") || m.Html.Contains("<a ") || !m.Html.Contains("&lt;b&gt;") || !m.Html.Contains("</p><p>") || !m.Text.Contains("<b>x</b>"))
+    { Console.Error.WriteLine("FAIL customer notice e-mail validation and escaping"); failed++; }
+    else Console.WriteLine("PASS customer notice e-mail validation and escaping");
+}
 return failed == 0 ? 0 : 1;

@@ -18,9 +18,9 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Thanh công cụ: thêm, chuyển đổi sang đại lý, di chuyển đến, đặt trạng thái | Xong | PR 34, 35, 37 |
 | Thông tin liên hệ (tên, email, công ty, điện thoại, địa chỉ, mô tả quản trị) | Xong | PR 44, migration 050 |
 | Đăng nhập là khách hàng, banner, nhật ký | Xong | PR 44/47 (migration 051); MFA tạm thời PR 55 |
-| Gỡ bỏ khách hàng | Thiếu (khóa) | Nút xác nhận còn bị khóa (`customerRemoveSupported=false`); xóa từng thuê bao đã có |
+| Gỡ bỏ khách hàng | Có PR nháp, cờ TẮT | `ESC_PANEL_CUSTOMER_REMOVAL`; từng khách một, gõ lại tên, mã MFA, xóa chậm không sao lưu; `docs/customer-removal.md` |
 | Kích hoạt tài khoản bằng email | Bỏ qua có chủ đích | Anh chọn không làm |
-| Bộ lọc nâng cao ở danh sách khách hàng | Thiếu | Chỉ có ô tìm văn bản; ưu tiên thấp |
+| Bộ lọc nâng cao ở danh sách khách hàng | Xong (PR nháp) | Trạng thái, nhà cung cấp, có/chưa có thuê bao, khoảng ngày thiết đặt; lọc phía trình duyệt, không đổi API |
 | Tạo khách mà không tạo thuê bao | Thiếu | Ưu tiên thấp |
 | Người dùng phụ của khách (tab Người dùng) | Có PR draft | PR 72: hai mức "Chỉ xem" và "Quản lý", chỉ chủ tài khoản quản lý, tối đa 10; `docs/customer-sub-users.md` |
 
@@ -99,7 +99,8 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Công cụ & Cài đặt dạng nhóm | Xong | `ToolsHub` |
 | Nhập từ Plesk (bước 1, chỉ đọc) | Xong | PR 48, cờ TẮT |
 | Khởi động lại hoặc tắt máy chủ, trang cập nhật panel | Bỏ qua có chủ đích | Nguy hiểm, làm sau |
-| Thông báo hàng loạt cho khách, chứng chỉ SSL cho chính panel | Thiếu | Ưu tiên thấp |
+| Thông báo hàng loạt cho khách | Có PR nháp, cờ TẮT | `ESC_PANEL_BULK_NOTICE`; gửi email văn bản thuần tới khách đã chọn hoặc tất cả, gõ lại số người nhận, MFA; `docs/customer-notices.md` |
+| Chứng chỉ SSL cho chính panel | Thiếu | Ưu tiên thấp |
 
 ## Đã làm trong đợt này
 
@@ -109,3 +110,14 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 ## Chờ anh quyết định
 
 - **DNS** và **Thư**: đã quyết định dùng nhà cung cấp ngoài; không còn chờ quyết định.
+
+## Làm mới 2026-12-26 (sau PR 87)
+
+Đối chiếu lại với nhánh nền sau PR 77-87 (người dùng phụ, nhắc hết hạn gói, add-on, thư mục bảo vệ, SSL thật, FTP nhiều tài khoản, quên mật khẩu qua email, đăng nhập là khi MFA ẩn). Chưa xem lại Plesk thật trong lần này (trình duyệt chỉ vào được màn hình đăng nhập có lỗi chứng chỉ); danh sách dưới đây dựa trên báo cáo Plesk 18.0.82 trước đó.
+
+Khoảng trống còn lại, theo ưu tiên:
+
+1. **Cao**: gỡ bỏ khách hàng (nút còn khóa; nên dùng lại luồng xóa thuê bao chậm); thông báo hàng loạt cho khách (cần SMTP đã có); chống hotlink (cần Agent ghi IIS, cờ TẮT).
+2. **Trung bình**: tạo khách mà không tạo thuê bao; chính sách vượt định mức cho gói hosting; xoay vòng nhật ký theo gói; WordPress Toolkit (cài, cập nhật, quét); chứng chỉ SSL cho chính panel; wildcard SSL (có thiết kế).
+3. **Thấp**: cách tạo web Node.js/Laravel; SEO toolkit; khởi động lại máy chủ, trang cập nhật panel (nguy hiểm).
+4. **Đã xong trong đợt này**: bộ lọc nâng cao danh sách khách hàng.
