@@ -585,6 +585,38 @@ public sealed partial class LocalLabAgentClient : IDisposable
         return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
     }
 
+    /// <summary>Database users (panel flag ESC_PANEL_DATABASE_USERS and Agent flag ESC_AGENT_DATABASE_USERS=1): one queued create, re-grant, password reset or drop.</summary>
+    internal async Task<LabAgentResult> RunDatabaseUserOperationOnceAsync(CancellationToken cancellationToken = default)
+    {
+        if (telemetryOnly) throw new InvalidOperationException("Remote QA transport is telemetry-only.");
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        if (!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("Disposable VM administrator required.");
+
+        using var response = await http.PostAsync("/agent/v1/database-user-operations/claim", null, cancellationToken);
+        // 404: the panel has the feature switched off. Nothing to do, and it must not stop the other work of this cycle.
+        if (response.StatusCode is HttpStatusCode.NoContent or HttpStatusCode.NotFound) return LabAgentResult.NoJobs;
+        response.EnsureSuccessStatusCode();
+        var lease = await response.Content.ReadFromJsonAsync<LabDatabaseUserLease>(cancellationToken) ?? throw new InvalidOperationException("Missing database user operation.");
+        if (lease.OperationId == Guid.Empty || lease.LeaseToken == Guid.Empty || lease.UserId == Guid.Empty ||
+            lease.ExpiresUtc.ToUniversalTime() <= DateTime.UtcNow.AddSeconds(30) || lease.Grants is null)
+            throw new InvalidOperationException("Invalid database user operation lease.");
+
+        var result = await DatabaseUserAction.ExecuteAsync(lease.UserId, lease.Kind, lease.Engine, lease.LoginName,
+            lease.Grants.Select(g => new DatabaseUserAction.Grant(g.DatabaseId, g.DatabaseName, g.Access)).ToArray(), cancellationToken);
+
+        if (result.Success && result.Password is not null)
+        {
+            using var secret = await http.PostAsJsonAsync($"/agent/v1/database-user-operations/{lease.OperationId:D}/credential",
+                new { leaseToken = lease.LeaseToken, userId = lease.UserId, password = result.Password }, cancellationToken);
+            secret.EnsureSuccessStatusCode();
+        }
+        using var report = await http.PostAsJsonAsync($"/agent/v1/database-user-operations/{lease.OperationId:D}/complete",
+            new { leaseToken = lease.LeaseToken, verifiedSuccess = result.Success, errorCode = result.ErrorCode }, cancellationToken);
+        report.EnsureSuccessStatusCode();
+        return result.Success ? LabAgentResult.Succeeded : LabAgentResult.NeedsAttention;
+    }
+
     internal async Task<LabAgentResult> RunGithubDeploymentOnceAsync(string privateRoot,CancellationToken cancellationToken=default)
     {
         if(telemetryOnly)throw new InvalidOperationException("Remote QA transport is telemetry-only.");
@@ -852,6 +884,8 @@ public sealed partial class LocalLabAgentClient : IDisposable
     private sealed record LabRestoreOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string DocumentRoot, string ManifestSha256, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabRestoreArtifactLease> Items, DateTime ExpiresUtc, Guid? ArtifactSiteId=null, Guid? ArtifactBackupId=null);
     private sealed record LabBackupArtifactLease(Guid ItemId, string Kind, Guid? DatabaseId, string? Engine, string? DatabaseName);
     private sealed record LabBackupOperationLease(Guid OperationId, Guid LeaseToken, Guid BackupId, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Scope, string DocumentRoot, string StorageProvider, string? StorageEndpoint, string? StorageRegion, string? StorageBucket, string StoragePrefix, IReadOnlyList<LabBackupArtifactLease> Items, DateTime ExpiresUtc);
+    private sealed record LabDatabaseUserGrant(Guid DatabaseId, string DatabaseName, string Access);
+    private sealed record LabDatabaseUserLease(Guid OperationId, Guid LeaseToken, Guid UserId, Guid SiteId, string Kind, string Engine, string LoginName, List<LabDatabaseUserGrant>? Grants, DateTime ExpiresUtc);
     private sealed record LabDatabaseOperationLease(Guid OperationId, Guid LeaseToken, Guid DatabaseId, Guid SiteId, string Engine, string DatabaseName, string LoginName, int QuotaMb, DateTime ExpiresUtc);
     private sealed record LabFileOperationLease(Guid OperationId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Kind, string RelativePath, string? DestinationPath, string? ContentBase64, string DocumentRoot, DateTime ExpiresUtc, long? UploadSizeBytes = null, string? UploadSha256 = null);
     private sealed record LabAcmeOrderLease(Guid OrderId, Guid LeaseToken, Guid SiteId, Guid? SubscriptionId, int StorageLayoutVersion, string Hostname, string Provider, string DocumentRoot, int Port, DateTime ExpiresUtc, string? AcmeDirectory = null);
