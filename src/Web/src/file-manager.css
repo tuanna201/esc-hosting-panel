@@ -166,3 +166,4 @@
     --fm-danger: #ff9da6;
   }
 }
+.file-manager-site:empty { display:none; }

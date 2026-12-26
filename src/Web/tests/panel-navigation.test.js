@@ -94,3 +94,16 @@ test('customer routes stay reachable and unique, admin pages stay blocked',()=>{
  for(const id of ['tools','servers','audit','accounts'])assert.ok(!ids.includes(id),id);
  assert.deepEqual(pageReads('stats','Customer',true,false),['catalog']);
 });
+
+test('SSL/TLS is a tenant page with a help text',async()=>{
+ const m=await import('../src/panelNavigation.js');
+ assert.ok(m.needsTenantList('ssl',false));
+ assert.deepEqual(m.pageReads('ssl','Customer',true,false),['catalog']);
+ assert.ok(m.helpText('ssl','vi').includes('SSL'));
+});
+
+test('Hosting & PHP settings is a tenant page with a help text',async()=>{
+ const m=await import('../src/panelNavigation.js');
+ assert.ok(m.needsTenantList('hosting',false));
+ assert.ok(m.helpText('hosting','en').includes('Document Root'));
+});

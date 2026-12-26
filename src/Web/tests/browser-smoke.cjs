@@ -114,7 +114,10 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   assert.equal(await cards.count(),1);
   const tool=id=>cards.first().locator('[data-tool="'+id+'"]').click();
   await tool('ssl');
-  await cards.getByText('automatic',{exact:true}).waitFor();
+  await p.locator('.ssl-page').getByText('automatic',{exact:true}).first().waitFor();
+  await p.locator('.nav-search input').fill('website');
+  await p.locator('.nav-results button').first().click();
+  await cards.first().waitFor();
   await tool('stats');
   await cards.getByText('61 B / 100 MB').waitFor();
   await cards.getByText('1206 B / 500 MB').waitFor();
