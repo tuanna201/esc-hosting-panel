@@ -134,7 +134,6 @@ const server=spawn('python3',['-m','http.server',String(port),'--bind','127.0.0.
   await p.locator('.nav-results').getByText('Website & Tên miền').click();
   await cards.nth(1).waitFor();
   await tool('files');
-  await p.getByRole('button',{name:'Mở thư mục gốc'}).click();
   await p.locator('.file-manager').getByText('assets').first().waitFor();
   await p.locator('section select').filter({has:p.locator('option[value="site-1"]')}).first().selectOption('site-1');
   await p.waitForTimeout(2150);
