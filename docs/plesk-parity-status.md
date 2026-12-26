@@ -18,7 +18,7 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Thanh công cụ: thêm, chuyển đổi sang đại lý, di chuyển đến, đặt trạng thái | Xong | PR 34, 35, 37 |
 | Thông tin liên hệ (tên, email, công ty, điện thoại, địa chỉ, mô tả quản trị) | Xong | PR 44, migration 050 |
 | Đăng nhập là khách hàng, banner, nhật ký | Xong | PR 44/47 (migration 051); MFA tạm thời PR 55 |
-| Gỡ bỏ khách hàng | Thiếu (khóa) | Nút xác nhận còn bị khóa (`customerRemoveSupported=false`); xóa từng thuê bao đã có |
+| Gỡ bỏ khách hàng | Có PR nháp, cờ TẮT | `ESC_PANEL_CUSTOMER_REMOVAL`; từng khách một, gõ lại tên, mã MFA, xóa chậm không sao lưu; `docs/customer-removal.md` |
 | Kích hoạt tài khoản bằng email | Bỏ qua có chủ đích | Anh chọn không làm |
 | Bộ lọc nâng cao ở danh sách khách hàng | Xong (PR nháp) | Trạng thái, nhà cung cấp, có/chưa có thuê bao, khoảng ngày thiết đặt; lọc phía trình duyệt, không đổi API |
 | Tạo khách mà không tạo thuê bao | Thiếu | Ưu tiên thấp |

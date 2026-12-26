@@ -43,6 +43,7 @@ import { expiryWarning, expiryWarningText } from './sslExpiry.js';
 import { planExpiryWarnings, planExpiryText } from './planExpiry.js';
 import PlanExpiryNotices from './PlanExpiryNotices.js';
 import SubUsers from './SubUsers.js';
+import CustomerRemoval from './CustomerRemoval.js';
 import ProtectedDirs from './ProtectedDirs.js';
 import PleskImportPage from './PleskImportPage.js';
 import BackupAdmin from './BackupAdmin.js';
@@ -58,7 +59,7 @@ const messages = {
   en: { subtitle:'Alpha · Local use only', health:'API status', key:'Development key', metrics:'API host resources', load:'Read CPU, RAM, disks and services', memory:'Available / total RAM', disk:'Available / total disk', login:'Experimental sign in', username:'Username', password:'Password', signin:'Sign in', signout:'Sign out', session:'Current session', jobs:'Website jobs', tenant:'Customer', server:'Server', platform:'Platform', name:'Site name', host:'Hostname', port:'Port', check:'Validate input', enqueue:'Queue job', refresh:'Load jobs', warning:'A queued job does not mean a website was created. IIS execution is not enabled.', failure:'Request failed', noJobs:'No jobs yet.',agentMetrics:'Agent resources',loadAgent:'Read agent resources',received:'Received at',expired:'Lease expired — review required' }
 };
 createApp({
- components: { ProtectedDirs, BackupAdmin, ServicePlans, PasswordReset, SiteCards, UsagePanel, FleetPanel, WebsiteFirewallPanel, DashboardPanel, CustomerOnboarding, CustomerWorkspace, AdminDomainList, SubscriptionsPage, ResellersPage, PleskImportPage, SslOverviewPage, SslNotices, PlanExpiryNotices, SubUsers, SslUploadForm, DnsHints, LoginAsBanner, LoginAsDialog, FileManager, TenantPicker, FtpAccountsPage, DatabasesPage, StatsLogsPage, AccountUsage, ToolsHub, ServerManagement, ForgotPassword, ResetByEmail, ForcePasswordChange, TempPasswordDialog, EmailSettings },
+ components: { CustomerRemoval, ProtectedDirs, BackupAdmin, ServicePlans, PasswordReset, SiteCards, UsagePanel, FleetPanel, WebsiteFirewallPanel, DashboardPanel, CustomerOnboarding, CustomerWorkspace, AdminDomainList, SubscriptionsPage, ResellersPage, PleskImportPage, SslOverviewPage, SslNotices, PlanExpiryNotices, SubUsers, SslUploadForm, DnsHints, LoginAsBanner, LoginAsDialog, FileManager, TenantPicker, FtpAccountsPage, DatabasesPage, StatsLogsPage, AccountUsage, ToolsHub, ServerManagement, ForgotPassword, ResetByEmail, ForcePasswordChange, TempPasswordDialog, EmailSettings },
  setup() {
   const deviceTrustDays=ref(0),remember=ref(false),rememberedUntil=ref(null);
   // Session expiry: the server slides an idle window; the app extends it while the user is active, warns shortly
@@ -1516,9 +1517,9 @@ createApp({
   <h3>{{custSelectedRows.length===1?(lang==='vi'?'Bạn có chắc muốn gỡ bỏ khách hàng ':'Remove customer ')+custLabel(custSelectedRows[0])+(lang==='vi'?' không?':'?'):(lang==='vi'?'Bạn có chắc muốn gỡ bỏ '+custSelectedRows.length+' khách hàng đã chọn không?':'Remove the '+custSelectedRows.length+' selected customers?')}}</h3>
   <ul><li v-for="r in custSelectedRows" :key="r.accountId">{{custLabel(r)}}<span v-if="r.subscriptionNames"> — {{r.subscriptionNames}}</span></li></ul>
   <p>⚠ {{lang==='vi'?'Gỡ bỏ khách hàng sẽ xóa các thuê bao, website, cơ sở dữ liệu và tệp của họ và không thể khôi phục, do đó chúng tôi cần bạn xác nhận.':'Removing a customer deletes their subscriptions, websites, databases and files and cannot be undone, so we need your confirmation.'}}</p>
-  <label class="check"><input type="checkbox" v-model="custRemoveConfirm"> {{lang==='vi'?'Tôi xác nhận tôi muốn xóa các khách hàng được chọn.':'I confirm I want to delete the selected customers.'}}</label>
-  <p v-if="!customerRemoveSupported" data-role="remove-note" role="status">{{lang==='vi'?'Chưa thể gỡ bỏ: hệ thống chưa có API xóa khách hàng an toàn (xóa website IIS, CSDL, tệp, sao lưu cần quy trình riêng có sao lưu trước và nhật ký). Hộp thoại này chỉ để xem trước.':'Removal is not available yet: there is no safe delete API (IIS sites, databases, files and backups need a dedicated flow with a backup first and an audit trail). This dialog is a preview only.'}}</p>
-  <div class="actions"><button type="button" data-action="confirm-remove" :disabled="!custCanRemove">{{lang==='vi'?'Có, gỡ bỏ':'Yes, remove'}}</button><button type="button" class="language" autofocus @click="closeCustomerRemove">{{lang==='vi'?'Không':'No'}}</button></div>
+  <p v-if="custSelectedRows.length!==1" data-role="remove-note" role="status">{{lang==='vi'?'Hãy chọn từng khách hàng một để gỡ bỏ.':'Select one customer at a time to remove.'}}</p>
+  <CustomerRemoval v-else :key="custSelectedRows[0].accountId" :token="token" :lang="lang" :account-id="custSelectedRows[0].accountId" :username="custSelectedRows[0].username" :label="custLabel(custSelectedRows[0])" @changed="loadCustomers()"/>
+  <div class="actions"><button type="button" class="language" autofocus @click="closeCustomerRemove">{{lang==='vi'?'Đóng':'Close'}}</button></div>
  </form></div>
  <CustomerOnboarding v-if="customerFormOpen" :token="token" :lang="lang" :initial-domain="customerDomainDraft?.domain" :initial-temporary="customerDomainDraft?.temporary" @created="data=>{tenant=data.tenantId;customerFormOpen=false;customerDomainDraft=null;loadCustomers();adminRequest()}"/>
  <div class="customer-list-toolbar"><label>{{lang==='vi'?'Tìm khách hàng':'Search customers'}}<input v-model.trim="customerSearch" type="search" :placeholder="lang==='vi'?'Tên, tài khoản, domain hoặc gói':'Name, login, domain or plan'"></label></div>

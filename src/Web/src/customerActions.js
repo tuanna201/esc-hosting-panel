@@ -24,9 +24,9 @@ export async function applyCustomerStatus(plan,send) {
   return results;
 }
 
-// Removing a single customer has no API (reseller removal removes a reseller together with its customers, docs/reseller-removal.md).
-// so the customer-scope confirmation stays locked.
-export const customerRemoveSupported=false;
+// Removing one customer: POST /api/v1/admin/customers/{id}/removal (docs/customer-removal.md). The server flag ESC_PANEL_CUSTOMER_REMOVAL decides,
+// the dialog reads it from the preview and stays a read-only preview while it is off.
+export const customerRemoveSupported=true;
 // Move and convert are single admin-only transactions on the server (see MariaDbTenantAdminStore):
 // POST /api/v1/admin/customers/move and /api/v1/admin/customers/convert-to-reseller. Either every
 // selected customer changes or none do. Only the "custom" plan exists.

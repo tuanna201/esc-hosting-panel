@@ -310,9 +310,9 @@ if (accountAuthentication)
     // Catalog-only owner change; OFF unless ESC_PANEL_SUBSCRIPTION_OWNER_CHANGE=1 (see docs/subscription-owner-change.md).
     subscriptionOwners = new MariaDbSubscriptionOwnerStore(db, config["ESC_PANEL_SUBSCRIPTION_OWNER_CHANGE"] == "1");
     subscriptionPurge = subscriptionDataDeletion ? new MariaDbSubscriptionPurgeStore(db) : null;
-    // Reseller removal is OFF unless ESC_PANEL_RESELLER_REMOVAL=1 and needs the subscription removal worker (see docs/reseller-removal.md).
+    // Reseller removal is OFF unless ESC_PANEL_RESELLER_REMOVAL=1 (customer removal: ESC_PANEL_CUSTOMER_REMOVAL=1, docs/customer-removal.md) and needs the subscription removal worker (see docs/reseller-removal.md).
     var subscriptionRemovalWorker = config["ESC_PANEL_SUBSCRIPTION_REMOVAL"] != "0";
-    resellerRemovals = new MariaDbResellerRemovalStore(db, subscriptionRemovals, config["ESC_PANEL_RESELLER_REMOVAL"] == "1" && subscriptionRemovalWorker);
+    resellerRemovals = new MariaDbResellerRemovalStore(db, subscriptionRemovals, config["ESC_PANEL_RESELLER_REMOVAL"] == "1" && subscriptionRemovalWorker, config["ESC_PANEL_CUSTOMER_REMOVAL"] == "1" && subscriptionRemovalWorker);
     if (subscriptionRemovalWorker)
     {
         builder.Services.AddSingleton(subscriptionRemovals);
@@ -3054,6 +3054,63 @@ if (accountAuthentication)
             "cancelled" => Results.Ok(new { outcome = result }),
             "notFound" => Results.NotFound(new { code = "reseller_removal_notFound" }),
             _ => Results.Conflict(new { code = "reseller_removal_" + result })
+        };
+    });
+    // Customer removal (docs/customer-removal.md). Same rules and worker as reseller removal; its own switch ESC_PANEL_CUSTOMER_REMOVAL.
+    app.MapGet("/api/v1/admin/customers/removal-support", async (HttpContext context, IConfiguration cfg, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token); if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        return Results.Ok(new { enabled = resellerRemovals!.CustomerEnabled, mfaRequired = !mfaDisabled, dataDeletion = cfg["ESC_PANEL_SUBSCRIPTION_DATA_DELETION"] == "1" });
+    });
+    app.MapGet("/api/v1/admin/customers/{accountId:guid}/removal", async (Guid accountId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token); if (session is null) return Results.Unauthorized();
+        context.Response.Headers.CacheControl = "no-store";
+        var preview = await resellerRemovals!.PreviewCustomerAsync(session.AccountId, session.SessionId, accountId, token);
+        if (preview is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var (_, status) = await resellerRemovals.StatusAsync(session.AccountId, session.SessionId, accountId, token);
+        return Results.Ok(new { enabled = resellerRemovals.CustomerEnabled, mfaRequired = !mfaDisabled, preview, status });
+    });
+    app.MapPost("/api/v1/admin/customers/{accountId:guid}/removal", async (Guid accountId, ResellerRemovalRequest request, HttpContext context, IConfiguration cfg, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token); if (session is null) return Results.Unauthorized();
+        if (request.Confirm != true || string.IsNullOrEmpty(request.ConfirmUsername)) return Results.BadRequest();
+        if (!resellerRemovals!.CustomerEnabled) return Results.Conflict(new { code = "customer_removal_disabled" });
+        if (session.ImpersonatorId is not null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (!mfaDisabled)
+        {
+            var adminName = await impersonation!.UsernameAsync(session.AccountId, token);
+            if (adminName is null || !await loginLimiter!.TryReserveAsync(adminName, token)) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+            if (!await totp!.ConsumeStepUpAsync(session.AccountId, request.TotpCode, token)) return Results.Json(new { code = "mfa_required" }, statusCode: StatusCodes.Status403Forbidden);
+        }
+        try
+        {
+            var grace = TimeSpan.FromMinutes(Math.Clamp(int.TryParse(cfg["ESC_PANEL_REMOVAL_GRACE_MINUTES"], out var g) ? g : 0, 0, 10080));
+            var result = await resellerRemovals.RequestCustomerAsync(session.AccountId, session.SessionId, accountId, request.ConfirmUsername, grace, token);
+            if (result is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            return result.Outcome switch
+            {
+                "requested" => Results.Ok(result),
+                "notFound" => Results.NotFound(new { code = result.Outcome }),
+                "confirmMismatch" => Results.BadRequest(new { code = result.Outcome }),
+                _ => Results.Conflict(new { code = "customer_removal_" + result.Outcome })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/admin/customers/{accountId:guid}/removal/cancel", async (Guid accountId, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token); if (session is null) return Results.Unauthorized();
+        var result = await resellerRemovals!.CancelAsync(session.AccountId, session.SessionId, accountId, token);
+        return result switch
+        {
+            null => Results.StatusCode(StatusCodes.Status403Forbidden),
+            "cancelled" => Results.Ok(new { outcome = result }),
+            "notFound" => Results.NotFound(new { code = "customer_removal_notFound" }),
+            _ => Results.Conflict(new { code = "customer_removal_" + result })
         };
     });
     app.MapGet("/api/v1/admin/resellers/{accountId:guid}", async (Guid accountId, HttpContext context, CancellationToken token) =>
