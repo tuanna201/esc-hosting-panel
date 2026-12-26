@@ -12,7 +12,7 @@ export default {
  emits: ['back', 'manage', 'access', 'created', 'busy'],
  setup(props, { emit }) {
   const tab = ref('domains'), websites = ref([]), subscriptions = ref([]);
-  const plans = ref([]), servers = ref([]), loading = ref(true), saving = ref(false);
+  const plans = ref([]), servers = ref([]), eligibleCount = ref(0), loading = ref(true), saving = ref(false);
   const loadError = ref(''), saveError = ref(''), notice = ref(''), search = ref('');
   const formOpen = ref(false), temporary = ref(props.initialTemporary), domain = ref(props.initialDomain || '');
   const subscriptionId = ref(''), planId = ref(''), preferredServer = ref(''), queuedRequest = ref(null);
@@ -85,10 +85,10 @@ export default {
     const assigned = await request(path + '/website-servers');
     const fleet = await request('/api/v1/admin/servers/fleet');
     plans.value = availablePlans.filter(plan => plan.enabled);
-    servers.value = fleet.filter(item =>
-     assigned.some(entry => entry.enabled && entry.serverId === item.serverId) &&
-     (item.policy ? item.health?.eligible === true :
-      item.enabled && item.certificateAssigned && Date.now() - Date.parse(item.receivedUtc) <= 120_000));
+    const usable = fleet.filter(item => item.policy ? item.health?.eligible === true :
+      item.enabled && item.certificateAssigned && Date.now() - Date.parse(item.receivedUtc) <= 120_000);
+    eligibleCount.value = usable.length;
+    servers.value = usable.filter(item => assigned.some(entry => entry.enabled && entry.serverId === item.serverId));
     planId.value = plans.value.length === 1 ? plans.value[0].planId : '';
     subscriptionId.value = availableSubscriptions.value.length === 1
      ? availableSubscriptions.value[0].subscriptionId : '';
@@ -108,7 +108,7 @@ export default {
   }
 
   async function createWebsite() {
-   if (saving.value || !isHostname(hostname.value) || !server.value ||
+   if (saving.value || !isHostname(hostname.value) || !eligibleCount.value ||
        (!subscriptionId.value && !planId.value)) return;
    saving.value = true;
    saveError.value = '';
@@ -138,7 +138,7 @@ export default {
     }
     queuedRequest.value ??= {
      key: crypto.randomUUID(),
-     payload: { serverId: server.value.serverId, platform: 'windows',
+     payload: { serverId: server.value?.serverId || 'auto', platform: 'windows',
       name: hostname.value.replaceAll('.', '-').slice(0, 63), hostname: hostname.value,
       port: 80, subscriptionId: subscriptionId.value }
     };
@@ -162,7 +162,7 @@ export default {
    }
   }
   return { tab, websites, subscriptions, plans, servers, loading, saving, loadError, saveError, notice,
-   search, formOpen, temporary, domain, subscriptionId, planId, preferredServer, queuedRequest, pendingSubscription,
+   search, formOpen, temporary, domain, subscriptionId, planId, preferredServer, queuedRequest, pendingSubscription, eligibleCount,
    hostname, filtered, availableSubscriptions, server, date, t, stateLabel, refresh, openForm,
    closeForm, createWebsite, isHostname, manage: () => emit('manage') };
  },
@@ -202,15 +202,15 @@ export default {
       </select></label>
       <details>
        <summary>{{t('Thiết lập không gian web','Web space settings')}}</summary>
-       <label>{{t('Máy chủ IIS','IIS server')}}
+       <label v-if="servers.length>1">{{t('Máy chủ IIS','IIS server')}}
         <select v-model="preferredServer" :disabled="!!queuedRequest||!!subscriptions.find(s=>s.subscriptionId===subscriptionId)?.serverId">
-         <option value="">{{server?.serverId || '—'}}</option>
+         <option value="">{{t('Tự động chọn','Automatic')}}</option>
          <option v-for="item in servers" :key="item.serverId" :value="item.serverId">{{item.serverId}}</option>
         </select>
        </label>
        <p>{{t('Thiết lập FTPS/SFTP ở mục Truy cập tệp sau khi website được tạo.','Set up FTPS/SFTP in File Access after the website is provisioned.')}}</p>
       </details>
-      <p v-if="!saving&&!server" class="notice">{{t('Thuê bao cần máy chủ đủ điều kiện. Hãy kiểm tra phân bổ máy chủ và trạng thái Agent.','Check server assignments and Agent status for this subscription.')}}</p>
+      <p v-if="!saving&&!eligibleCount" class="notice">{{t('Thuê bao cần máy chủ đủ điều kiện. Hãy kiểm tra phân bổ máy chủ và trạng thái Agent.','Check server assignments and Agent status for this subscription.')}}</p>
       <p v-if="saveError" role="alert">{{saveError}}</p>
       <div class="actions">
        <button :disabled="!server||!isHostname(hostname)||(!subscriptionId&&pendingSubscription==='unknown')">{{t('Thêm miền','Add domain')}}</button>

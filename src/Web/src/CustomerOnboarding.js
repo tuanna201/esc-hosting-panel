@@ -118,7 +118,7 @@ export default {
    </div>
    <details class="optional-details">
     <summary>{{t('Tùy chọn máy chủ và website','Server and website options')}}</summary>
-    <label>{{t('Máy chủ','Server')}} *
+    <label v-if="servers.length>1">{{t('Máy chủ','Server')}} *
      <select v-model="serverId" required :disabled="busy||!!completed.server"><option v-for="s in servers" :key="s.serverId" :value="s.serverId">{{s.serverId}}</option></select>
     </label>
     <label>{{t('Tên website','Website name')}}<input v-model.trim="siteName" maxlength="63" :placeholder="domain.replaceAll('.','-').slice(0,63)" :disabled="busy||!!completed.websiteKey"></label>

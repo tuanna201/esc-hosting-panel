@@ -338,6 +338,7 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  await PlanExpiryIntegration.RunAsync(connectionString, conn);
  await SubUserIntegration.RunAsync(connectionString, conn);
  await AddonIntegration.RunAsync(connectionString, conn);
+ await SoleServerIntegration.RunAsync(conn);
  await ResellerRemovalIntegration.RunAsync(connectionString, conn);
 }
 return 0;

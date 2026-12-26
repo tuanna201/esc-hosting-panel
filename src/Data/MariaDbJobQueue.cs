@@ -46,6 +46,8 @@ public sealed class MariaDbJobQueue(string connectionString)
     private async Task<QueueSiteResult> EnqueueCoreAsync(QueueSiteRequest request, Guid? authenticatedAccountId, CancellationToken cancellationToken, Guid? websiteSession = null, bool trustedExternalWebsite = false)
     {
         ArgumentNullException.ThrowIfNull(request);
+        // No server given: let the panel place the website (sole server, or least loaded assigned one).
+        if (string.IsNullOrWhiteSpace(request.ServerId) && (websiteSession.HasValue || trustedExternalWebsite)) request = request with { ServerId = "auto" };
         if (!ValidId(request.TenantId, 128) || !ValidId(request.ActorId, 128) || !ValidId(request.ServerId, 128) || request.Platform != "windows" || !ValidId(request.IdempotencyKey, 128) || request.IdempotencyKey.Length < 8 || request.Site is null || SiteValidator.Validate(request.Site).Count != 0)
             throw new ArgumentException("Invalid provisioning request.", nameof(request));
         var autoSelect=request.ServerId=="auto" && (websiteSession.HasValue || trustedExternalWebsite);
@@ -94,7 +96,10 @@ WHERE j.tenant_id=@tenant AND j.idempotency_key=@key FOR UPDATE";
                 if (!await MariaDbResellerLimits.AllowsAsync(connection, transaction, request.TenantId, ResellerResource.Websites, authenticatedAccountId, cancellationToken)) throw new ResellerPlanQuotaExceededException();
                 if(autoSelect)
                 {
+                    var sole=await MariaDbServerPlacement.SoleServerAsync(connection,transaction,request.TenantId,cancellationToken);
                     var selected=await MariaDbServerPlacement.SelectAsync(connection,transaction,request.TenantId,quota.SubscriptionId,cancellationToken);
+                    // A single-server panel may have no placement policy row; the sole server is still usable.
+                    selected??=sole;
                     if(selected is null)throw new ServerNotAssignedException();
                     request=request with {ServerId=selected};
                     await EnsureServerAssignedAsync(connection,transaction,request,cancellationToken);
