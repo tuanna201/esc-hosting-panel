@@ -44,6 +44,7 @@ import { planExpiryWarnings, planExpiryText } from './planExpiry.js';
 import PlanExpiryNotices from './PlanExpiryNotices.js';
 import SubUsers from './SubUsers.js';
 import CustomerRemoval from './CustomerRemoval.js';
+import CustomerNotice from './CustomerNotice.js';
 import ProtectedDirs from './ProtectedDirs.js';
 import PleskImportPage from './PleskImportPage.js';
 import BackupAdmin from './BackupAdmin.js';
@@ -59,7 +60,7 @@ const messages = {
   en: { subtitle:'Alpha · Local use only', health:'API status', key:'Development key', metrics:'API host resources', load:'Read CPU, RAM, disks and services', memory:'Available / total RAM', disk:'Available / total disk', login:'Experimental sign in', username:'Username', password:'Password', signin:'Sign in', signout:'Sign out', session:'Current session', jobs:'Website jobs', tenant:'Customer', server:'Server', platform:'Platform', name:'Site name', host:'Hostname', port:'Port', check:'Validate input', enqueue:'Queue job', refresh:'Load jobs', warning:'A queued job does not mean a website was created. IIS execution is not enabled.', failure:'Request failed', noJobs:'No jobs yet.',agentMetrics:'Agent resources',loadAgent:'Read agent resources',received:'Received at',expired:'Lease expired — review required' }
 };
 createApp({
- components: { CustomerRemoval, ProtectedDirs, BackupAdmin, ServicePlans, PasswordReset, SiteCards, UsagePanel, FleetPanel, WebsiteFirewallPanel, DashboardPanel, CustomerOnboarding, CustomerWorkspace, AdminDomainList, SubscriptionsPage, ResellersPage, PleskImportPage, SslOverviewPage, SslNotices, PlanExpiryNotices, SubUsers, SslUploadForm, DnsHints, LoginAsBanner, LoginAsDialog, FileManager, TenantPicker, FtpAccountsPage, DatabasesPage, StatsLogsPage, AccountUsage, ToolsHub, ServerManagement, ForgotPassword, ResetByEmail, ForcePasswordChange, TempPasswordDialog, EmailSettings },
+ components: { CustomerNotice, CustomerRemoval, ProtectedDirs, BackupAdmin, ServicePlans, PasswordReset, SiteCards, UsagePanel, FleetPanel, WebsiteFirewallPanel, DashboardPanel, CustomerOnboarding, CustomerWorkspace, AdminDomainList, SubscriptionsPage, ResellersPage, PleskImportPage, SslOverviewPage, SslNotices, PlanExpiryNotices, SubUsers, SslUploadForm, DnsHints, LoginAsBanner, LoginAsDialog, FileManager, TenantPicker, FtpAccountsPage, DatabasesPage, StatsLogsPage, AccountUsage, ToolsHub, ServerManagement, ForgotPassword, ResetByEmail, ForcePasswordChange, TempPasswordDialog, EmailSettings },
  setup() {
   const deviceTrustDays=ref(0),remember=ref(false),rememberedUntil=ref(null);
   // Session expiry: the server slides an idle window; the app extends it while the user is active, warns shortly
@@ -1489,7 +1490,7 @@ createApp({
   <span class="status-menu" style="position:relative;display:inline-block"><button type="button" class="language" data-action="set-status" aria-haspopup="menu" :aria-expanded="custStatusMenu" :disabled="!custSel.length||custStatusBusy" :title="custSel.length?'':(lang==='vi'?'Chọn ít nhất một khách hàng':'Select at least one customer')" @click="custStatusMenu=!custStatusMenu">{{lang==='vi'?'Trạng Thái Thay Đổi':'Change status'}}<span aria-hidden="true"> ▾</span></button>
    <ul v-if="custStatusMenu" role="menu" class="status-menu-list" style="position:absolute;z-index:5;margin:0;padding:4px 0;list-style:none;background:#fff;border:1px solid #ccc"><li role="none"><button type="button" role="menuitem" class="language" data-status="active" @click="chooseCustomerStatus('active')">{{lang==='vi'?'Hoạt động':'Active'}}</button></li><li role="none"><button type="button" role="menuitem" class="language" data-status="suspended" @click="chooseCustomerStatus('suspended')">{{lang==='vi'?'Đã đình chỉ':'Suspended'}}</button></li></ul></span>
   <button type="button" class="language" data-action="remove" :disabled="!custSel.length||custStatusBusy" :title="custSel.length?'':(lang==='vi'?'Chọn ít nhất một khách hàng':'Select at least one customer')" @click="openCustomerRemove">{{lang==='vi'?'Gỡ bỏ':'Remove'}}</button>
-  <button type="button" class="language" :disabled="customerBusy" @click="loadCustomers">↻ {{lang==='vi'?'Làm mới':'Refresh'}}</button></div>
+  <CustomerNotice v-if="principal?.role==='Admin'" :token="token" :lang="lang" :selected="custSel"/> <button type="button" class="language" :disabled="customerBusy" @click="loadCustomers">↻ {{lang==='vi'?'Làm mới':'Refresh'}}</button></div>
  <div v-if="custMoveOpen" class="plesk-drawer-backdrop" data-dialog="customer-move" @click.self="closeCustomerMove"><form class="plesk-drawer onboarding-step" role="alertdialog" @submit.prevent>
   <h3>{{lang==='vi'?'Chuyển các khách hàng sang một chủ sở hữu khác':'Move customers to another owner'}}</h3>
   <label>{{lang==='vi'?'Lựa chọn một chủ sở hữu':'Select an owner'}}<select v-model="custMoveOwner"><option value="admin">{{lang==='vi'?'Quản trị viên':'Administrator'}}</option><option v-for="o in custMoveOwners" :key="o.accountId" :value="o.accountId">{{o.username}}</option></select></label>

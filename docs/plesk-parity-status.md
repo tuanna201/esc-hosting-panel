@@ -99,7 +99,8 @@ Cách đọc: **Xong** = có trong nhánh nền, không bị khóa. **Một ph�
 | Công cụ & Cài đặt dạng nhóm | Xong | `ToolsHub` |
 | Nhập từ Plesk (bước 1, chỉ đọc) | Xong | PR 48, cờ TẮT |
 | Khởi động lại hoặc tắt máy chủ, trang cập nhật panel | Bỏ qua có chủ đích | Nguy hiểm, làm sau |
-| Thông báo hàng loạt cho khách, chứng chỉ SSL cho chính panel | Thiếu | Ưu tiên thấp |
+| Thông báo hàng loạt cho khách | Có PR nháp, cờ TẮT | `ESC_PANEL_BULK_NOTICE`; gửi email văn bản thuần tới khách đã chọn hoặc tất cả, gõ lại số người nhận, MFA; `docs/customer-notices.md` |
+| Chứng chỉ SSL cho chính panel | Thiếu | Ưu tiên thấp |
 
 ## Đã làm trong đợt này
 

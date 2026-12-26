@@ -69,6 +69,7 @@ SecretBox? settingsBox = null;
 IMailSender mailSender = new SmtpMailSender();
 MariaDbTenantAdminStore? tenantAdmin = null;
 MariaDbContactProfileStore? contactProfiles = null;
+MariaDbNoticeStore? notices = null;
 MariaDbWindowsServerStore? windowsServers = null;
 MariaDbAlertStore? alerts = null;
 MariaDbLoginLimiter? loginLimiter = null;
@@ -268,6 +269,7 @@ if (accountAuthentication)
     addons = new MariaDbAddonStore(db);
     tenantAdmin = new MariaDbTenantAdminStore(db);
     contactProfiles = new MariaDbContactProfileStore(db);
+    notices = new MariaDbNoticeStore(db);
     alerts = new MariaDbAlertStore(db);
     if(config["ESC_PANEL_ALERT_CENTER"]=="1")
     {
@@ -3245,6 +3247,62 @@ if (accountAuthentication)
             return Results.Json(new { code = "send_failed", error = ex.GetType().Name }, statusCode: StatusCodes.Status502BadGateway);
         }
     }).RequireRateLimiting("local-login");
+    // Customer announcements by e-mail (docs/customer-notices.md). OFF unless ESC_PANEL_BULK_NOTICE=1. Admin only, typed count, fresh authenticator code while MFA is on.
+    app.MapGet("/api/v1/admin/notices/support", async (HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token); if (session is null) return Results.Unauthorized();
+        if (!await accountAdmin!.IsAdminAsync(session.AccountId, session.SessionId, token)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        var (effective, _) = await EffectiveMailAsync(token);
+        return Results.Ok(new { enabled = config["ESC_PANEL_BULK_NOTICE"] == "1", mfaRequired = !mfaDisabled, mailConfigured = effective is not null, max = NoticeEmail.MaxRecipients });
+    });
+    app.MapPost("/api/v1/admin/notices/preview", async (NoticeAudienceRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token); if (session is null) return Results.Unauthorized();
+        if (!await accountAdmin!.IsAdminAsync(session.AccountId, session.SessionId, token)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (config["ESC_PANEL_BULK_NOTICE"] != "1") return Results.Conflict(new { code = "notice_disabled" });
+        var audience = await notices!.AudienceAsync(request.All == true, ParseIds(request.AccountIds), token);
+        return Results.Ok(new { recipients = audience.Recipients.Count, withoutEmail = audience.WithoutEmail, tooMany = audience.TooMany, max = NoticeEmail.MaxRecipients });
+    });
+    app.MapPost("/api/v1/admin/notices/send", async (NoticeSendRequest request, HttpContext context, CancellationToken token) =>
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var session = await ActiveSession(context, token); if (session is null) return Results.Unauthorized();
+        if (!await accountAdmin!.IsAdminAsync(session.AccountId, session.SessionId, token)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (config["ESC_PANEL_BULK_NOTICE"] != "1") return Results.Conflict(new { code = "notice_disabled" });
+        if (session.ImpersonatorId is not null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (NoticeEmail.Validate(request.Subject, request.Body) is { } bad) return Results.Json(new { code = "invalid_" + bad }, statusCode: StatusCodes.Status400BadRequest);
+        if (!mfaDisabled)
+        {
+            var adminName = await impersonation!.UsernameAsync(session.AccountId, token);
+            if (adminName is null || !await loginLimiter!.TryReserveAsync(adminName, token)) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+            if (!await totp!.ConsumeStepUpAsync(session.AccountId, request.TotpCode, token)) return Results.Json(new { code = "mfa_required" }, statusCode: StatusCodes.Status403Forbidden);
+        }
+        var (effective, _) = await EffectiveMailAsync(token);
+        if (effective is null) return Results.Json(new { code = "not_configured" }, statusCode: StatusCodes.Status409Conflict);
+        var audience = await notices!.AudienceAsync(request.All == true, ParseIds(request.AccountIds), token);
+        if (audience.TooMany) return Results.Json(new { code = "too_many", max = NoticeEmail.MaxRecipients }, statusCode: StatusCodes.Status409Conflict);
+        if (audience.Recipients.Count == 0) return Results.Json(new { code = "no_recipients" }, statusCode: StatusCodes.Status409Conflict);
+        // The administrator confirms the exact number they were shown; a changed audience is refused.
+        if (request.ExpectedCount != audience.Recipients.Count) return Results.Json(new { code = "count_changed", recipients = audience.Recipients.Count }, statusCode: StatusCodes.Status409Conflict);
+        var message = NoticeEmail.Build(request.Subject!, request.Body!);
+        int sent = 0, failed = 0;
+        using var overall = CancellationTokenSource.CreateLinkedTokenSource(token); overall.CancelAfter(TimeSpan.FromMinutes(10));
+        foreach (var recipient in audience.Recipients)
+        {
+            try
+            {
+                using var one = CancellationTokenSource.CreateLinkedTokenSource(overall.Token); one.CancelAfter(TimeSpan.FromSeconds(30));
+                await mailSender.SendAsync(effective, recipient.Email, message.Subject, message.Text, message.Html, one.Token);
+                sent++;
+            }
+            catch (Exception ex) when (ex is System.Net.Mail.SmtpException or IOException or OperationCanceledException or ArgumentException or System.Net.Sockets.SocketException) { failed++; }
+        }
+        // One audit row per send; neither addresses nor the text are stored.
+        await LogDecision(session.AccountId.ToString("D"), "notice.bulk.sent." + sent + "of" + (sent + failed), sent > 0 ? "success" : "failure", token);
+        return Results.Ok(new { sent, failed });
+    }).RequireRateLimiting("local-login");
     // Administrator sends the "set your password" mail to an enabled account that has a contact e-mail (invite after
     // a Plesk import, or help for a locked-out customer). The link is never shown to the administrator.
     app.MapPost("/api/v1/admin/accounts/{accountId:guid}/reset-email", async (Guid accountId, HttpContext context, CancellationToken token) =>
@@ -3887,6 +3945,7 @@ bool SameOrigin(HttpContext context) =>
 CookieOptions DeviceCookieOptions(TimeSpan? maxAge) =>
     new() { Path = "/", Secure = true, HttpOnly = true, SameSite = SameSiteMode.Strict, MaxAge = maxAge };
 // Environment override, then the admin-edited row, then the alert SMTP variables (reuse of the existing sender setup).
+static List<Guid> ParseIds(string[]? ids) => (ids ?? []).Take(NoticeEmail.MaxRecipients + 1).Select(i => Guid.TryParse(i, out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToList();
 async Task<(MailSettings? Settings, string Source)> EffectiveMailAsync(CancellationToken token)
 {
     var host = config["ESC_PANEL_SMTP_HOST"];
@@ -4072,6 +4131,8 @@ public sealed record ResellerPlanBody(string? PlanCode, string? DisplayName, boo
 public record SubscriptionOwnerRequest(string? TenantId, bool? Confirm);
 public record PleskImportRequest(string? Host,int? Port,bool? Https,string? ApiKey,bool? Confirm);
 public record PleskRollbackRequest(bool? Confirm);
+public record NoticeAudienceRequest(bool? All,string[]? AccountIds);
+public record NoticeSendRequest(bool? All,string[]? AccountIds,string? Subject,string? Body,int? ExpectedCount,string? TotpCode);
 public record ResellerRemovalRequest(bool? Confirm,string? ConfirmUsername,string? TotpCode);
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
