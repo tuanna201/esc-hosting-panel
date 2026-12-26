@@ -37,6 +37,14 @@ public sealed class MariaDbSslUploadStore(string connectionString, SslUploadProt
         if (!string.Equals(host, expectedHostname, StringComparison.OrdinalIgnoreCase)) return (AccountStateResult.Conflict, null);
         await ExpireAsync(conn, tx, token);
 
+        await using (var ensure = conn.CreateCommand())
+        {
+            // Sites created after migration 017 have no policy row yet; that means "off".
+            ensure.Transaction = tx;
+            ensure.CommandText = "INSERT IGNORE INTO website_ssl_policies (site_id,mode,provider,renew_before_days,updated_utc) VALUES (@site,'off','acme-http01',30,UTC_TIMESTAMP(6))";
+            ensure.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await ensure.ExecuteNonQueryAsync(token);
+        }
         await using (var policy = conn.CreateCommand())
         {
             policy.Transaction = tx;
