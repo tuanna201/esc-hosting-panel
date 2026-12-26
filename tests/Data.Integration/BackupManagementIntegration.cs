@@ -225,6 +225,91 @@ INSERT INTO hosting_subscriptions(subscription_id,tenant_id,plan_id,display_name
             Check(await Scalar(conn, "SELECT COUNT(*) FROM website_backup_schedules WHERE inherited=1") == "0" && await Scalar(conn, "SELECT COUNT(*) FROM website_backup_schedules WHERE site_id IN(@a,@b)", ("@a", D(own)), ("@b", D(inherit))) == "2", "disabling the default removed customer schedules");
             Check(await Scalar(conn, "SELECT COUNT(*) FROM audit_events WHERE action_name='backup.global-schedule.update' AND actor_id=@a", ("@a", D(admin))) == "3", "global schedule changes not audited");
             Console.WriteLine("PASS global schedule: inherit/override/opt-out, stagger, plan clamp, audit");
+
+            // ---------- Plesk-style Backup Manager (migration 067) ----------
+            await Exec(conn, "UPDATE hosting_backup_operations SET state='expired' WHERE state IN('queued','leased','needsAttention')");
+            var pm = await AddSite(conn, null, tenant, "pmx");
+            var pmOther = await AddSite(conn, null, other, "pmo");
+            var full = await AddBackup(conn, pm, "full", true, "ready", "scheduled");
+            var filesOnly = await AddBackup(conn, pm, "files", false);
+            var foreignBackup = await AddBackup(conn, pmOther, "files", false);
+
+            // One list for the tenant, tenant-isolated, with component flags.
+            var tenantList = await backups.ListTenantAsync(cust, custSession, tenant, null, 100);
+            Check(tenantList is not null && tenantList.Any(r => r.BackupId == full && r.HasFiles && r.HasDatabases && r.Origin == "scheduled" && r.Hostname.EndsWith(".bk.test")), "tenant list misses a backup or its components");
+            Check(tenantList!.Any(r => r.BackupId == filesOnly && r.HasFiles && !r.HasDatabases), "files-only backup shows a database");
+            Check(!tenantList!.Any(r => r.BackupId == foreignBackup), "tenant list leaked another tenant's backup");
+            Check(await backups.ListTenantAsync(foreign, foreignSession, tenant, null, 100) is null, "foreign customer listed another tenant's backups");
+            Check((await backups.ListTenantAsync(cust, custSession, tenant, pm, 100))!.All(r => r.SiteId == pm), "site filter ignored");
+            Check((await backups.ListTenantAsync(cust, custSession, tenant, pmOther, 100))!.Count == 0, "site of another tenant listed through own tenant id");
+            Check((await backups.ListTenantAsync(admin, adminSession, tenant, null, 100)) is { Count: > 0 }, "admin cannot list a tenant");
+            Check((await backups.ListTenantAsync(cust, custSession, tenant, null, 1))!.Count == 1, "limit ignored");
+            Console.WriteLine("PASS tenant-wide backup list: isolation, component flags, filter, limit");
+
+            // Partial restore: only the chosen component reaches the Agent, and the snapshot covers only that component.
+            var partial = await backups.RequestRestoreWithSafetyAsync(cust, custSession, tenant, pm, full, default, "databases");
+            Check(partial.Result == AccountStateResult.Success && partial.SafetyBackupId is not null, "databases-only restore refused");
+            Check(await Scalar(conn, "SELECT scope_kind FROM hosting_backup_sets WHERE backup_id=@b", ("@b", D(partial.SafetyBackupId!.Value))) == "databases", "snapshot must cover only the restored component");
+            Check(await Scalar(conn, "SELECT restore_components FROM hosting_backup_operations WHERE operation_id=@o", ("@o", D(partial.OperationId))) == "databases", "component not stored on the restore");
+            var snapLease = await backups.TryClaimAuthenticatedAsync(agent) ?? throw new Exception("FAIL backup management: partial snapshot not claimable");
+            var snapResults = snapLease.Items.Select(i => new BackupItemResult(i.ItemId, i.Kind, i.DatabaseId, i.Engine, 1, new string('D', 64), "s/" + snapLease.BackupId.ToString("N") + "/" + i.ItemId.ToString("N"), "succeeded", null)).ToList();
+            Check(await backups.CompleteAuthenticatedAsync(agent, snapLease.OperationId, snapLease.LeaseToken, snapResults, 2, new string('E', 64), true, null), "partial snapshot completion rejected");
+            var partialLease = await backups.TryClaimRestoreAuthenticatedAsync(agent) ?? throw new Exception("FAIL backup management: partial restore not claimable");
+            Check(partialLease.BackupId == full && partialLease.Items.Count > 0 && partialLease.Items.All(i => i.Kind == "database"), "databases-only restore leased files");
+            Check(await backups.CompleteRestoreAuthenticatedAsync(agent, partialLease.OperationId, partialLease.LeaseToken, true, null), "partial restore completion rejected");
+
+            var filesRestore = await backups.RequestRestoreWithSafetyAsync(cust, custSession, tenant, pm, full, default, "files");
+            Check(filesRestore.Result == AccountStateResult.Success, "files-only restore refused");
+            await Exec(conn, "UPDATE hosting_backup_operations SET state='expired' WHERE state IN('queued','leased')");
+            Check((await backups.RequestRestoreWithSafetyAsync(cust, custSession, tenant, pm, filesOnly, default, "databases")).Result == AccountStateResult.Conflict, "databases restore of a files-only backup accepted");
+            Check((await backups.RequestRestoreAsync(cust, custSession, tenant, pm, filesOnly, default, "databases")).Result == AccountStateResult.Conflict, "plain databases restore of a files-only backup accepted");
+            Check((await backups.RequestRestoreWithSafetyAsync(foreign, foreignSession, tenant, pm, full, default, "files")).Result == AccountStateResult.Forbidden, "foreign customer queued a partial restore");
+            var rejected = false; try { await backups.RequestRestoreAsync(cust, custSession, tenant, pm, full, default, "mail"); } catch (ArgumentException) { rejected = true; }
+            Check(rejected, "unknown restore component accepted");
+            var plainPartial = await backups.RequestRestoreAsync(cust, custSession, tenant, pm, full, default, "files");
+            Check(plainPartial.Result == AccountStateResult.Success, "plain files-only restore refused");
+            var plainLease = await backups.TryClaimRestoreAuthenticatedAsync(agent) ?? throw new Exception("FAIL backup management: plain partial restore not claimable");
+            Check(plainLease.Items.Count > 0 && plainLease.Items.All(i => i.Kind == "files"), "files-only restore leased databases");
+            Check(await backups.CompleteRestoreAuthenticatedAsync(agent, plainLease.OperationId, plainLease.LeaseToken, true, null), "plain partial restore completion rejected");
+            Console.WriteLine("PASS partial restore: only the chosen component is leased and snapshotted; wrong component, foreign tenant and unknown value refused");
+
+            // Keep-count: the newest N scheduled backups stay; manual and busy ones are never expired.
+            var kc = await AddSite(conn, null, tenant, "kcp");
+            var keepIds = new List<Guid>();
+            for (var n = 0; n < 4; n++)
+            {
+                var id = await AddBackup(conn, kc, "files", false, "ready", "scheduled");
+                await Exec(conn, "UPDATE hosting_backup_sets SET created_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL @m MINUTE) WHERE backup_id=@b", ("@m", 40 - n * 10), ("@b", D(id)));
+                keepIds.Add(id);
+            }
+            var manualKeep = await AddBackup(conn, kc, "files", false, "ready", "manual");
+            await Exec(conn, "UPDATE hosting_backup_sets SET created_utc=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 90 MINUTE) WHERE backup_id=@b", ("@b", D(manualKeep)));
+            await Exec(conn, "INSERT INTO hosting_backup_operations(operation_id,backup_id,site_id,actor_id,operation_kind,state,created_utc) VALUES(@o,@b,@s,'bk-test','export','queued',UTC_TIMESTAMP(6))", ("@o", D(Guid.NewGuid())), ("@b", D(keepIds[0])), ("@s", D(kc)));
+            await using (var keepTx = await conn.BeginTransactionAsync())
+            {
+                await MariaDbBackupAutomationStore.ExpireOldScheduledAsync(conn, keepTx, kc, 2, default);
+                await keepTx.CommitAsync();
+            }
+            // keepIds[3] is newest. keep=2 means the new backup being queued plus one existing: keepIds[3] stays; keepIds[1],[2] expire; keepIds[0] is busy and stays.
+            string Expired(Guid id) => "SELECT retention_until_utc<=UTC_TIMESTAMP(6) FROM hosting_backup_sets WHERE backup_id='" + D(id) + "'";
+            Check(await Scalar(conn, Expired(keepIds[3])) == "0", "newest scheduled backup expired");
+            Check(await Scalar(conn, Expired(keepIds[2])) == "1" && await Scalar(conn, Expired(keepIds[1])) == "1", "surplus scheduled backups not expired");
+            Check(await Scalar(conn, Expired(keepIds[0])) == "0", "busy scheduled backup expired");
+            Check(await Scalar(conn, Expired(manualKeep)) == "0", "manual backup expired by keep-count");
+            Check(await Scalar(conn, "SELECT COUNT(*) FROM audit_events WHERE action_name='backup.keep-count.expired' AND target_id=@b", ("@b", D(keepIds[1]))) == "1", "keep-count expiry not audited");
+            await Exec(conn, "UPDATE hosting_backup_operations SET state='expired' WHERE backup_id=@b", ("@b", D(keepIds[0])));
+
+            // Keep-count is stored with the schedule, validated, and survives a read.
+            Check(await automation.SetScheduleAsync(cust, custSession, tenant, kc, "full", "daily", null, "03:00", 7, true, default, 5) == AccountStateResult.Success, "schedule with keep-count refused");
+            Check((await automation.GetScheduleAsync(cust, custSession, tenant, kc))!.KeepCount == 5, "keep-count not stored");
+            Check(await automation.SetScheduleAsync(cust, custSession, tenant, kc, "full", "daily", null, "03:00", 7, true) == AccountStateResult.Success && (await automation.GetScheduleAsync(cust, custSession, tenant, kc))!.KeepCount is null, "keep-count not cleared by a plain save");
+            foreach (var bad in new[] { 0, 61, -3 })
+            {
+                var threw = false; try { await automation.SetScheduleAsync(cust, custSession, tenant, kc, "full", "daily", null, "03:00", 7, true, default, bad); } catch (ArgumentException) { threw = true; }
+                Check(threw, "invalid keep-count " + bad + " accepted");
+            }
+            Check(await automation.SetScheduleAsync(foreign, foreignSession, tenant, kc, "full", "daily", null, "03:00", 7, true, default, 3) == AccountStateResult.Forbidden, "foreign customer set a schedule");
+            Console.WriteLine("PASS keep-count: newest N kept, manual and busy never touched, validated, audited, tenant-isolated");
         }
         finally
         {

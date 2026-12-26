@@ -152,6 +152,32 @@ VALUES(@site,@actor,@scope,@cadence,@day,@time,@retention,1,1,@next,NULL,UTC_TIM
         }
     }
 
+    // "Keep the newest N scheduled backups" (Plesk's "max stored backups"). The backup queued just now counts as one of the N.
+    // Older scheduled backups are expired exactly like a user delete (retention date = now; the Agent cleanup removes the files),
+    // and never while an operation, a restore waiting for it, or a migration still uses it. Manual and safety backups are never touched.
+    internal static async Task ExpireOldScheduledAsync(MySqlConnection conn, MySqlTransaction tx, Guid siteId, int keep, CancellationToken token)
+    {
+        var surplus = new List<Guid>();
+        await using (var list = conn.CreateCommand())
+        {
+            list.Transaction = tx;
+            list.CommandText = @"SELECT b.backup_id FROM hosting_backup_sets b WHERE b.site_id=@site AND b.origin='scheduled' AND b.state='ready' AND b.retention_until_utc>UTC_TIMESTAMP(6) AND b.artifact_backup_id IS NULL
+AND NOT EXISTS(SELECT 1 FROM hosting_backup_operations o WHERE (o.backup_id=b.backup_id OR o.requires_backup_id=b.backup_id) AND o.state IN('queued','leased','needsAttention'))
+AND NOT EXISTS(SELECT 1 FROM hosting_migrations m WHERE m.source_backup_id=b.backup_id AND m.state NOT IN ('rolledBack','cancelled'))
+ORDER BY b.created_utc DESC,b.backup_id DESC LIMIT 200 OFFSET @offset";
+            list.Parameters.AddWithValue("@site", siteId.ToString("D")); list.Parameters.AddWithValue("@offset", Math.Max(0, keep - 1));
+            await using var r = await list.ExecuteReaderAsync(token);
+            while (await r.ReadAsync(token)) surplus.Add(Guid.Parse(r.GetString(0)));
+        }
+        foreach (var id in surplus)
+        {
+            await using var expire = conn.CreateCommand(); expire.Transaction = tx;
+            expire.CommandText = "UPDATE hosting_backup_sets SET retention_until_utc=UTC_TIMESTAMP(6) WHERE backup_id=@backup AND origin='scheduled' AND state='ready'";
+            expire.Parameters.AddWithValue("@backup", id.ToString("D")); await expire.ExecuteNonQueryAsync(token);
+            await AuditAsync(conn, tx, Guid.Empty, "backup.keep-count.expired", id.ToString("D"), Guid.NewGuid(), token);
+        }
+    }
+
     // Offset 0..59 minutes, never crossing midnight (so a weekly day of week stays valid).
     internal static TimeOnly StaggeredTime(Guid siteId, TimeOnly time)
     {
