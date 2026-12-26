@@ -1,0 +1,17 @@
+/* Plesk-style scheduled tasks page. Scoped so it does not depend on other UI branches. */
+.scheduled-tasks .plesk-toolbar { display:flex; flex-wrap:wrap; gap:8px; margin:14px 0; }
+.scheduled-tasks .plesk-toolbar button { min-height:38px; border-radius:2px; box-shadow:0 2px 0 #d3d9e0; }
+.scheduled-tasks .linklike { min-height:0; padding:0 4px; border:0; background:transparent; color:#1565c0; font:inherit; box-shadow:none; cursor:pointer; text-align:left; }
+.scheduled-tasks .customer-table th.chk, .scheduled-tasks .customer-table td.chk { width:34px; }
+.scheduled-tasks .customer-table input[type=checkbox] { width:18px; min-height:0; margin:0; }
+.scheduled-tasks .customer-table table { min-width:860px; }
+.scheduled-tasks .muted { color:var(--muted); font-size:13px; }
+.scheduled-tasks .plesk-state { display:inline-grid; place-items:center; width:18px; height:18px; margin-right:6px; border-radius:50%; color:#fff; font-size:11px; }
+.scheduled-tasks .plesk-state.on { background:#3cae4c; } .scheduled-tasks .plesk-state.off { background:#d9822b; }
+.scheduled-tasks .task-result { display:inline-block; padding:1px 8px; border-radius:10px; font-size:13px; background:#eef1f4; color:#394350; }
+.scheduled-tasks .task-result.success { background:#e5f4ea; color:#216841; } .scheduled-tasks .task-result.failed { background:#fae8eb; color:#982c38; } .scheduled-tasks .task-result.running { background:#e6f0fb; color:#1c4f8a; }
+.scheduled-tasks .task-form { margin:12px 0; padding:12px 16px; border:1px solid var(--border); }
+.scheduled-tasks fieldset { margin:10px 0; border:1px solid var(--border); }
+.scheduled-tasks label.inline { display:flex; align-items:center; gap:8px; }
+.scheduled-tasks label.inline input { width:auto; min-height:0; }
+.scheduled-tasks .task-log { margin-top:16px; }

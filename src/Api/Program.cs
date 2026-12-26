@@ -36,6 +36,8 @@ var productionAgentMtls = config["ESC_PANEL_PRODUCTION_AGENT_MTLS"] == "1";
 var productionAgentExecution = config["ESC_PANEL_PRODUCTION_AGENT_EXECUTION"] == "1";
 // Backup management slice (delete, pre-restore safety snapshot, subscription backup, admin overview, global schedule). OFF unless =1; see docs/backup-management.md.
 var backupManage = config["ESC_PANEL_BACKUP_MANAGE"] == "1";
+// Scheduled-task manager (default off): weekly/monthly schedules, "Run now", Agent run reports and failure e-mails.
+var taskManager = config["ESC_PANEL_TASK_MANAGER"] == "1";
 var signInHost = config["ESC_PANEL_SIGNIN_HTTPS_HOST"];
 var productionSignIn = !string.IsNullOrEmpty(signInHost);
 var productionAdmin = config["ESC_PANEL_PRODUCTION_ADMIN"] == "1";
@@ -400,6 +402,7 @@ if (remoteAgentLab)
 MariaDbAgentStore? agents = null;
 MariaDbJobLeases? leases = null;
 MariaDbWebsiteOperationLeases? websiteOperationLeases = null;
+MariaDbScheduledTaskReports? taskReports = null;
 MariaDbFileOperationLeases? fileOperationLeases = null;
 MariaDbDatabaseOperationLeases? databaseOperationLeases = null;
 if (agentMtls)
@@ -449,6 +452,7 @@ if (agentMtls)
     agents = new MariaDbAgentStore(db);
     leases = new MariaDbJobLeases(db);
     websiteOperationLeases = new MariaDbWebsiteOperationLeases(db);
+    taskReports = new MariaDbScheduledTaskReports(db);
     fileOperationLeases = new MariaDbFileOperationLeases(db);
     databaseOperationLeases = new MariaDbDatabaseOperationLeases(db);
     builder.WebHost.ConfigureKestrel(options => {
@@ -1734,7 +1738,7 @@ if (accountAuthentication)
         if (session is null) return Results.Unauthorized();
         try
         {
-            var result = await siteServices!.AddScheduledTaskAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Name, request.ActionKind, request.ActionValue, request.ScheduleKind, request.ScheduleValue, request.Enabled, token);
+            var result = await siteServices!.AddScheduledTaskAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Name, request.ActionKind, request.ActionValue, request.ScheduleKind, request.ScheduleValue, request.Enabled, token, request.NotifyOnFailure, request.NotifyEmail, taskManager);
             return result.Result switch
             {
                 AccountStateResult.Success => (IResult)Results.Json(new { taskId = result.TaskId }, statusCode: StatusCodes.Status201Created),
@@ -1744,6 +1748,96 @@ if (accountAuthentication)
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/scheduled-tasks/features", async (HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        return session is null ? Results.Unauthorized() : Results.Ok(new { manage = taskManager });
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks/state", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        return Results.Ok(new { syncState = await siteServices!.ScheduledTaskSyncStateAsync(session.AccountId, session.SessionId, tenantId, siteId, token) });
+    });
+    app.MapPut("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks/{taskId:guid}", async (string tenantId, Guid siteId, Guid taskId, ScheduledTaskRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return await siteServices!.UpdateScheduledTaskAsync(session.AccountId, session.SessionId, tenantId, siteId, taskId, request.Name, request.ActionKind, request.ActionValue,
+                request.ScheduleKind, request.ScheduleValue, request.Enabled, request.NotifyOnFailure, request.NotifyEmail, taskManager, token) switch
+            {
+                AccountStateResult.Success => Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapDelete("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks/{taskId:guid}", async (string tenantId, Guid siteId, Guid taskId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return await siteServices!.DeleteScheduledTaskAsync(session.AccountId, session.SessionId, tenantId, siteId, taskId, token) switch
+            {
+                AccountStateResult.Success => Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks/{taskId:guid}/run", async (string tenantId, Guid siteId, Guid taskId, HttpContext context, CancellationToken token) =>
+    {
+        if (!taskManager) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return await siteServices!.RequestTaskAgentWorkAsync(session.AccountId, session.SessionId, tenantId, siteId, taskId, token) switch
+            {
+                AccountStateResult.Success => Results.Accepted(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks/refresh", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        if (!taskManager) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            return await siteServices!.RequestTaskAgentWorkAsync(session.AccountId, session.SessionId, tenantId, siteId, null, token) switch
+            {
+                AccountStateResult.Success => Results.Accepted(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict()
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks/{taskId:guid}/runs", async (string tenantId, Guid siteId, Guid taskId, HttpContext context, CancellationToken token) =>
+    {
+        if (!taskManager) return Results.NotFound();
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        try
+        {
+            var runs = await siteServices!.ListScheduledTaskRunsAsync(session.AccountId, session.SessionId, tenantId, siteId, taskId, token);
+            return runs is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(runs);
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
     });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/ssl", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
@@ -3874,6 +3968,28 @@ if (agentMtls)
         var lease = await websiteOperationLeases!.TryClaimAuthenticatedAsync(identity, token);
         return lease is null ? Results.NoContent() : Results.Ok(lease);
     });
+    app.MapPost("/agent/v1/website-operations/{operationId:guid}/task-runs", async (Guid operationId, AgentTaskReport request, HttpContext context, CancellationToken token) =>
+    {
+        if (!taskManager) return Results.NotFound();
+        var identity = await FindAgent(context, token);
+        if (identity is null) return Results.Unauthorized();
+        var states = (request.Tasks ?? []).Select(t => new AgentTaskState(t.TaskId, t.LastRunUtc, t.ExitCode, t.Running)).ToList();
+        var notices = await taskReports!.RecordAsync(identity, operationId, request.LeaseToken, states, token);
+        if (notices is null) return Results.Conflict();
+        foreach (var notice in notices)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                var (effective, _) = await EffectiveMailAsync(cts.Token);
+                if (effective is null) { app.Logger.LogWarning("Scheduled task failed but no mail settings are configured."); break; }
+                var mail = ScheduledTaskRules.FailureMail(notice.TaskName, notice.Hostname, notice.ExitCode, notice.RunUtc);
+                await mailSender.SendAsync(effective, notice.Email, mail.Subject, mail.Text, mail.Html, cts.Token);
+            }
+            catch (Exception ex) { app.Logger.LogWarning("Scheduled task failure mail failed ({Type}).", ex.GetType().Name); }
+        }
+        return Results.Ok(new { recorded = states.Count });
+    });
     app.MapPost("/agent/v1/website-operations/{operationId:guid}/complete", async (Guid operationId, AgentCompletion request, HttpContext context, CancellationToken token) =>
     {
         var identity = await FindAgent(context, token);
@@ -4270,7 +4386,9 @@ public record TransferAccessRequest(string? Protocol, string? LoginName, string?
 public record ProtectedDirRequest(string? Path, string? Realm);
 public record ProtectedDirUserRequest(string? LoginName, string? Password);
 public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);
-public record ScheduledTaskRequest(string? Name, string? ActionKind, string? ActionValue, string? ScheduleKind, string? ScheduleValue, bool Enabled);
+public record ScheduledTaskRequest(string? Name, string? ActionKind, string? ActionValue, string? ScheduleKind, string? ScheduleValue, bool Enabled, bool NotifyOnFailure = false, string? NotifyEmail = null);
+public record AgentTaskReportItem(Guid TaskId, DateTime? LastRunUtc, int? ExitCode, bool Running);
+public record AgentTaskReport(Guid LeaseToken, List<AgentTaskReportItem>? Tasks);
 public record AutomaticSslRequest(bool Enabled);
 public record WebsiteHostingSettingsRequest(string? DocumentRoot, string? RuntimeKind, string? RuntimeVersion, int CpuLimitPercent, int PrivateMemoryMb);
 public record WebsiteOperationRequest(string? Kind);
