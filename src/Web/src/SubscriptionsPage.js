@@ -1,6 +1,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { explain, stateLabel } from './feedback.js';
 import UsagePanel from './UsagePanel.js';
+import SubUsers from './SubUsers.js';
+import ToolTiles from './ToolTiles.js';
 
 const statuses = {
  active:['Hoạt động','Active'], suspended:['Tạm ngưng','Suspended'],
@@ -22,7 +24,7 @@ export const outcomeLabel = {
 };
 
 export default {
- components:{UsagePanel},
+ components:{UsagePanel,SubUsers,ToolTiles},
  props:{token:String,lang:String,principal:Object,tenant:String},
  emits:['tenant','manage','open-site'],
  setup(props,{emit}) {
@@ -133,7 +135,7 @@ export default {
    ['backup','Sao lưu','Backup'],['scheduled','Tác vụ định kỳ','Scheduled tasks'],
    ['redirects','Chuyển hướng','Redirects'],['protected','Thư mục có mật khẩu','Protected folders'],['github','GitHub','GitHub']
   ];
-  const pendingTabs = [['mail','Thư','Mail'],['users','Người dùng','Users'],['accounts','Tài khoản','Accounts'],
+  const pendingTabs = [['mail','Thư','Mail'],['accounts','Tài khoản','Accounts'],
    ['wordpress','WordPress','WordPress'],['seo','SEO','SEO']];
   const allSelected = computed(() => rows.value.length>0 && rows.value.every(r => selected.value.includes(r.subscriptionId)));
   const selectedRows = computed(() => rows.value.filter(r => selected.value.includes(r.subscriptionId)));
@@ -550,6 +552,7 @@ template:`<section class="customer-page subscriptions-page">
    <div class="plesk-tabs" role="tablist">
     <button type="button" role="tab" :aria-selected="tab==='websites'" :class="{chosen:tab==='websites'}" @click="tab='websites'">{{t('Website & Miền','Websites & Domains')}}</button>
     <button v-for="x in siteTools.filter(i=>['files','databases'].includes(i[0]))" :key="x[0]" type="button" role="tab" :aria-selected="tab===x[0]" :class="{chosen:tab===x[0]}" @click="tab=x[0]">{{t(x[1],x[2])}}</button>
+    <button type="button" role="tab" data-tab="users" :aria-selected="tab==='users'" :class="{chosen:tab==='users'}" @click="tab='users'">{{t('Người dùng','Users')}}</button>
     <button type="button" role="tab" :aria-selected="tab==='stats'" :class="{chosen:tab==='stats'}" @click="tab='stats'">{{t('Thống kê','Statistics')}}</button>
     <button v-for="x in pendingTabs" :key="x[0]" type="button" role="tab" disabled :title="t('Chưa hỗ trợ','Not supported yet')">{{t(x[1],x[2])}}</button>
    </div>
@@ -557,14 +560,13 @@ template:`<section class="customer-page subscriptions-page">
     <div class="plesk-main">
      <p v-if="sitesError" role="alert">{{sitesError}}</p>
      <template v-if="tab==='stats'"><UsagePanel :key="detail.subscriptionId" :tenant="detail.tenantId||tenant" :token="token" :subscriptions="[detail]" :lang="lang" detailed/></template>
+     <template v-else-if="tab==='users'"><SubUsers :key="'users'+detail.subscriptionId" :token="token" :tenant="detail.tenantId||tenant" :lang="lang"/></template>
      <template v-else>
       <p v-if="sitesBusy">{{t('Đang tải…','Loading…')}}</p>
       <p v-else-if="!sites.length">{{t('Thuê bao này chưa có website.','This subscription has no websites yet.')}}</p>
       <article v-for="w in sites" :key="w.siteId" class="domain-card">
        <h3>{{w.hostname}}</h3><small>{{w.siteName}} · {{w.serverId}} · {{stateLabel(w.leaseExpired?'expired':w.jobState,lang)}}</small>
-       <div class="domain-tools">
-        <button v-for="x in siteTools.filter(i=>tab==='websites'||i[0]===tab)" :key="x[0]" type="button" class="language" @click="$emit('open-site',detail,x[0],w.siteId)">{{t(x[1],x[2])}}</button>
-       </div>
+       <ToolTiles :tools="siteTools.filter(i=>tab==='websites'||i[0]===tab)" :lang="lang" @pick="id=>$emit('open-site',detail,id,w.siteId)"/>
       </article>
      </template>
     </div>
