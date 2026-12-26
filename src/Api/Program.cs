@@ -968,9 +968,10 @@ if (accountAuthentication)
     {
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
+        if (request.KeepCount is not null && !backupManage) return Results.NotFound();
         try
         {
-            return ServerStateResponse(await backupAutomation!.SetScheduleAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Scope, request.Cadence, request.DayOfWeek, request.TimeUtc, request.RetentionDays, request.Enabled, token));
+            return ServerStateResponse(await backupAutomation!.SetScheduleAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Scope, request.Cadence, request.DayOfWeek, request.TimeUtc, request.RetentionDays, request.Enabled, token, request.KeepCount));
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
@@ -1063,11 +1064,15 @@ if (accountAuthentication)
         var session = await ActiveSession(context, token);
         if (session is null) return Results.Unauthorized();
         if (!request.Confirm) return Results.BadRequest(new { code = "restore_confirmation_required" });
+        // Partial restore (only files or only databases) is part of the backup-management switch; "all" is the old behaviour.
+        var components = request.Components is null or "" or "all" ? null : request.Components;
+        if (components is not null && (components is not ("files" or "databases"))) return Results.BadRequest(new { code = "restore_components_invalid" });
+        if (components is not null && !backupManage) return Results.NotFound();
         try
         {
             if (backupManage && request.SafetySnapshot)
             {
-                var safe = await backups!.RequestRestoreWithSafetyAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+                var safe = await backups!.RequestRestoreWithSafetyAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token, components);
                 return safe.Result switch
                 {
                     AccountStateResult.Success => (IResult)Results.Json(new { operationId = safe.OperationId, safetyBackupId = safe.SafetyBackupId }, statusCode: StatusCodes.Status202Accepted),
@@ -1076,7 +1081,7 @@ if (accountAuthentication)
                     _ => Results.Conflict()
                 };
             }
-            var result = await backups!.RequestRestoreAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token);
+            var result = await backups!.RequestRestoreAsync(session.AccountId, session.SessionId, tenantId, siteId, backupId, token, components);
             return result.Result switch
             {
                 AccountStateResult.Success => (IResult)Results.Json(new { operationId = result.OperationId }, statusCode: StatusCodes.Status202Accepted),
@@ -1086,6 +1091,14 @@ if (accountAuthentication)
             };
         }
         catch (ArgumentException) { return Results.BadRequest(); }
+    });
+    // Plesk-style single list of every backup of a tenant (optionally one website). Read-only; same tenant check as the other backup calls.
+    app.MapGet("/api/v1/tenants/{tenantId}/backups", async (string tenantId, Guid? siteId, int? limit, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        var rows = await backups!.ListTenantAsync(session.AccountId, session.SessionId, tenantId, siteId, limit ?? 100, token);
+        return rows is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(rows);
     });
     app.MapGet("/api/v1/backup/features", async (HttpContext context, CancellationToken token) =>
     {
@@ -4241,8 +4254,8 @@ public record ResellerRemovalRequest(bool? Confirm,string? ConfirmUsername,strin
 public record SubscriptionRemoveRequest(List<Guid>? SubscriptionIds,bool? Confirm);
 public record SubscriptionPlanChangeRequest(Guid PlanId,List<Guid>? SubscriptionIds,bool DryRun=false);
 public record BackupStorageRequest(string? Provider, string? Endpoint, string? Region, string? Bucket, string? Prefix, bool Enabled);
-public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled);
-public record BackupRestoreRequest(bool Confirm, bool SafetySnapshot = true);
+public record BackupScheduleRequest(string? Scope, string? Cadence, int? DayOfWeek, string? TimeUtc, int RetentionDays, bool Enabled, int? KeepCount = null);
+public record BackupRestoreRequest(bool Confirm, bool SafetySnapshot = true, string? Components = null);
 public record BackupDeleteRequest(bool Confirm);
 public record BackupCreateRequest(string? Scope, int RetentionDays);
 public record DatabaseCreateRequest(string? Engine, int QuotaMb);

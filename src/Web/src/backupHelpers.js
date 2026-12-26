@@ -62,3 +62,71 @@ export function scheduleError(form) {
 export function scheduleBody(form) {
   return { scope: form.scope, cadence: form.cadence, dayOfWeek: form.cadence === 'weekly' ? Number(form.dayOfWeek) : null, timeUtc: form.timeUtc, retentionDays: Number(form.retentionDays), enabled: !!form.enabled };
 }
+
+// ---- Plesk-style Backup Manager (BackupManager.js) -------------------------------------------------------------
+// Status shown in the single list. The server still decides what is allowed; this only labels and hides buttons.
+export const STATUS_LABELS = {
+  ready: ['Hoàn tất', 'Ready'],
+  queued: ['Đang chờ', 'Queued'],
+  running: ['Đang chạy', 'Running'],
+  busy: ['Đang có tác vụ', 'Operation in progress'],
+  needsAttention: ['Cần xử lý', 'Needs attention'],
+  failed: ['Lỗi', 'Failed'],
+  expiring: ['Chờ xóa', 'Pending removal'],
+  deleting: ['Đang xóa', 'Deleting']
+};
+export function rowStatus(row, now = Date.now()) {
+  if (!row) return 'failed';
+  if (row.state === 'ready') {
+    if (Date.parse(row.retentionUntilUtc) <= now) return 'expiring';
+    return row.busy ? 'busy' : 'ready';
+  }
+  return STATUS_LABELS[row.state] ? row.state : 'failed';
+}
+export function statusLabel(status, lang) { const e = STATUS_LABELS[status] || STATUS_LABELS.failed; return e[lang === 'vi' ? 0 : 1]; }
+// Rows that are still moving: the list refreshes itself while any of these exist.
+export function hasActiveWork(rows) { return (rows || []).some(r => r.busy || r.state === 'queued' || r.state === 'running' || r.state === 'deleting'); }
+
+export function filterRows(rows, { siteId = '', origin = '', status = '' } = {}, now = Date.now()) {
+  return (rows || []).filter(r => (!siteId || r.siteId === siteId) && (!origin || r.origin === origin) && (!status || rowStatus(r, now) === status));
+}
+
+// Restore choices. "Everything" works with the existing engine; choosing only files or only databases needs the
+// backup-management switch and that component to exist in the backup. Mail and IIS configuration are not part of
+// ESC backups, so they are never offered (the dialog says so).
+export function restoreOptions(row, manage) {
+  const options = [{ value: 'all', enabled: !!row && (row.hasFiles || row.hasDatabases) }];
+  options.push({ value: 'files', enabled: !!manage && !!row?.hasFiles && !!row?.hasDatabases });
+  options.push({ value: 'databases', enabled: !!manage && !!row?.hasFiles && !!row?.hasDatabases });
+  return options;
+}
+export function restoreBody(choice, manage) {
+  const body = { confirm: true, safetySnapshot: !!manage };
+  if (choice === 'files' || choice === 'databases') body.components = choice;
+  return body;
+}
+// The destructive dialogs need both a ticked box and the website name typed back.
+export function typedConfirmOk(typed, hostname, ticked) {
+  return !!ticked && !!hostname && String(typed || '').trim().toLowerCase() === String(hostname).trim().toLowerCase();
+}
+export function keepCountError(value) {
+  if (value === '' || value === null || value === undefined) return '';
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 60 ? '' : 'keep';
+}
+export function siteScheduleBody(form, manage) {
+  const body = scheduleBody(form);
+  if (manage && form.keepCount !== '' && form.keepCount !== null && form.keepCount !== undefined) body.keepCount = Number(form.keepCount);
+  return body;
+}
+export function backupNowBody(form) {
+  const days = Number(form.retentionDays);
+  return { scope: form.scope, retentionDays: days };
+}
+export function backupNowError(form) {
+  if (!['full', 'files', 'databases'].includes(form.scope)) return 'scope';
+  const days = Number(form.retentionDays);
+  if (!Number.isInteger(days) || days < 1 || days > 90) return 'retention';
+  if (form.target === 'subscription' ? !form.subscriptionId : !form.siteId) return 'target';
+  return '';
+}
