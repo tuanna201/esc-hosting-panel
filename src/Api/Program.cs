@@ -493,6 +493,7 @@ if (adminIpAllowlist is not null)
     });
 }
 // ACME environment the panel asks Agents to use. Default staging; production also needs ESC_AGENT_ACME_PRODUCTION=1 on the Agent.
+var acmeIssuanceOn = AcmeDirectory.IssuanceEnabled(config["ESC_PANEL_LAB_ACME_STAGING"], productionAgentExecution, config["ESC_PANEL_ACME_ISSUANCE"]);
 string acmeDirectory;
 try { acmeDirectory = AcmeDirectory.Parse(config["ESC_PANEL_ACME_DIRECTORY"]); }
 catch (ArgumentException) { throw new InvalidOperationException("ESC_PANEL_ACME_DIRECTORY must be 'staging' or 'production'."); }
@@ -3345,7 +3346,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/ssl-orders/claim", async (HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY") return Results.NotFound();
+        if (!acmeIssuanceOn) return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         var lease = await automaticSsl!.TryClaimAuthenticatedAsync(identity, token);
@@ -3373,7 +3374,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/complete", async (Guid orderId, AgentSslComplete request, HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY" && sslUploads is null) return Results.NotFound();
+        if (!acmeIssuanceOn && sslUploads is null) return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         if (request.LeaseToken == Guid.Empty || string.IsNullOrWhiteSpace(request.CertificateSha256) || request.NotAfterUtc.Kind != DateTimeKind.Utc)
@@ -3383,7 +3384,7 @@ if (agentMtls)
     });
     app.MapPost("/agent/v1/ssl-orders/{orderId:guid}/fail", async (Guid orderId, AgentSslFailure request, HttpContext context, CancellationToken token) =>
     {
-        if (config["ESC_PANEL_LAB_ACME_STAGING"] != "DISPOSABLE_VM_ONLY" && sslUploads is null) return Results.NotFound();
+        if (!acmeIssuanceOn && sslUploads is null) return Results.NotFound();
         var identity = await FindAgent(context, token);
         if (identity is null) return Results.Unauthorized();
         return await automaticSsl!.FailAuthenticatedAsync(identity, orderId, request.LeaseToken, request.ErrorCode ?? "acme-failed", token)

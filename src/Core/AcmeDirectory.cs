@@ -22,6 +22,12 @@ public static class AcmeDirectory
 
     public static bool AgentAllowsProduction(string? agentFlag) => agentFlag == "1";
 
+    // The ACME issuance code path is gated. Labs use the DISPOSABLE_VM_ONLY acknowledgement. A production service refuses every
+    // *_LAB_* variable at startup, so it has its own explicit switch (ESC_AGENT_ACME_ISSUANCE=1 on the Agent, ESC_PANEL_ACME_ISSUANCE=1
+    // on the panel) that only counts on a production service.
+    public static bool IssuanceEnabled(string? labValue, bool productionService, string? productionSwitch) =>
+        labValue == "DISPOSABLE_VM_ONLY" || (productionService && productionSwitch == "1");
+
     // Production account keys are separate from staging ones; a distinct file name makes an accidental reuse of the staging key fail early.
     public static bool ProductionKeyFileName(string? path) =>
         !string.IsNullOrWhiteSpace(path) && path.EndsWith(".production.dpapi", StringComparison.OrdinalIgnoreCase);

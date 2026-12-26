@@ -8,7 +8,7 @@ internal static class IisHttp01ChallengeAction
 {
     internal static async Task PlaceAndVerifyAsync(Guid siteId, string privateRoot, string documentRoot, string hostname, string challengeToken, string keyAuthorization, CancellationToken token)
     {
-        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") != "DISPOSABLE_VM_ONLY")
+        if (!AcmeGate.Enabled)
             throw new InvalidOperationException("ACME staging gate is disabled.");
         if (siteId == Guid.Empty || SiteValidator.Validate(new SiteRequest("acme", hostname, 80)).Count != 0 ||
             !ValidToken(challengeToken) || !ValidKeyAuthorization(keyAuthorization))

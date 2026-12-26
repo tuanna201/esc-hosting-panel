@@ -11,7 +11,7 @@ internal static class IisSslBindingAction
     internal static (string Sha256, DateTime NotAfterUtc) Install(Guid siteId, string hostname, byte[] pfx, string pfxPassword, bool uploaded = false)
     {
         if (uploaded ? Environment.GetEnvironmentVariable("ESC_AGENT_SSL_UPLOAD") != "1"
-                     : Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") != "DISPOSABLE_VM_ONLY")
+                     : !AcmeGate.Enabled)
             throw new InvalidOperationException(uploaded ? "Certificate upload gate is disabled." : "ACME staging gate is disabled.");
         if (siteId == Guid.Empty || string.IsNullOrWhiteSpace(hostname) || pfx is not { Length: > 0 and <= 131072 })
             throw new ArgumentException("Invalid certificate installation request.");

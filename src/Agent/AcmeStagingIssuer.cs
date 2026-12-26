@@ -10,7 +10,7 @@ internal static class AcmeStagingIssuer
 
     internal static async Task<IssuedCertificate> IssueAsync(Guid siteId, string hostname, string privateRoot, string documentRoot, string accountEmail, string protectedAccountKeyFile, Uri? directory, CancellationToken token)
     {
-        if (Environment.GetEnvironmentVariable("ESC_AGENT_LAB_ACME_STAGING") != "DISPOSABLE_VM_ONLY")
+        if (!AcmeGate.Enabled)
             throw new InvalidOperationException("ACME staging gate is disabled.");
         if (siteId == Guid.Empty || string.IsNullOrWhiteSpace(hostname) || !Path.IsPathFullyQualified(privateRoot))
             throw new ArgumentException("Invalid ACME staging request.");
