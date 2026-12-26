@@ -74,8 +74,6 @@ internal static class MfaSwitchSmoke
         Check(counter.HasValue, "MFA code was not verified after the switch was removed");
         Check(!await totp.CreateLoginSessionAsync(admin, tokens.IssueSession(admin, TimeSpan.FromMinutes(10)), null, requireMfa: true), "code requirement not restored");
 
-        // The switch also keeps log in as customer off (it needs a code).
-        Check(!MfaPolicy.FromConfiguration(k => k == MfaPolicy.Setting ? "1" : null).Apply(LoginAsPolicy.Default).Enabled, "login-as stayed enabled with MFA off");
         Console.WriteLine("PASS MFA switch: password-only sign-in, secrets untouched, restored when removed");
     }
 }

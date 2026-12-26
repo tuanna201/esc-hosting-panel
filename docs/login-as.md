@@ -9,7 +9,7 @@ nhưng có rào chắn an toàn. Tính năng bật mặc định; `ESC_PANEL_LOG
   `impersonator_account_id` (quản trị viên) và `impersonator_session_id` (phiên của quản trị viên). Vì phiên thuộc tài khoản đích,
   mọi truy vấn dùng đúng tenant và quyền của họ: **cách ly tenant không đổi**, không có đường "admin bypass" nào.
 - **Chỉ Admin bắt đầu được**, chỉ với tài khoản **Customer hoặc Reseller đang bật**. Không thể đăng nhập là Admin khác hay chính mình.
-- **Xác nhận lại MFA (step-up) mỗi lần bắt đầu.** Cần mã TOTP 6 số mới của chính quản trị viên (không nhận mã khôi phục). Mã bị
+- **Xác nhận lại (step-up) mỗi lần bắt đầu.** Khi công tắc ẩn MFA (`ESC_PANEL_MFA_DISABLED=1`) đang bật, bước này là nhập lại **mật khẩu của chính quản trị viên** (không cần MFA, không cần quản trị viên đã đăng ký MFA); mọi quy tắc còn lại giữ nguyên. Khi MFA bật: Cần mã TOTP 6 số mới của chính quản trị viên (không nhận mã khôi phục). Mã bị
   tiêu hủy theo cùng quy tắc `last_counter` như đăng nhập nên không dùng lại được, kể cả mã vừa dùng để đăng nhập (đợi mã kế tiếp, tối đa 30 giây).
   Quản trị viên chưa bật MFA thì không bắt đầu được. Đoán mã dùng chung hạn mức thử của đăng nhập và giới hạn 20 yêu cầu/phút.
 - **Ngắn và cố định.** 30 phút, token và dòng phiên cùng hết hạn; `session/extend` bị chặn và `ExtendAsync` bỏ qua dòng này.

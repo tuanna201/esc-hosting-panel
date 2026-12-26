@@ -46,6 +46,14 @@ test('requestLoginAs posts the target and the fresh code with the administrator 
   assert.deepEqual(calls[0], { url: START_URL, method: 'POST', auth: 'Bearer admin-token', body: { targetAccountId: 'c1', totpCode: '123456' } });
 });
 
+test('requestLoginAs sends the administrator password instead of a code while MFA is hidden', async () => {
+  let sent;
+  const fetchImpl = async (url, init) => { sent = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({}) }; };
+  await requestLoginAs({ token: 'admin-token', accountId: 'c1', password: 'pw', fetchImpl });
+  assert.deepEqual(sent, { targetAccountId: 'c1', adminPassword: 'pw' });
+  assert.match(startErrorMessage(403, 'password_required', 'vi'), /Mật khẩu/);
+});
+
 test('only an administrator can open the dialog, and not while already impersonating', async () => {
   const h = harness({ '/api/v1/auth/me': { status: 200, body: meOf } });
   h.state.principal.value = { id: 'c', role: 'Customer', tenants: [] };

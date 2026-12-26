@@ -94,7 +94,7 @@ MariaDbImpersonationStore? impersonation = null;
 var mfaPolicy = MfaPolicy.FromConfiguration(name => builder.Configuration[name]);
 var mfaDisabled = mfaPolicy.Disabled;
 // Log in as customer needs a fresh authenticator code, so it stays off while MFA is switched off.
-var loginAsPolicy = mfaPolicy.Apply(LoginAsPolicy.FromConfiguration(name => builder.Configuration[name]));
+var loginAsPolicy = LoginAsPolicy.FromConfiguration(name => builder.Configuration[name]);
 TotpSecretProtector? totpProtector = null;
 TransferSecretProtector? transferProtector = null;
 MariaDbTransferSecretStore? transferSecrets = null;
@@ -813,10 +813,14 @@ if (accountAuthentication)
             await LogDecision(adminId, "loginas.start", "denied", token, targetText);
             return Results.StatusCode(StatusCodes.Status429TooManyRequests);
         }
-        if (!await totp!.ConsumeStepUpAsync(session.AccountId, request.TotpCode, token))
+        // With MFA hidden (ESC_PANEL_MFA_DISABLED=1) the step-up is the administrator's own password instead of a fresh code.
+        var confirmed = mfaDisabled
+            ? await accounts!.VerifyPasswordAsync(session.AccountId, request.AdminPassword, token)
+            : await totp!.ConsumeStepUpAsync(session.AccountId, request.TotpCode, token);
+        if (!confirmed)
         {
             await LogDecision(adminId, "loginas.start", "denied", token, targetText);
-            return Results.Json(new { code = "mfa_required" }, statusCode: StatusCodes.Status403Forbidden);
+            return Results.Json(new { code = mfaDisabled ? "password_required" : "mfa_required" }, statusCode: StatusCodes.Status403Forbidden);
         }
         var issued = tokens!.IssueSession(targetId, loginAsPolicy.Lifetime, impersonatorId: session.AccountId);
         var grant = await impersonation.StartAsync(session.AccountId, session.SessionId, targetId, issued, token);
@@ -3988,7 +3992,7 @@ public record MailTestRequest(string? To);
 public record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
 public record TemporaryPasswordRequest(string? TotpCode, string? AdminPassword, bool? EnableAccount);
 public record PasswordResetRequest(string? Username, string? RecoveryCode, string? TotpCode, string? NewPassword);
-public record LoginAsRequest(Guid? TargetAccountId, string? TotpCode = null);
+public record LoginAsRequest(Guid? TargetAccountId, string? TotpCode = null, string? AdminPassword = null);
 public record LoginRequest(string? Username, string? Password, string? TotpCode = null, string? RecoveryCode = null, bool RememberBrowser = false);
 public record MfaEnrollmentRequest(string? Username, string? Password, string? TotpCode = null);
 public record AgentGithubDeployCompletion(Guid LeaseToken,bool Success,string? CommitSha,string? ErrorCode);
