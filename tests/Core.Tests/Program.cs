@@ -19,6 +19,7 @@ BackupDiskPolicyTests.Run();
 AcmeDirectoryTests.Run();
 SslHealthTests.Run();
 SubUserPolicyTests.Run();
+DnsHintsTests.Run();
 CertificateUploadTests.Run();
 FtpAccountPolicyTests.Run();
 if(!AgentRemoteAccess.Allowed("POST","/agent/v1/telemetry",false)||AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",false)||!AgentRemoteAccess.Allowed("POST","/agent/v1/jobs/claim",true))throw new Exception("Remote execution gate failed.");
