@@ -226,6 +226,11 @@ sealed class Worker(ILogger<Worker> logger) : BackgroundService
                         var database = await client.RunDatabaseOperationOnceAsync(token);
                         logger.LogInformation("Lab database provisioning result: {Result}", database);
                     }
+                    if (executeDatabases && Environment.GetEnvironmentVariable("ESC_AGENT_DATABASE_USERS") == "1")
+                    {
+                        var databaseUser = await client.RunDatabaseUserOperationOnceAsync(token);
+                        logger.LogInformation("Database user operation result: {Result}", databaseUser);
+                    }
                     if (executeBackup)
                     {
                         var backup = await client.RunBackupOperationOnceAsync(privateRoot!, token);

@@ -38,7 +38,7 @@ internal static class DatabaseProvisioningAction
         return new(true,password,null);
     }
 
-    private static string CreatePassword()
+    internal static string CreatePassword()
     {
         const string chars="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_";
         var bytes=RandomNumberGenerator.GetBytes(48);
