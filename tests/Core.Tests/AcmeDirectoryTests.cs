@@ -16,6 +16,9 @@ internal static class AcmeDirectoryTests
         Check(AcmeDirectory.RateLimitReason("production", 4, 0) == "acme-rate-limit-guard-weekly", "weekly guard");
         Check(AcmeDirectory.RateLimitReason("production", 3, 4) == "acme-rate-limit-guard-hourly", "hourly guard");
         Check(AcmeDirectory.RateLimitReason("production", 3, 3) is null, "below guard");
+        Check(AcmeDirectory.IssuanceEnabled("DISPOSABLE_VM_ONLY", false, null) && !AcmeDirectory.IssuanceEnabled(null, false, null), "lab gate");
+        Check(AcmeDirectory.IssuanceEnabled(null, true, "1") && !AcmeDirectory.IssuanceEnabled(null, true, "true") && !AcmeDirectory.IssuanceEnabled(null, true, null), "production switch is exact");
+        Check(!AcmeDirectory.IssuanceEnabled(null, false, "1"), "production switch ignored outside a production service");
         Console.WriteLine("PASS ACME directory switch");
     }
 }
