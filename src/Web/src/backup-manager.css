@@ -1,0 +1,8 @@
+.backup-manager .tabs { display:flex; gap:4px; border-bottom:1px solid var(--border); margin:12px 0; }
+.backup-manager .tabs button { border:0; border-bottom:3px solid transparent; background:transparent; color:inherit; padding:8px 14px; cursor:pointer; }
+.backup-manager .tabs button.active { border-bottom-color:var(--esc-blue); font-weight:600; }
+.backup-manager .dialog { margin:16px 0; padding:16px; border:1px solid var(--border); border-top:4px solid var(--esc-blue); border-radius:12px; background:var(--panel, transparent); max-width:720px; }
+.backup-manager .dialog h3 { margin-top:0; }
+.backup-manager fieldset { border:1px solid var(--border); border-radius:8px; margin:8px 0; }
+.backup-manager fieldset label { display:block; }
+.backup-manager tr[data-status="expiring"] td, .backup-manager tr[data-status="failed"] td { color:var(--muted); }

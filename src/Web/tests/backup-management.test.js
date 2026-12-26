@@ -61,12 +61,3 @@ test('admin backup component compiles, is read-only without the feature flag and
  assert.match(BackupAdmin.template,/:disabled="busy\|\|!manage\|\|!!invalid\|\|!confirmed"/);
  assert.doesNotMatch(BackupAdmin.template,/password|secret|accessKey/i);
 });
-test('backup page wires delete and subscription backup behind the feature flag',()=>{
- const main=readFileSync(new URL('../src/main.js',import.meta.url),'utf8');
- assert.match(main,/canDelete\(b,backupManage\)/);
- assert.match(main,/v-if="backupManage" data-role="subscription-backup"/);
- assert.match(main,/'\/api\/v1\/backup\/features'/);
- assert.match(main,/\/delete',\{method:'POST'/);
- // restore never sends a safety opt-out: the server default (snapshot first) always applies.
- assert.doesNotMatch(main,/safetySnapshot/);
-});

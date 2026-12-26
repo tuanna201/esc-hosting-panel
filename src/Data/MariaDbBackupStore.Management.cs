@@ -3,6 +3,7 @@ using MySqlConnector;
 namespace Esc.Panel.Data;
 
 public sealed record BackupSubscriptionOutcome(Guid SiteId, string Hostname, string Status, Guid? BackupId, Guid? OperationId);
+public sealed record TenantBackupRow(Guid BackupId, Guid SiteId, string Hostname, string Scope, string Origin, string State, DateTime CreatedUtc, DateTime RetentionUntilUtc, ulong? TotalSizeBytes, string StorageProvider, bool HasFiles, bool HasDatabases, bool Busy, string? LastErrorCode);
 public sealed record BackupRestoreOutcome(AccountStateResult Result, Guid OperationId, Guid? SafetyBackupId);
 
 // Backup management slice (migration 057). Everything here is reached only when the API has
@@ -43,9 +44,9 @@ AND NOT EXISTS(SELECT 1 FROM hosting_migrations m WHERE m.source_backup_id=b.bac
     // Restore behind a pre-restore safety snapshot of the live site. The restore operation is queued with
     // requires_backup_id, which the claim query honours: the Agent cannot claim the restore until the
     // snapshot is 'ready'. If the snapshot fails the restore is cancelled and the live site is untouched.
-    public async Task<BackupRestoreOutcome> RequestRestoreWithSafetyAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, Guid backupId, CancellationToken token = default)
+    public async Task<BackupRestoreOutcome> RequestRestoreWithSafetyAsync(Guid accountId, Guid sessionId, string tenantId, Guid siteId, Guid backupId, CancellationToken token = default, string? components = null)
     {
-        if (backupId == Guid.Empty) throw new ArgumentException("Invalid restore request.");
+        if (backupId == Guid.Empty || !ValidComponents(components)) throw new ArgumentException("Invalid restore request.");
         await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token); await using var tx = await conn.BeginTransactionAsync(token);
         var auth = await AuthorizeSiteAsync(conn, tx, accountId, sessionId, tenantId, siteId, token);
         if (auth.Result != AccountStateResult.Success) return new(auth.Result, Guid.Empty, null);
@@ -71,6 +72,9 @@ WHERE backup_id=@backup AND site_id=@site AND state='ready' AND retention_until_
             }
         }
         if (!hasFiles && !hasDatabases) return new(AccountStateResult.Conflict, Guid.Empty, null);
+        // Partial restore: only the chosen component is replaced, so only that component is snapshotted.
+        if (components == "files") { if (!hasFiles) return new(AccountStateResult.Conflict, Guid.Empty, null); hasDatabases = false; }
+        if (components == "databases") { if (!hasDatabases) return new(AccountStateResult.Conflict, Guid.Empty, null); hasFiles = false; }
 
         // The snapshot is quota-aware (measured disk/bandwidth and plan retention) but is not counted against
         // MaxBackupSetsPerSite: otherwise a customer at the set limit could never restore.
@@ -144,7 +148,7 @@ VALUES(@backup,@site,@actor,@scope,'pre-restore',@provider,@endpoint,@region,@bu
                 item.Parameters.AddWithValue("@item", Guid.NewGuid().ToString("D")); item.Parameters.AddWithValue("@backup", safetyId.ToString("D")); item.Parameters.AddWithValue("@db", d.Id.ToString("D")); item.Parameters.AddWithValue("@engine", d.Engine); await item.ExecuteNonQueryAsync(token);
             }
         await InsertOperationAsync(conn, tx, safetyOp, safetyId, siteId, accountId, "create", null, token);
-        try { await InsertOperationAsync(conn, tx, restoreOp, backupId, siteId, accountId, "restore", safetyId, token); }
+        try { await InsertOperationAsync(conn, tx, restoreOp, backupId, siteId, accountId, "restore", safetyId, token, components); }
         catch (MySqlException ex) when (ex.Number == 1062) { return new(AccountStateResult.Conflict, Guid.Empty, null); }
         await AuditAsync(conn, tx, accountId, "backup.restore.requested", backupId.ToString("D"), restoreOp, token);
         await AuditAsync(conn, tx, accountId, "backup.safety.requested", safetyId.ToString("D"), safetyOp, token);
@@ -152,12 +156,12 @@ VALUES(@backup,@site,@actor,@scope,'pre-restore',@provider,@endpoint,@region,@bu
         return new(AccountStateResult.Success, restoreOp, safetyId);
     }
 
-    private static async Task InsertOperationAsync(MySqlConnection conn, MySqlTransaction tx, Guid operationId, Guid backupId, Guid siteId, Guid actor, string kind, Guid? requires, CancellationToken token)
+    private static async Task InsertOperationAsync(MySqlConnection conn, MySqlTransaction tx, Guid operationId, Guid backupId, Guid siteId, Guid actor, string kind, Guid? requires, CancellationToken token, string? components = null)
     {
         await using var op = conn.CreateCommand(); op.Transaction = tx;
-        op.CommandText = "INSERT INTO hosting_backup_operations(operation_id,backup_id,site_id,actor_id,requires_backup_id,operation_kind,state,created_utc) VALUES(@op,@backup,@site,@actor,@requires,@kind,'queued',UTC_TIMESTAMP(6))";
+        op.CommandText = "INSERT INTO hosting_backup_operations(operation_id,backup_id,site_id,actor_id,requires_backup_id,restore_components,operation_kind,state,created_utc) VALUES(@op,@backup,@site,@actor,@requires,@components,@kind,'queued',UTC_TIMESTAMP(6))";
         op.Parameters.AddWithValue("@op", operationId.ToString("D")); op.Parameters.AddWithValue("@backup", backupId.ToString("D")); op.Parameters.AddWithValue("@site", siteId.ToString("D")); op.Parameters.AddWithValue("@actor", actor.ToString("D"));
-        op.Parameters.AddWithValue("@requires", requires is null ? DBNull.Value : requires.Value.ToString("D")); op.Parameters.AddWithValue("@kind", kind);
+        op.Parameters.AddWithValue("@requires", requires is null ? DBNull.Value : requires.Value.ToString("D")); op.Parameters.AddWithValue("@kind", kind); op.Parameters.AddWithValue("@components", (object?)components ?? DBNull.Value);
         await op.ExecuteNonQueryAsync(token);
     }
 
@@ -213,6 +217,33 @@ WHERE r.operation_kind='restore' AND r.state='queued' AND (s.state IN('needsAtte
             catch (SubscriptionUnavailableException) { outcomes.Add(new(site.SiteId, site.Hostname, "subscriptionUnavailable", null, null)); }
         }
         return outcomes;
+    }
+
+    // One list for the whole tenant (Plesk's Backup Manager shows every backup together): read-only, newest first.
+    // HasFiles/HasDatabases say which components a partial restore may choose; Busy is true while an operation is in flight.
+    public async Task<IReadOnlyList<TenantBackupRow>?> ListTenantAsync(Guid accountId, Guid sessionId, string tenantId, Guid? siteId, int limit, CancellationToken token = default)
+    {
+        limit = Math.Clamp(limit, 1, 200);
+        await using var conn = MariaDbConnections.Create(connectionString); await conn.OpenAsync(token); await using var tx = await conn.BeginTransactionAsync(token);
+        if (!await AuthorizeTenantAsync(conn, tx, accountId, sessionId, tenantId, token)) return null;
+        await using var cmd = conn.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = @"SELECT b.backup_id,b.site_id,COALESCE((SELECT d.hostname FROM hosting_domains d WHERE d.site_id=w.site_id AND d.domain_kind='primary' LIMIT 1),w.site_name),
+ b.scope_kind,b.origin,b.state,b.created_utc,b.retention_until_utc,b.total_size_bytes,b.storage_provider,
+ EXISTS(SELECT 1 FROM hosting_backup_items i WHERE i.backup_id=b.backup_id AND i.item_kind='files' AND i.state='succeeded'),
+ EXISTS(SELECT 1 FROM hosting_backup_items i WHERE i.backup_id=b.backup_id AND i.item_kind='database' AND i.state='succeeded'),
+ EXISTS(SELECT 1 FROM hosting_backup_operations o WHERE (o.backup_id=b.backup_id OR o.requires_backup_id=b.backup_id) AND o.state IN('queued','leased','needsAttention')),
+ (SELECT o.error_code FROM hosting_backup_operations o WHERE o.backup_id=b.backup_id ORDER BY o.created_utc DESC,o.operation_id DESC LIMIT 1)
+FROM hosting_backup_sets b JOIN hosting_websites w ON w.site_id=b.site_id
+WHERE w.tenant_id=@tenant AND b.state<>'deleted' AND (@site IS NULL OR b.site_id=@site)
+ORDER BY b.created_utc DESC,b.backup_id DESC LIMIT @limit";
+        cmd.Parameters.AddWithValue("@tenant", tenantId); cmd.Parameters.AddWithValue("@site", siteId is null ? DBNull.Value : siteId.Value.ToString("D")); cmd.Parameters.AddWithValue("@limit", limit);
+        var rows = new List<TenantBackupRow>();
+        await using (var r = await cmd.ExecuteReaderAsync(token))
+            while (await r.ReadAsync(token))
+                rows.Add(new(Guid.Parse(r.GetString(0)), Guid.Parse(r.GetString(1)), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5),
+                    DateTime.SpecifyKind(r.GetDateTime(6), DateTimeKind.Utc), DateTime.SpecifyKind(r.GetDateTime(7), DateTimeKind.Utc), r.IsDBNull(8) ? null : r.GetUInt64(8), r.GetString(9),
+                    Convert.ToInt64(r.GetValue(10)) != 0, Convert.ToInt64(r.GetValue(11)) != 0, Convert.ToInt64(r.GetValue(12)) != 0, r.IsDBNull(13) ? null : r.GetString(13)));
+        await tx.CommitAsync(token); return rows;
     }
 
     private static async Task<bool> AuthorizeTenantAsync(MySqlConnection conn, MySqlTransaction tx, Guid accountId, Guid sessionId, string tenantId, CancellationToken token)
