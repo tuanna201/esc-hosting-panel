@@ -50,7 +50,6 @@ export default {
  <slot name="controls" :w="w" :activate="id=>{active=w.siteId;tool=id}"/>
  </div>
  <aside class="plesk-side onboarding-step"><h3>{{lang==='vi'?'Thông tin website':'Website info'}}</h3><dl>
- <dt>{{lang==='vi'?'Tên miền':'Domain'}}</dt><dd>{{w.hostname}}</dd>
  <dt>Website</dt><dd>{{w.siteName}}</dd>
  <dt>{{lang==='vi'?'Máy chủ':'Server'}}</dt><dd>{{w.serverId||'—'}}</dd>
  <dt>Port</dt><dd>{{w.port}}</dd>
