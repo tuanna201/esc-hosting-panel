@@ -26,8 +26,10 @@ public sealed class MariaDbAutomaticSslStore(string connectionString)
             cmd.CommandText = "SELECT mode,provider,renew_before_days,updated_utc FROM website_ssl_policies WHERE site_id=@site";
             cmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
             await using var reader = await cmd.ExecuteReaderAsync(token);
-            if (!await reader.ReadAsync(token)) throw new InvalidOperationException("Missing SSL policy.");
-            policy = new(reader.GetString(0), reader.GetString(1), reader.GetInt32(2), DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc));
+            // Websites created after migration 017 have no policy row until SSL is first switched on: that means "off".
+            policy = await reader.ReadAsync(token)
+                ? new(reader.GetString(0), reader.GetString(1), reader.GetInt32(2), DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc))
+                : new("off", "acme-http01", 30, DateTime.UtcNow);
         }
 
         var orders = new List<WebsiteSslOrder>();
@@ -101,10 +103,10 @@ FOR UPDATE";
 
         await using var policy = conn.CreateCommand();
         policy.Transaction = tx;
-        policy.CommandText = "UPDATE website_ssl_policies SET mode=@mode,provider='acme-http01',renew_before_days=30,updated_utc=UTC_TIMESTAMP(6) WHERE site_id=@site";
+        policy.CommandText = "INSERT INTO website_ssl_policies (site_id,mode,provider,renew_before_days,updated_utc) VALUES (@site,@mode,'acme-http01',30,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE mode=VALUES(mode),provider='acme-http01',renew_before_days=30,updated_utc=UTC_TIMESTAMP(6)";
         policy.Parameters.AddWithValue("@mode", enabled ? "automatic" : "off");
         policy.Parameters.AddWithValue("@site", siteId.ToString("D"));
-        if (await policy.ExecuteNonQueryAsync(token) != 1) throw new InvalidOperationException("Missing SSL policy.");
+        await policy.ExecuteNonQueryAsync(token);
 
         Guid? orderId = null;
         if (!enabled)
