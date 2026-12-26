@@ -163,7 +163,7 @@ internal static class IisWebRulesAction
         }
     }
 
-    private static string ResolveManagedRoot(Guid siteId, string privateRoot, string documentRoot)
+    internal static string ResolveManagedRoot(Guid siteId, string privateRoot, string documentRoot)
     {
         if (!Path.IsPathFullyQualified(privateRoot)) throw new InvalidOperationException("Absolute private root required.");
         var siteRoot = Path.Combine(Path.GetFullPath(privateRoot), IisPoolCreateStep.PoolName(siteId));

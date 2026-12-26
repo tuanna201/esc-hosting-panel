@@ -21,6 +21,7 @@ internal static class IisHostingSettingsAction
         if (runtimeKind != "php" && runtimeVersion is not null) throw new ArgumentException("Runtime version is not applicable.");
 
         var name = IisPoolCreateStep.PoolName(siteId);
+        var wantsManagedPool = runtimeKind == "aspnet48" || ProtectedDirectoriesAction.IsActive(name);
         var root = Path.Combine(Path.GetFullPath(privateRoot), name);
         var desiredRoot = ResolveDocumentRoot(root, documentRoot);
         var expectedBindings = hostnames.Select(h => "*:" + port + ":" + h.ToLowerInvariant()).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -45,7 +46,10 @@ internal static class IisHostingSettingsAction
             if (cpuLimitPercent > 0) pool.Cpu.Action = ProcessorAction.KillW3wp;
             pool.Recycling.PeriodicRestart.PrivateMemory = checked((long)privateMemoryMb * 1024);
             pool.ManagedPipelineMode = ManagedPipelineMode.Integrated;
-            pool.ManagedRuntimeVersion = runtimeKind == "aspnet48" ? "v4.0" : "";
+            // A site with password-protected directories keeps a .NET Framework 4 pool: that is where the ESC IIS module runs.
+            if (wantsManagedPool && runtimeKind == "aspnetcore")
+                throw new InvalidOperationException("Protected directories need a .NET Framework 4 pool; remove them before switching to ASP.NET Core.");
+            pool.ManagedRuntimeVersion = wantsManagedPool ? "v4.0" : "";
             virtualDirectory.PhysicalPath = desiredRoot;
 
             var configuration = manager.GetApplicationHostConfiguration();
@@ -84,7 +88,7 @@ internal static class IisHostingSettingsAction
         if (!string.Equals(Path.GetFullPath(verifiedRoot ?? ""), desiredRoot, StringComparison.OrdinalIgnoreCase) ||
             verifiedPool.Cpu.Limit != checked((long)cpuLimitPercent * 1000) ||
             verifiedPool.Recycling.PeriodicRestart.PrivateMemory != checked((long)privateMemoryMb * 1024) ||
-            !string.Equals(verifiedPool.ManagedRuntimeVersion, runtimeKind == "aspnet48" ? "v4.0" : "", StringComparison.Ordinal))
+            !string.Equals(verifiedPool.ManagedRuntimeVersion, wantsManagedPool ? "v4.0" : "", StringComparison.Ordinal))
             throw new InvalidOperationException("Hosting settings verification failed; inspect manually.");
     }
 

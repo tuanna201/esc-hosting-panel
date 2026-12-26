@@ -10,5 +10,8 @@
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.16" />
     <EmbeddedResource Include="Scripts/Set-WebsiteIpBlock.ps1" LogicalName="Esc.Panel.Agent.WebsiteFirewall.ps1" />
     <ProjectReference Include="../Core/Core.csproj" />
+    <!-- The ESC IIS module for password-protected directories ships beside the Agent; the Agent installs it into the GAC on first use. -->
+    <ProjectReference Include="../IisModule/Esc.ProtectedDirs.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true"
+                      OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

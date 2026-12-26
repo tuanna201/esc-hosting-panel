@@ -1515,6 +1515,110 @@ if (accountAuthentication)
         }
         catch (ArgumentException) { return Results.BadRequest(); }
     });
+    // Password-protected directories (ESC_PANEL_PROTECTED_DIRS=1, default off): users and PBKDF2 hashes in the panel database, enforced by an IIS module.
+    // A password only ever travels in the request body of the user POST; it is hashed immediately and never stored, logged or returned.
+    app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/protected-dirs", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbSiteServicesStore.ProtectedDirsEnabled) return Results.Json(new { enabled = false }, statusCode: StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await siteServices!.ListProtectedDirsAsync(session.AccountId, session.SessionId, tenantId, siteId, token);
+            return result is null ? Results.StatusCode(StatusCodes.Status403Forbidden) : Results.Ok(new { enabled = true, dirs = result.Dirs, syncState = result.SyncState });
+        }
+        catch (KeyNotFoundException) { return Results.NotFound(); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/protected-dirs", async (string tenantId, Guid siteId, ProtectedDirRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbSiteServicesStore.ProtectedDirsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await siteServices!.CreateProtectedDirAsync(session.AccountId, session.SessionId, tenantId, siteId, request.Path, request.Realm, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Json(new { dirId = result.DirId }, statusCode: StatusCodes.Status201Created),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "protected_dir_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "protected_dir_invalid" }); }
+    });
+    app.MapPatch("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/protected-dirs/{dirId:guid}", async (string tenantId, Guid siteId, Guid dirId, ProtectedDirRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbSiteServicesStore.ProtectedDirsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await siteServices!.UpdateProtectedDirAsync(session.AccountId, session.SessionId, tenantId, siteId, dirId, request.Realm, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "protected_dir_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "protected_dir_invalid" }); }
+    });
+    app.MapDelete("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/protected-dirs/{dirId:guid}", async (string tenantId, Guid siteId, Guid dirId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbSiteServicesStore.ProtectedDirsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await siteServices!.DeleteProtectedDirAsync(session.AccountId, session.SessionId, tenantId, siteId, dirId, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "protected_dir_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "protected_dir_invalid" }); }
+    });
+    app.MapPost("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/protected-dirs/{dirId:guid}/users", async (string tenantId, Guid siteId, Guid dirId, ProtectedDirUserRequest request, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbSiteServicesStore.ProtectedDirsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await siteServices!.SetProtectedDirUserAsync(session.AccountId, session.SessionId, tenantId, siteId, dirId, request.LoginName, request.Password, token);
+            return result.Result switch
+            {
+                AccountStateResult.Success => (IResult)Results.Ok(new { userId = result.UserId }),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "protected_dir_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "protected_dir_user_invalid" }); }
+    });
+    app.MapDelete("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/protected-dirs/{dirId:guid}/users/{userId:guid}", async (string tenantId, Guid siteId, Guid dirId, Guid userId, HttpContext context, CancellationToken token) =>
+    {
+        var session = await ActiveSession(context, token);
+        if (session is null) return Results.Unauthorized();
+        if (!MariaDbSiteServicesStore.ProtectedDirsEnabled) return Results.StatusCode(StatusCodes.Status501NotImplemented);
+        try
+        {
+            var result = await siteServices!.DeleteProtectedDirUserAsync(session.AccountId, session.SessionId, tenantId, siteId, dirId, userId, token);
+            return result switch
+            {
+                AccountStateResult.Success => (IResult)Results.NoContent(),
+                AccountStateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+                AccountStateResult.NotFound => Results.NotFound(),
+                _ => Results.Conflict(new { code = "protected_dir_conflict" })
+            };
+        }
+        catch (ArgumentException) { return Results.BadRequest(new { code = "protected_dir_user_invalid" }); }
+    });
     app.MapGet("/api/v1/tenants/{tenantId}/websites/{siteId:guid}/scheduled-tasks", async (string tenantId, Guid siteId, HttpContext context, CancellationToken token) =>
     {
         var session = await ActiveSession(context, token);
@@ -3921,6 +4025,8 @@ public record FtpAccountRequest(string? LoginName, string? HomeDir, string? Perm
 public record FtpAccountUpdateRequest(string? HomeDir, string? Permission);
 public record FtpBulkRequest(string? Action, List<Guid>? AccessIds);
 public record TransferAccessRequest(string? Protocol, string? LoginName, string? SshPublicKey, int? ListenPort, bool Enabled);
+public record ProtectedDirRequest(string? Path, string? Realm);
+public record ProtectedDirUserRequest(string? LoginName, string? Password);
 public record HttpRuleRequest(string? Kind, string? SourcePath, string? TargetValue, int? StatusCode);
 public record ScheduledTaskRequest(string? Name, string? ActionKind, string? ActionValue, string? ScheduleKind, string? ScheduleValue, bool Enabled);
 public record AutomaticSslRequest(bool Enabled);
