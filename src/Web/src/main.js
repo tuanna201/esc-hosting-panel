@@ -448,7 +448,9 @@ createApp({
     await loadDevices();
    }catch(e){ if(generation===authGeneration) authError.value=explain(e,lang.value); }
   }
-  watch([principal,page],([user,current])=>{ if(user&&current==='account') loadDevices(); },{flush:'post'});
+  // While an administrator-issued temporary password is pending the server answers 401 to everything except the password change,
+  // and the 401 handler would sign the user out before they could set the new password, so wait until it is changed.
+  watch([principal,page,mustChange],([user,current,locked])=>{ if(user&&current==='account'&&!locked) loadDevices(); },{flush:'post'});
   // A page reload drops the in-memory token; a remembered device brings the session back.
   // The token of a normal sign-in is kept in sessionStorage (this tab only) and reopened through the server; if that
   // fails the remembered-device cookie is tried, and only then does the user see the sign-in form.
