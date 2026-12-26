@@ -59,4 +59,34 @@ ORDER BY (SELECT COUNT(*) FROM hosting_websites w WHERE w.server_id=s.server_id 
             if(await EligibleAsync(conn,tx,id,true,token))return id;
         return null;
     }
+
+    // With exactly one enabled Windows server there is nothing to choose. A tenant that has no
+    // server assignment yet is attached to it, so a customer created without any manual
+    // "assign server" step can still get websites. Tenants that already have assignments
+    // (including deliberate ones on a different set of servers) are never changed here.
+    internal static async Task<string?> SoleServerAsync(MySqlConnection conn,MySqlTransaction tx,string tenant,CancellationToken token)
+    {
+        string? only=null;int count=0;
+        await using(var cmd=conn.CreateCommand())
+        {
+            cmd.Transaction=tx;
+            cmd.CommandText="SELECT server_id FROM hosting_servers WHERE platform='windows' AND enabled=1 ORDER BY server_id LIMIT 2";
+            await using var r=await cmd.ExecuteReaderAsync(token);
+            while(await r.ReadAsync(token)){only=r.GetString(0);count++;}
+        }
+        if(count!=1||only is null)return null;
+        await using var assigned=conn.CreateCommand();assigned.Transaction=tx;
+        assigned.CommandText="SELECT server_id FROM tenant_servers WHERE tenant_id=@tenant FOR UPDATE";
+        assigned.Parameters.AddWithValue("@tenant",tenant);
+        var has=false;var already=false;
+        await using(var r=await assigned.ExecuteReaderAsync(token))
+            while(await r.ReadAsync(token)){has=true;if(r.GetString(0)==only)already=true;}
+        if(already)return only;
+        if(has)return null;
+        await using var insert=conn.CreateCommand();insert.Transaction=tx;
+        insert.CommandText="INSERT INTO tenant_servers (tenant_id,server_id) VALUES (@tenant,@server) ON DUPLICATE KEY UPDATE server_id=VALUES(server_id)";
+        insert.Parameters.AddWithValue("@tenant",tenant);insert.Parameters.AddWithValue("@server",only);
+        await insert.ExecuteNonQueryAsync(token);
+        return only;
+    }
 }
