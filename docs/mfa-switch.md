@@ -17,7 +17,7 @@ Trên máy chủ production khi đổi biến môi trường: dừng dịch vụ
 - Giới hạn số lần đăng nhập/khóa tạm thời theo tài khoản, rate limit và phiên (hết hạn, tối đa 12 giờ) **vẫn áp dụng** như cũ.
 - Giao diện ẩn: ô mã xác thực, mã khôi phục, tùy chọn "ghi nhớ thiết bị" và mục "Xác thực hai yếu tố" trong trang Tài khoản. API `/api/v1/auth/mfa/begin` và `/confirm` trả `409 {"code":"mfa_disabled"}`. Không tạo thêm thiết bị tin cậy mới; thiết bị đã nhớ vẫn dùng được tới hết hạn (và vẫn hỏi lại MFA sau khi bật lại nếu hết hạn).
 - Quản trị viên thấy huy hiệu nhỏ **"MFA tạm tắt"** trên thanh trên cùng.
-- **Đăng nhập là khách hàng/đại lý (login-as) bị khóa** (cần mã MFA mới): nút bị vô hiệu kèm chú thích, API trả 403 và ghi nhật ký `loginas.start` bị từ chối.
+- **Đăng nhập là khách hàng/đại lý (login-as) vẫn dùng được nhưng đổi bước xác nhận**: thay vì mã MFA mới, quản trị viên phải nhập lại **mật khẩu quản trị** của chính mình (sai thì 403 `password_required`, ghi nhật ký `loginas.start` bị từ chối; dùng chung hạn mức thử đăng nhập). Mọi rào chắn khác giữ nguyên (xem docs/login-as.md).
 - Đặt lại mật khẩu bằng mã khôi phục vẫn hoạt động như cũ (đường khôi phục, không phải bước đăng nhập).
 - Dữ liệu MFA đã lưu (`account_totp`, `account_recovery_codes`, bộ đếm mã) **không bị đọc, đổi hay xóa**.
 
@@ -29,6 +29,6 @@ Trên máy chủ production khi đổi biến môi trường: dừng dịch vụ
 
 ## Kiểm thử
 
-- `tests/Core.Tests/MfaPolicyTests.cs`: chỉ giá trị `1` bật công tắc; login-as bị tắt theo.
+- `tests/Core.Tests/MfaPolicyTests.cs`: chỉ giá trị `1` bật công tắc; công tắc không còn tắt login-as.
 - `tests/Fleet.Integration/MfaSwitchSmoke.cs` (MariaDB): đăng nhập chỉ mật khẩu, dữ liệu MFA không đổi, bật lại thì mã cũ dùng được, không cần đăng ký lại.
 - `src/Web/tests/mfa-switch.cjs` (Playwright, cần `npm run build`): giao diện ẩn đúng khi bật, giữ nguyên khi tắt.

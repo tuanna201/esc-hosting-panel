@@ -10,6 +10,8 @@ export function startErrorMessage(status, code, lang) {
   const vi = lang === 'vi';
   if (status === 401) return vi ? 'Phiên quản trị đã hết hạn. Vui lòng đăng nhập lại.' : 'Your administrator session has ended. Please sign in again.';
   if (status === 429) return vi ? 'Quá nhiều lần thử. Hãy đợi vài phút rồi thử lại.' : 'Too many attempts. Wait a few minutes and try again.';
+  if (status === 403 && code === 'password_required')
+    return vi ? 'Mật khẩu quản trị không đúng.' : 'Your administrator password is wrong.';
   if (status === 403 && code === 'mfa_required')
     return vi ? 'Mã xác thực không đúng, đã được dùng, hoặc tài khoản của bạn chưa bật xác thực hai bước. Đợi mã mới (30 giây) rồi thử lại.' : 'The code is wrong, already used, or your account has no two-step verification. Wait for the next code (30 seconds) and try again.';
   if (status === 403) return vi ? 'Không thể đăng nhập là tài khoản này. Chỉ Quản trị viên được dùng và chỉ với khách hàng/đại lý đang hoạt động.' : 'You cannot log in as this account. Only administrators can, and only as active customers or resellers.';
@@ -34,11 +36,11 @@ export function clock(seconds) {
 }
 
 // Calls the start endpoint with the administrator's token and a fresh authenticator code.
-export async function requestLoginAs({ token, accountId, code, fetchImpl = globalThis.fetch }) {
+export async function requestLoginAs({ token, accountId, code, password, fetchImpl = globalThis.fetch }) {
   const response = await fetchImpl(START_URL, {
     method: 'POST', cache: 'no-store',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ targetAccountId: accountId, totpCode: code })
+    body: JSON.stringify(password !== undefined && password !== null ? { targetAccountId: accountId, adminPassword: password } : { targetAccountId: accountId, totpCode: code })
   });
   let body = null;
   try { body = await response.json(); } catch { /* empty or non-JSON body */ }
@@ -89,24 +91,24 @@ export function createLoginAs({ token, principal, tenant, page, signInOnly, sess
 }
 
 export const LoginAsDialog = {
-  props: { token: String, lang: String, target: Object, finish: Function },
+  props: { token: String, lang: String, target: Object, finish: Function, mfaDisabled: Boolean },
   emits: ['cancel'],
   setup(props, { emit }) {
-    const code = ref(''), busy = ref(false), error = ref('');
+    const code = ref(''), password = ref(''), busy = ref(false), error = ref('');
     const t = (vi, en) => props.lang === 'vi' ? vi : en;
-    const valid = computed(() => /^\d{6}$/.test(code.value));
+    const valid = computed(() => props.mfaDisabled ? password.value.length > 0 : /^\d{6}$/.test(code.value));
     async function submit() {
       if (busy.value || !valid.value) return;
       busy.value = true; error.value = '';
       try {
-        const result = await requestLoginAs({ token: props.token, accountId: props.target.accountId, code: code.value });
-        code.value = '';
+        const result = await requestLoginAs(props.mfaDisabled ? { token: props.token, accountId: props.target.accountId, password: password.value } : { token: props.token, accountId: props.target.accountId, code: code.value });
+        code.value = ''; password.value = '';
         if (!result.ok) { error.value = startErrorMessage(result.status, result.body?.code, props.lang); return; }
         await props.finish(result.body);
       } catch { error.value = startErrorMessage(0, null, props.lang); }
       finally { busy.value = false; }
     }
-    return { code, busy, error, valid, submit, t, roleLabel, emit };
+    return { code, password, busy, error, valid, submit, t, roleLabel, emit };
   },
   template: `<div class="plesk-drawer-backdrop" data-dialog="login-as" @click.self="emit('cancel')"><form class="plesk-drawer onboarding-step" role="alertdialog" aria-labelledby="login-as-title" @submit.prevent="submit" @keydown.esc="emit('cancel')">
   <h3 id="login-as-title">{{t('Đăng nhập là','Log in as')}} {{roleLabel(target.role,lang)}}: {{target.username}}</h3>
@@ -115,7 +117,9 @@ export const LoginAsDialog = {
    <li>{{t('Không thể đổi mật khẩu, xác thực hai bước hay thông tin đăng nhập của tài khoản này.','You cannot change this account’s password, two-step verification or sign-in details.')}}</li>
    <li>{{t('Mọi thay đổi được ghi nhật ký kèm tên quản trị viên của bạn.','Every change is logged with your administrator name.')}}</li>
   </ul>
-  <label>{{t('Mã xác thực 6 số của bạn (xác nhận lại)','Your 6-digit authenticator code (confirm again)')}}
+  <label v-if="mfaDisabled">{{t('Mật khẩu quản trị của bạn (xác nhận lại)','Your administrator password (confirm again)')}}
+   <input type="password" v-model="password" autocomplete="current-password" required autofocus data-field="login-as-password"></label>
+  <label v-else>{{t('Mã xác thực 6 số của bạn (xác nhận lại)','Your 6-digit authenticator code (confirm again)')}}
    <input v-model.trim="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required autofocus data-field="login-as-code"></label>
   <p v-if="error" role="alert" data-role="login-as-error">{{error}}</p>
   <div class="actions"><button type="submit" data-action="confirm-login-as" :disabled="busy||!valid">{{busy?t('Đang xử lý…','Working…'):t('Đăng nhập','Log in')}}</button>

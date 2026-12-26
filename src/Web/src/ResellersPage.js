@@ -12,7 +12,7 @@ import { applyCustomerStatus, convertRequest, moveRequest, ownershipError, planC
 // backend cannot do safely yet stay disabled. Reseller removal needs the server flag ESC_PANEL_RESELLER_REMOVAL.
 export default {
  components: { ContactFields, ContactPanel },
- props: { token: String, lang: String, principal: Object, loginAsLocked: Boolean },
+ props: { token: String, lang: String, principal: Object },
  emits: ['assign-access', 'login-as'],
  setup(props, { emit }) {
   const t = (vi, en) => props.lang === 'vi' ? vi : en;
@@ -332,7 +332,7 @@ export default {
      <button type="button" class="linklike plesk-link" @click="openDetail(row)">{{row.username}}</button></td>
     <td data-col="plan">{{row.planName||'—'}}<br v-if="row.planName"><small v-if="row.planName" data-role="plan-usage" :class="{overuse:websiteOver(row)}">{{websiteUsage(row)}}</small></td><td>{{date(row.createdUtc)}}</td>
     <td><button type="button" class="linklike plesk-link" @click="openDetail(row)">{{row.customerCount}}</button></td>
-    <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="!row.enabled||loginAsLocked" :title="loginAsLocked?t('Tạm khóa vì MFA đang tắt.','Locked while MFA is off.'):row.enabled?'':t('Tài khoản đang bị đình chỉ.','This account is suspended.')" @click="loginAs(row,'Reseller')">{{t('Đăng nhập là đại lý','Log in as reseller')}}</button></td>
+    <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="!row.enabled" :title="row.enabled?'':t('Tài khoản đang bị đình chỉ.','This account is suspended.')" @click="loginAs(row,'Reseller')">{{t('Đăng nhập là đại lý','Log in as reseller')}}</button></td>
    </tr></tbody></table></div>
   <p v-else-if="!busy&&!error">{{t('Chưa có đại lý phù hợp.','No matching resellers.')}}</p>
   <div v-if="pageView.pages>1" class="domain-pagination"><button type="button" class="language" :disabled="pageView.page<=1" @click="page=pageView.page-1">‹</button>
@@ -407,7 +407,7 @@ export default {
       <tbody><tr v-for="c in cView.rows" :key="c.tenantId">
        <td class="chk"><input type="checkbox" v-model="tenantSel" :value="c.tenantId" :disabled="!c.accounts.length" :aria-label="c.displayName" :title="c.accounts.length?'':t('Khách hàng chưa có tài khoản đăng nhập nên chưa thể thao tác.','This customer has no login account yet, so account actions are unavailable.')"></td>
        <td>{{c.displayName}}<small class="muted"> · {{c.tenantId}}</small></td><td>{{c.subscriptionCount}}</td><td>{{date(c.createdUtc)}}</td>
-       <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="loginAsLocked||c.accounts.length!==1||!c.accounts[0].enabled" :title="loginAsLocked?t('Tạm khóa vì MFA đang tắt.','Locked while MFA is off.'):c.accounts.length===1?'':t('Cần đúng một tài khoản đăng nhập; xem trang Khách hàng.','Needs exactly one login account; use the Customers page.')" @click="loginAs(c.accounts[0],'Customer')">{{t('Đăng nhập là khách hàng','Log in as customer')}}</button></td>
+       <td><button type="button" class="linklike plesk-link" data-action="login-as" :disabled="c.accounts.length!==1||!c.accounts[0].enabled" :title="c.accounts.length===1?'':t('Cần đúng một tài khoản đăng nhập; xem trang Khách hàng.','Needs exactly one login account; use the Customers page.')" @click="loginAs(c.accounts[0],'Customer')">{{t('Đăng nhập là khách hàng','Log in as customer')}}</button></td>
       </tr></tbody></table>
       <p v-else>{{t('Không có mục nào.','No items.')}}</p></div>
      <div v-if="cView.pages>1" class="domain-pagination"><button type="button" class="language" :disabled="cView.page<=1" @click="cPage=cView.page-1">‹</button>

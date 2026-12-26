@@ -42,7 +42,7 @@ test('customers list template: Plesk toolbar, columns, disabled actions, no Tena
  const a=src.indexOf('class="customer-page"'),b=src.indexOf('<details class="advanced-accounts">');
  const tpl=src.slice(a,b);
  for(const s of ['Thêm khách hàng','Chuyển đổi sang Đại lý','Di chuyển đến','Trạng Thái Thay Đổi','Gỡ bỏ','Thuê bao','Ngày thiết đặt','Nhà cung cấp','Đăng nhập là khách hàng'])assert.ok(tpl.includes(s),s);
- for(const act of ['login-as'])assert.match(tpl,new RegExp('data-action="'+act+'" :disabled="!c.enabled \\|\\| mfaDisabled" :title="[^"]*" @click="openLoginAs'));
+ for(const act of ['login-as'])assert.match(tpl,new RegExp('data-action="'+act+'" :disabled="!c.enabled" :title="[^"]*" @click="openLoginAs'));
  assert.match(tpl,/data-dialog="customer-move"/);
  assert.match(tpl,/data-action="confirm-move" :disabled="!customerMoveSupported\|\|custOwnBusy\|\|!custMoveOwner" @click="confirmCustomerMove"/);
  for(const s of ['Chuyển các khách hàng sang một chủ sở hữu khác','Lựa chọn một chủ sở hữu'])assert.ok(tpl.includes(s),s);
