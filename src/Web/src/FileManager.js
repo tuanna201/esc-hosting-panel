@@ -82,14 +82,24 @@ export default {
     }
 
     onUnmounted(clearDownload);
+    // Mở thư mục gốc tự động một lần cho mỗi website; lỗi thì hiện thông báo và nút thử lại.
+    let autoOpened = '';
+    function autoOpen() {
+      if (!props.scope || props.listing || props.busy || autoOpened === props.scope) return;
+      autoOpened = props.scope;
+      browse('.');
+    }
     watch(() => props.scope, () => {
+      autoOpened = '';
       clearDownload();
       cache.value = {};
       search.value = '';
       selectedName.value = '';
       showHistory.value = false;
       form.value = null;
+      autoOpen();
     });
+    watch(() => props.busy, autoOpen);
     watch(() => props.listing, value => {
       if (!value) return;
       cache.value = { ...cache.value, [value.path]: value.entries.filter(entry => entry.type === 'directory') };
@@ -109,6 +119,8 @@ export default {
       form.value = null;
       return props.runOperation('list', folder);
     }
+
+    autoOpen();
 
     function open(entry) {
       if (props.busy) return;
@@ -281,7 +293,11 @@ export default {
       </form>
 
       <div v-if="!listing" class="file-manager-empty">
-        <button type="button" class="file-manager-primary" :disabled="busy" @click="browse('.')"><FolderOpen :size="16" aria-hidden="true" />{{ t('Mở thư mục gốc', 'Open root folder') }}</button>
+        <p v-if="busy" role="status">{{ t('Đang mở thư mục gốc…', 'Opening the root folder…') }}</p>
+        <template v-else>
+          <p v-if="error" role="alert">{{ t('Không mở được thư mục gốc của website.', 'The website root folder could not be opened.') }}</p>
+          <button type="button" class="file-manager-primary" @click="browse('.')"><RefreshCw :size="16" aria-hidden="true" />{{ t('Thử lại', 'Try again') }}</button>
+        </template>
       </div>
       <div v-else class="file-manager-table">
         <table>
