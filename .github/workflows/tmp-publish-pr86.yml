@@ -1,0 +1,22 @@
+name: tmp publish pr86
+on:
+  push:
+    branches: ['tmp-publish-pr86']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ESC-Panel-2016-RC
+          run-id: 51912316134
+          github-token: ${{ github.token }}
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum out/ESC-Panel-2016-RC.zip
+          gh release create tmp-deploy-pr86 out/ESC-Panel-2016-RC.zip --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" --title tmp-deploy-pr86 --notes "temporary deploy artifact, delete after use"
