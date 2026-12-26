@@ -26,7 +26,7 @@ export function chooseServer(servers, selected) {
   if(enabled.some(s=>s.serverId===selected)) return selected;
   return enabled.length===1?enabled[0].serverId:'';
 }
-const tenantPages=new Set(['websites','subscriptions','stats','files','transfer','redirects','scheduled','databases','backup','github']);
+const tenantPages=new Set(['websites','subscriptions','stats','files','transfer','redirects','protected','scheduled','databases','backup','github']);
 export function needsTenantList(page, loaded) {
   return tenantPages.has(page)&&!loaded;
 }

@@ -1,3 +1,4 @@
+using Esc.Panel.Core;
 using MySqlConnector;
 
 namespace Esc.Panel.Data;
@@ -5,6 +6,8 @@ namespace Esc.Panel.Data;
 public sealed record WebsiteHttpRuleLease(Guid RuleId, string Kind, string SourcePath, string TargetValue, int? StatusCode);
 public sealed record WebsiteTransferLease(Guid AccessId, string Protocol, string LoginName, string? SshPublicKey, int? ListenPort, bool Enabled,
     string HomeDir = "", string Permission = "readwrite", bool IssuePassword = false, bool Remove = false);
+public sealed record WebsiteProtectedUserLease(string LoginName, string PasswordHash);
+public sealed record WebsiteProtectedDirLease(Guid DirId, string Path, string Realm, IReadOnlyList<WebsiteProtectedUserLease> Users);
 public sealed record WebsiteScheduledTaskLease(Guid TaskId, string Name, string ActionKind, string ActionValue, string ScheduleKind, string ScheduleValue, bool Enabled);
 public sealed record WebsiteOperationLease(
     Guid OperationId,
@@ -24,7 +27,8 @@ public sealed record WebsiteOperationLease(
     DateTime ExpiresUtc,
     IReadOnlyList<WebsiteHttpRuleLease> HttpRules,
     IReadOnlyList<WebsiteTransferLease> TransferAccess,
-    IReadOnlyList<WebsiteScheduledTaskLease> ScheduledTasks);
+    IReadOnlyList<WebsiteScheduledTaskLease> ScheduledTasks,
+    IReadOnlyList<WebsiteProtectedDirLease>? ProtectedDirs = null);
 
 public sealed class MariaDbWebsiteOperationLeases(string connectionString)
 {
@@ -54,7 +58,7 @@ JOIN hosting_servers hs ON hs.server_id=w.server_id AND hs.platform='windows' AN
 JOIN tenant_servers ts ON ts.tenant_id=w.tenant_id AND ts.server_id=w.server_id
 LEFT JOIN hosting_subscriptions sub ON sub.subscription_id=w.subscription_id
 LEFT JOIN hosting_service_plans p ON p.plan_id=sub.plan_id
-WHERE w.server_id=@server AND w.deprovisioned_utc IS NULL AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','removeIis','applySettings','applyWebRules','syncTransfer','syncTasks')
+WHERE w.server_id=@server AND w.deprovisioned_utc IS NULL AND o.state='queued' AND j.state='succeeded' AND o.operation_kind IN ('start','stop','restart','removeIis','applySettings','applyWebRules','syncTransfer','syncTasks','syncDirAuth')
 AND (w.subscription_id IS NULL OR o.operation_kind IN ('stop','removeIis') OR
  (sub.status='active' AND sub.quota_state='normal' AND sub.starts_utc<=UTC_TIMESTAMP(6) AND (sub.ends_utc IS NULL OR sub.ends_utc>UTC_TIMESTAMP(6)) AND p.enabled=1 AND sub.server_id=w.server_id))
 ORDER BY o.created_utc,o.operation_id
@@ -133,6 +137,35 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
                     taskReader.GetString(4), taskReader.GetString(5), taskReader.GetBoolean(6)));
         }
 
+        var protectedDirs = new List<WebsiteProtectedDirLease>();
+        if (kind == ProtectedDirectoryPolicy.OperationKind)
+        {
+            var users = new Dictionary<Guid, List<WebsiteProtectedUserLease>>();
+            await using (var userCmd = conn.CreateCommand())
+            {
+                userCmd.Transaction = tx;
+                userCmd.CommandText = "SELECT u.dir_id,u.login_name,u.password_hash FROM website_protected_dir_users u JOIN website_protected_dirs d ON d.dir_id=u.dir_id WHERE d.site_id=@site ORDER BY u.login_name";
+                userCmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+                await using var userReader = await userCmd.ExecuteReaderAsync(token);
+                while (await userReader.ReadAsync(token))
+                {
+                    var dirId = Guid.Parse(userReader.GetString(0));
+                    if (!users.TryGetValue(dirId, out var list)) users[dirId] = list = [];
+                    list.Add(new(userReader.GetString(1), userReader.GetString(2)));
+                }
+            }
+            await using var dirCmd = conn.CreateCommand();
+            dirCmd.Transaction = tx;
+            dirCmd.CommandText = "SELECT dir_id,dir_path,realm FROM website_protected_dirs WHERE site_id=@site ORDER BY dir_path";
+            dirCmd.Parameters.AddWithValue("@site", siteId.ToString("D"));
+            await using var dirReader = await dirCmd.ExecuteReaderAsync(token);
+            while (await dirReader.ReadAsync(token))
+            {
+                var dirId = Guid.Parse(dirReader.GetString(0));
+                protectedDirs.Add(new(dirId, dirReader.GetString(1), dirReader.GetString(2), users.TryGetValue(dirId, out var u) ? u : []));
+            }
+        }
+
         var lease = Guid.NewGuid();
         await using var update = conn.CreateCommand();
         update.Transaction = tx;
@@ -149,7 +182,7 @@ LIMIT 1 FOR UPDATE SKIP LOCKED";
 
         await AuditAsync(conn, tx, identity.ServerId, "website.operation.claim", operationId, "success", token);
         await tx.CommitAsync(token);
-        return new(operationId, lease, siteId, subscriptionId, storageLayoutVersion, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules, transfer, scheduledTasks);
+        return new(operationId, lease, siteId, subscriptionId, storageLayoutVersion, kind, primary, hosts, port, documentRoot, runtimeKind, runtimeVersion, cpu, memory, expires, rules, transfer, scheduledTasks, protectedDirs);
     }
 
     public async Task<bool> CompleteAuthenticatedAsync(AgentIdentity identity, Guid operationId, Guid leaseToken, bool verifiedSuccess, CancellationToken token = default)

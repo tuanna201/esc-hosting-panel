@@ -1,6 +1,6 @@
 # Thiết kế: thư mục có mật khẩu (password-protected directories)
 
-Trạng thái: **chỉ là thiết kế, chưa viết mã.** Chờ chủ dự án duyệt trước khi làm.
+Trạng thái: **phương án B đã được duyệt và xây (PR nháp, migration 066, cờ mặc định TẮT).** Xem mục "Cách đã xây" ở cuối.
 
 Plesk cho khách đặt mật khẩu cho một thư mục con của website và quản lý danh sách người dùng truy cập. Trên IIS có hai cách, khác nhau rất nhiều về rủi ro.
 
@@ -48,3 +48,15 @@ Máy Windows Server lab có IIS, tách riêng, không phải WIN-0Q5QR68JPUG:
 - Chọn phương án A (giống Plesk, rủi ro cao) hay B (khuyến nghị).
 - Có máy lab IIS để thử không (chưa thử được trong môi trường hiện tại).
 - Số thư mục/người dùng tối đa mong muốn.
+
+
+## Cách đã xây (phương án B)
+- **Cờ**: `ESC_PANEL_PROTECTED_DIRS=1` (API, nếu tắt thì API trả 501 và giao diện báo chưa bật) và `ESC_AGENT_PROTECTED_DIRS=1` (Agent). Chưa bật ở production.
+- **CSDL (migration 066)**: `website_protected_dirs` (thư mục, tiêu đề hộp đăng nhập) và `website_protected_dir_users` (tên + băm PBKDF2-SHA256 210.000 vòng, muối ngẫu nhiên). Không lưu, không ghi log, không trả lại mật khẩu. Tối đa 20 thư mục/website, 50 người dùng/thư mục.
+- **API** (`/api/v1/tenants/{t}/websites/{s}/protected-dirs`): GET, POST, PATCH `{dirId}` (đổi tiêu đề), DELETE `{dirId}`, POST `{dirId}/users` (thêm hoặc đổi mật khẩu), DELETE `{dirId}/users/{userId}`. Kiểm tra tenant/website trong cùng transaction; cho tạo thư mục chỉ khi website có chứng chỉ SSL đã cấp còn hạn. Audit `protecteddir.create|update|remove|user.add|user.password|user.remove`. Thao tác đi qua `website_operations` loại `syncDirAuth` (gộp các thay đổi đang chờ).
+- **Thư mục không có người dùng vẫn bị khóa với mọi người** (bảo vệ không bao giờ tự nới lỏng).
+- **Agent** (`ProtectedDirectoriesAction`): ghi tệp người dùng `%ProgramData%\ESC\ProtectedDirs\{pool}.json` (chỉ SYSTEM, Administrators và pool của website đọc được), đặt pool sang .NET Framework 4 tích hợp, đăng ký module IIS `EscProtectedDirs` **chỉ cho website đó** trong `applicationHost.config` (không đụng `web.config` của khách). Thứ tự: ghi tệp trước rồi đăng ký module; gỡ module trước rồi xóa tệp. Site ASP.NET Core bị từ chối (chế độ in-process cần pool không managed). Khi website bị gỡ, Agent tự gỡ module và xóa tệp. `applySettings` giữ pool v4.0 nếu website đang có thư mục bảo vệ.
+- **Module IIS** (`src/IisModule`, `Esc.ProtectedDirs.dll`, .NET Framework 4.8, ký tên mạnh, cài vào GAC lần đầu bởi Agent, đi kèm thư mục Agent): quyết định theo **đường dẫn vật lý** sau khi mở rộng tên 8.3 và bỏ dấu chấm/khoảng trắng cuối, nên `PRIVAT~1`, `private.`, chữ hoa/thường, `::$DATA` không vượt qua được. Chỉ chấp nhận qua HTTPS (HTTP bị chuyển 301 sang HTTPS). Thư mục lồng nhau dùng danh sách người dùng của thư mục sâu nhất. Chống dò mật khẩu: 10 lần sai trong 5 phút từ một IP thì trả 429. Thiếu hoặc hỏng tệp người dùng thì cả website trả 503 (đóng an toàn). Xác thực đúng được nhớ 5 phút trong bộ nhớ (khóa HMAC, không giữ mật khẩu).
+- **Giao diện**: trang "Thư mục có mật khẩu" trong công cụ website (khách hàng và quản trị), có nút tạo mật khẩu ngẫu nhiên.
+- **Triển khai**: bản Agent phải có `Esc.ProtectedDirs.dll` cạnh tệp chạy (tự có khi sao chép toàn bộ thư mục build Agent). Nâng cấp module sau này cần tăng version assembly (GAC từ chối thay bản khác cùng version).
+- **Giới hạn**: chưa có UI cho admin xem tách riêng; module chỉ bảo vệ website dùng pool .NET 4 (Agent tự chuyển pool); thư mục phải là đường dẫn chữ/số/`-_. ` ASCII.

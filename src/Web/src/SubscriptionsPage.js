@@ -131,7 +131,7 @@ export default {
   const siteTools = [
    ['files','Các tập tin','Files'],['databases','Cơ sở dữ liệu','Databases'],['transfer','FTP / SFTP','FTP / SFTP'],
    ['backup','Sao lưu','Backup'],['scheduled','Tác vụ định kỳ','Scheduled tasks'],
-   ['redirects','Chuyển hướng','Redirects'],['github','GitHub','GitHub']
+   ['redirects','Chuyển hướng','Redirects'],['protected','Thư mục có mật khẩu','Protected folders'],['github','GitHub','GitHub']
   ];
   const pendingTabs = [['mail','Thư','Mail'],['users','Người dùng','Users'],['accounts','Tài khoản','Accounts'],
    ['wordpress','WordPress','WordPress'],['seo','SEO','SEO']];
