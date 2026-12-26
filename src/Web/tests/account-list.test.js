@@ -4,13 +4,15 @@ import { readFileSync } from 'node:fs';
 import { actionableIds, filterAccounts, pageAccounts, sortAccounts } from '../src/accountList.js';
 const rows = [
  { accountId: 'a', username: 'admin', role: 'Admin', enabled: true, createdUtc: '2026-01-01T00:00:00Z' },
- { accountId: 'b', username: 'quochung', role: 'Customer', enabled: true, createdUtc: '2026-03-01T00:00:00Z' },
+ { accountId: 'b', username: 'quochung', contactName: 'Quốc Hùng', email: 'hung@example.vn', role: 'Customer', enabled: true, createdUtc: '2026-03-01T00:00:00Z' },
  { accountId: 'c', username: 'qa-reset', role: 'Customer', enabled: false, createdUtc: '2026-02-01T00:00:00Z' },
  { accountId: 'd', username: 'eschn', role: 'Reseller', enabled: true, createdUtc: '2026-04-01T00:00:00Z' }
 ];
 test('search, role and status filters combine', () => {
  assert.deepEqual(filterAccounts(rows, { query: 'Q' }).map(r => r.accountId), ['b', 'c']);
  assert.deepEqual(filterAccounts(rows, { role: 'Customer', status: 'disabled' }).map(r => r.accountId), ['c']);
+ assert.deepEqual(filterAccounts(rows, { query: 'hung@example' }).map(r => r.accountId), ['b']);
+ assert.deepEqual(filterAccounts(rows, { query: 'quốc' }).map(r => r.accountId), ['b']);
  assert.equal(filterAccounts(rows, {}).length, 4);
 });
 test('sorting is stable by username and can be reversed', () => {

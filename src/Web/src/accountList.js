@@ -7,12 +7,14 @@ export function filterAccounts(rows, { query = '', role = '', status = '' } = {}
     if (role && a.role !== role) return false;
     if (status === 'active' && !a.enabled) return false;
     if (status === 'disabled' && a.enabled) return false;
-    return !q || String(a.username ?? '').toLocaleLowerCase().includes(q);
+    return !q || [a.username, a.contactName, a.email].some(v => String(v ?? '').toLocaleLowerCase().includes(q));
   });
 }
 
 const keys = {
   username: a => String(a.username ?? '').toLocaleLowerCase(),
+  name: a => String(a.contactName ?? '').toLocaleLowerCase(),
+  email: a => String(a.email ?? '').toLocaleLowerCase(),
   role: a => String(a.role ?? ''),
   status: a => (a.enabled ? 0 : 1),
   created: a => Date.parse(a.createdUtc) || 0

@@ -486,7 +486,7 @@ input::placeholder,textarea::placeholder { color:var(--muted); opacity:1; }
 .plesk-toolbar .plesk-search { flex:1 1 220px; max-width:320px; }
 .plesk-toolbar select { width:auto; min-width:150px; }
 .plesk-selected { color:var(--muted); font-size:14px; }
-.account-table table { min-width:640px; }
+.account-table table { min-width:820px; }
 .account-table th .linklike { font-weight:700; color:inherit; padding:0; }
 .account-table td.row-actions { white-space:nowrap; position:relative; }
 .account-table .row-actions summary { cursor:pointer; color:#1565c0; }

@@ -34,7 +34,7 @@ export default {
    <button type="button" class="linklike" data-action="bulk-disable" :disabled="busy||!selected.length" @click="bulk(false)">{{t('Khóa','Disable')}}</button>
    <button type="button" class="linklike" data-action="bulk-enable" :disabled="busy||!selected.length" @click="bulk(true)">{{t('Mở khóa','Enable')}}</button>
    <span class="plesk-selected" v-if="selected.length">{{t('Đã chọn','Selected')}}: {{selected.length}}</span>
-   <input type="search" v-model="query" class="plesk-search" :placeholder="t('Tìm theo tên đăng nhập','Search by username')" :aria-label="t('Tìm kiếm','Search')">
+   <input type="search" v-model="query" class="plesk-search" :placeholder="t('Tìm theo tên, email, tên đăng nhập','Search by name, e-mail or username')" :aria-label="t('Tìm kiếm','Search')">
    <select v-model="role" :aria-label="t('Lọc vai trò','Filter by role')"><option value="">{{t('Mọi vai trò','All roles')}}</option><option v-for="r in roles" :key="r" :value="r">{{r}}</option></select>
    <select v-model="status" :aria-label="t('Lọc trạng thái','Filter by status')"><option value="">{{t('Mọi trạng thái','Any status')}}</option><option value="active">{{t('Hoạt động','Active')}}</option><option value="disabled">{{t('Đã khóa','Disabled')}}</option></select>
   </div>
@@ -42,6 +42,8 @@ export default {
   <div v-if="view.rows.length" class="table-wrap customer-table account-table"><table><thead><tr>
    <th class="chk"><input type="checkbox" :checked="allSelected" @change="toggleAll" :aria-label="t('Chọn tất cả','Select all')"></th>
    <th><button type="button" class="linklike" @click="sort('username')">{{t('Tên đăng nhập','Username')}}{{arrow('username')}}</button></th>
+   <th><button type="button" class="linklike" @click="sort('name')">{{t('Tên liên hệ','Contact name')}}{{arrow('name')}}</button></th>
+   <th><button type="button" class="linklike" @click="sort('email')">Email{{arrow('email')}}</button></th>
    <th><button type="button" class="linklike" @click="sort('role')">{{t('Vai trò','Role')}}{{arrow('role')}}</button></th>
    <th><button type="button" class="linklike" @click="sort('status')">{{t('Trạng thái','Status')}}{{arrow('status')}}</button></th>
    <th><button type="button" class="linklike" @click="sort('created')">{{t('Ngày tạo','Created')}}{{arrow('created')}}</button></th>
@@ -49,6 +51,8 @@ export default {
    <tr v-for="a in view.rows" :key="a.accountId" :data-account="a.username">
     <td class="chk"><input type="checkbox" v-model="selected" :value="a.accountId" :disabled="!selectable.has(a.accountId)" :aria-label="a.username"></td>
     <td><span class="plesk-state" :class="a.enabled?'on':'off'" role="img" :aria-label="a.enabled?t('Hoạt động','Active'):t('Đã khóa','Disabled')">{{a.enabled?'✔':'‖'}}</span> <strong>{{a.username}}</strong><small v-if="!selectable.has(a.accountId)"> ({{t('bạn','you')}})</small></td>
+    <td>{{a.contactName||'—'}}</td>
+    <td>{{a.email||'—'}}</td>
     <td><template v-if="editing===a.accountId"><select v-model="editRole" :aria-label="t('Vai trò','Role')"><option v-for="r in roles" :key="r" :value="r">{{r}}</option></select> <button type="button" class="linklike" data-action="apply-role" :disabled="busy||editRole===a.role" @click="applyEdit(a)">{{t('Áp dụng','Apply')}}</button><button type="button" class="linklike" @click="editing=''">{{t('Hủy','Cancel')}}</button></template><template v-else>{{roleText(a.role)}}</template></td>
     <td>{{a.enabled?t('Hoạt động','Active'):t('Đã khóa','Disabled')}}</td>
     <td>{{fmt(a.createdUtc)}}</td>
