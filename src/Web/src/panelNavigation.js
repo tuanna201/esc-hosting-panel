@@ -26,7 +26,7 @@ export function chooseServer(servers, selected) {
   if(enabled.some(s=>s.serverId===selected)) return selected;
   return enabled.length===1?enabled[0].serverId:'';
 }
-const tenantPages=new Set(['websites','subscriptions','stats','files','transfer','redirects','protected','scheduled','databases','backup','github']);
+const tenantPages=new Set(['websites','subscriptions','stats','files','transfer','redirects','hosting','protected','scheduled','databases','backup','github']);
 export function needsTenantList(page, loaded) {
   return tenantPages.has(page)&&!loaded;
 }
@@ -50,6 +50,7 @@ export function helpText(page,lang) {
     databases:['Chọn website; xem engine được bật trên máy chủ và danh sách database.','Choose a website; inspect enabled engines and databases.'],
     files:['Chọn website; chỉ sử dụng đường dẫn tương đối trong Document Root.','Choose a website; use relative paths inside Document Root only.'],
     transfer:['Chọn website và xem FTPS/SFTP; không chia sẻ mật khẩu hoặc khóa riêng.','Choose a website and review FTPS/SFTP; never share passwords or private keys.'],
+    hosting:['Chọn website đã tạo xong; Document Root, runtime PHP/ASP.NET và giới hạn CPU/RAM. Website phải được Stop trước khi Agent áp dụng.','Pick a finished website; Document Root, PHP/ASP.NET runtime and CPU/RAM limits. The website must be stopped before the Agent applies changes.'],
     redirects:['Chọn website; kiểm tra chuyển hướng trước khi lưu.','Choose a site; verify redirects before saving.'],
     scheduled:['Chọn website; thêm tác vụ, chọn lịch (giờ máy chủ) hoặc nhập cron.','Choose a site; add a task and pick a schedule (server clock) or enter cron.'],
     github:['Chọn website; kiểm tra kho và nhánh trước khi triển khai.','Choose a site; check repository and branch before deployment.'],
