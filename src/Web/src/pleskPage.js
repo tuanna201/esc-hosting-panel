@@ -1,11 +1,15 @@
 // Pure helpers shared by the Plesk-style domain tool pages (FTP, databases). No network access.
-export function crumbs(hostname,lang){
+export function crumbs(hostname,lang,current,noDomain){
  const vi=lang==='vi',domain=hostname||(vi?'Tên miền':'Domain');
+ const last=current||(vi?'Website & Miền':'Websites & Domains');
+ const home={label:vi?'Trang chủ':'Home',page:'home'};
+ // Without a chosen domain the trail skips the subscription and domain steps.
+ if(noDomain)return [home,{label:last,page:'websites'}];
  return [
-  {label:vi?'Trang chủ':'Home',page:'home'},
+  home,
   {label:vi?'Thuê bao':'Subscriptions',page:'subscriptions'},
   {label:domain,page:'websites'},
-  {label:vi?'Website & Miền':'Websites & Domains',page:'websites'}
+  {label:last,page:'websites'}
  ];
 }
 export function matches(text,query){
