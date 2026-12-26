@@ -7,7 +7,7 @@ const tools=[
  ['ssl',ShieldCheck,'SSL/TLS Manager'],['settings',Settings,'Hosting & PHP Settings'],
  ['domains',Globe,'Tên miền','Domains'],['backup',Archive,'Sao lưu','Backup Manager'],
  ['transfer',Cable,'FTP / SFTP'],['scheduled',Clock,'Tác vụ','Scheduled Tasks'],
- ['redirects',CornerUpRight,'Chuyển hướng','Redirects'],['github',GitBranch,'GitHub'],
+ ['redirects',CornerUpRight,'Chuyển hướng','Redirects'],['protected',ShieldCheck,'Thư mục mật khẩu','Protected folders'],['github',GitBranch,'GitHub'],
  ['stats',ChartColumn,'Thống kê & lưu lượng','Statistics & Traffic']
 ];
 export default {
