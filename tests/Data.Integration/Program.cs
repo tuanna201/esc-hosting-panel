@@ -334,6 +334,9 @@ if (Environment.GetEnvironmentVariable("ESC_PANEL_TEST_AUTH_FIXTURE") == "1")
  await SslOverviewIntegration.RunAsync(connectionString, conn);
  await SslUploadIntegration.RunAsync(connectionString, conn);
  await FtpAccountsIntegration.RunAsync(connectionString, conn);
+ await PlanExpiryIntegration.RunAsync(connectionString, conn);
+ await SubUserIntegration.RunAsync(connectionString, conn);
+ await AddonIntegration.RunAsync(connectionString, conn);
  await ResellerRemovalIntegration.RunAsync(connectionString, conn);
 }
 return 0;
